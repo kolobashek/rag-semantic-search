@@ -216,6 +216,12 @@ internal static class SelfTest
         TestNetworkRecoveryAsync().GetAwaiter().GetResult();
         TestSnapshotRetryAsync().GetAwaiter().GetResult();
         TestCompressedChangesAsync().GetAwaiter().GetResult();
+        using (CloudDriveApi watch = new("https://test.invalid", "test", new WakeupHandler()))
+        {
+            var wake = watch.WaitForScanAsync(42, CancellationToken.None).GetAwaiter().GetResult();
+            Equal(43L, wake.Cursor);
+            Equal(true, wake.Refresh);
+        }
         CloudFilesProvider.TestIncrementalSyncAsync().GetAwaiter().GetResult();
         TestNamespaceRecovery();
         CloudFilesProvider.TestRemoteRemovalAsync().GetAwaiter().GetResult();
@@ -649,6 +655,19 @@ internal static class SelfTest
         catch (HttpRequestException error)
         {
             Equal(true, NetworkRecovery.IsTransient(error, CancellationToken.None));
+        }
+    }
+
+    private sealed class WakeupHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Equal("/api/cloud-drive/sync/scan-wakeup?since=42", request.RequestUri!.PathAndQuery);
+            Equal("Bearer", request.Headers.Authorization!.Scheme);
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"cursor":43,"refresh":true}"""),
+            });
         }
     }
 

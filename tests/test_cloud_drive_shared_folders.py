@@ -41,6 +41,42 @@ def settle(service, root):
     return bridge.scan(service, bridge.shares[0])
 
 
+def test_fast_scan_closed_file_and_recovery_fence(shared, monkeypatch):
+    from rag_catalog.core.cloud_drive import scan_arrivals as fast
+    service, root = shared
+    bridge = service.shared_folders
+    share = bridge.shares[0]
+    pulses = fast.Arrivals()
+    monkeypatch.setattr(fast, 'arrivals', pulses)
+    if os.name != 'nt':
+        monkeypatch.setattr(fast, 'read_finished', lambda p: p.open('rb'))
+    file = root / 'scan.pdf'
+    file.write_bytes(b'%PDF-1.4\nunfinished')
+    logical = fast.scan_path(share, file)
+    fast.import_arrival(service, share, logical)
+    assert not service.registry.get_node_by_path(logical)
+    file.write_bytes(b'%PDF-1.4\n%%EOF\n')
+    if os.name == 'nt':
+        with file.open('ab') as writer, pytest.raises(PermissionError):
+            fast.import_arrival(service, share, logical)
+    assert pulses.read(0)[1] == []
+    fast.import_arrival(service, share, logical)
+    node = service.registry.get_node_by_path(logical)
+    assert node and service.storage.exists(node.storage_key)
+    before, paths = pulses.read(0)
+    assert paths == [logical] and pulses.read(before)[1] == []
+    fast.import_arrival(service, share, logical)
+    assert len(service.registry.list_file_versions(path=logical)) == 1
+    with bridge.connect() as db:
+        db.execute("INSERT INTO operations VALUES ('blocked', ?, 'upload_file', ?, '', 'pending', 0, 0)",
+                   (share.path, logical))
+    with pytest.raises(RuntimeError, match='recovery required'):
+        fast.import_arrival(service, share, logical)
+    assert fast.scan_path(share, root / '.RAG-CLOUD' / 'a.pdf') is None
+    assert fast.scan_path(share, root.parent / 'other.pdf') is None
+    assert fast.scan_path(share, root / 'foo.tmp') is None
+
+
 def test_external_create_edit_delete_restore(shared):
     service, root = shared
     file = root / 'scan.txt'

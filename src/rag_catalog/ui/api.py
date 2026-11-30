@@ -9,6 +9,7 @@ Depends on: .state, .system, .helpers, core modules.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -1866,6 +1867,47 @@ def api_cloud_drive_search(
         details={"path": path, "query": clean_query, "count": result["count"], "offset": clean_offset},
     )
     return result
+
+
+_scan_waiters: dict[str, int] = {}
+
+
+@app.get("/api/cloud-drive/sync/scan-wakeup")
+async def api_scan_wakeup(request: Request, since: int = 0, authorization: AuthHeader = "") -> Dict[str, Any]:
+    """An authorized wake-up only; the existing changes feed delivers actual metadata."""
+    from rag_catalog.core.cloud_drive.scan_arrivals import arrivals
+
+    def identity():
+        cfg = load_config()
+        return cfg, _require_cloud_drive_api_user(cfg, authorization=authorization)
+
+    def visible(paths):
+        cfg, user = identity()  # Recheck revocation at delivery, not just at subscription.
+        service = CloudDriveService.from_config(cfg)
+        return any(_cloud_drive_path_allowed(cfg, user, p, service=service) for p in paths)
+
+    cfg, user = await run_in_threadpool(identity)
+    name = user["username"]
+    if not any(x.get("path") == "Сканы" for x in cfg.get("cloud_drive_shared_folders") or []):
+        raise HTTPException(404)
+    if _scan_waiters.get(name, 0) >= 4 or sum(_scan_waiters.values()) >= 100:
+        raise HTTPException(429)
+    _scan_waiters[name] = _scan_waiters.get(name, 0) + 1
+    try:
+        start = time.monotonic_ns()
+        cursor = since if start - 90_000_000_000 <= since <= start and since > 0 else start
+        while True:
+            now, paths = arrivals.read(cursor)
+            cursor = now
+            if paths and await run_in_threadpool(visible, paths):
+                return {"cursor": cursor, "refresh": True}
+            if now - start >= 25_000_000_000 or await request.is_disconnected():
+                return {"cursor": cursor, "refresh": False}
+            await asyncio.sleep(0.5)
+    finally:
+        _scan_waiters[name] -= 1
+        if not _scan_waiters[name]:
+            del _scan_waiters[name]
 
 
 @app.get("/api/cloud-drive/changes")

@@ -187,6 +187,18 @@ internal sealed class CloudDriveApi : IDisposable
         }
     }
 
+    internal sealed record ScanWakeup(long Cursor, bool Refresh);
+
+    internal async Task<ScanWakeup> WaitForScanAsync(long since, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(40));
+        using var response = await _http.GetAsync($"api/cloud-drive/sync/scan-wakeup?since={since}", timeout.Token);
+        response.EnsureSuccessStatusCode();
+        var wake = await response.Content.ReadFromJsonAsync<ScanWakeup>(JsonOptions, timeout.Token);
+        return wake is { Cursor: > 0 } ? wake : throw new InvalidDataException("Invalid scan wake-up.");
+    }
+
     public async Task<VisibleSnapshot> GetVisibleSnapshotAsync(CancellationToken cancellationToken)
     {
         Stopwatch timer = Stopwatch.StartNew();

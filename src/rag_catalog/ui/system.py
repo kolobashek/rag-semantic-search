@@ -295,6 +295,10 @@ def _start_cloud_drive_job_worker(cfg: Dict[str, Any]) -> None:
             time.sleep(60)
 
     threading.Thread(target=_shared_loop, name='cloud-shared-folders', daemon=True).start()
+    from rag_catalog.core.cloud_drive.scan_arrivals import watch_scanner
+    from rag_catalog.core.rag_core import load_config as load_shared_config
+    threading.Thread(target=watch_scanner, args=(load_shared_config, CloudDriveService.from_config),
+                     name='cloud-scan-arrivals', daemon=True).start()
 
     def _loop() -> None:
         global _CLOUD_AUTOSYNC_LAST_RUN_TS

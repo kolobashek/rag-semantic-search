@@ -304,7 +304,35 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         }
     }
 
-    public async Task RunAsync(CancellationToken cancellationToken)
+    public Task RunAsync(CancellationToken cancellationToken) =>
+        Task.WhenAll(PollAsync(cancellationToken), ScanWakeupsAsync(cancellationToken));
+
+    private async Task ScanWakeupsAsync(CancellationToken cancellationToken)
+    {
+        long since = 0;
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                var wake = await _api.WaitForScanAsync(since, cancellationToken);
+                if (wake.Refresh)
+                {
+                    await _refreshLock.WaitAsync(cancellationToken);
+                    try { await ApplyIncrementalChangesAsync(cancellationToken); }
+                    finally { _refreshLock.Release(); }
+                }
+                since = wake.Cursor;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (Exception)
+            {
+                // Unsupported servers, network loss or a busy share must not disable normal polling.
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken);
+            }
+        }
+    }
+
+    private async Task PollAsync(CancellationToken cancellationToken)
     {
         using PeriodicTimer timer = new(TimeSpan.FromSeconds(Math.Clamp(_config.PollSeconds, 15, 3600)));
         while (await timer.WaitForNextTickAsync(cancellationToken))
