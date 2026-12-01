@@ -62,13 +62,31 @@ internal static partial class CloudFilePinning
         RefreshShell(path);
     }
 
-    internal static string ReadPlaceholderIdentity(string path)
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial int GetFileInformationByHandleEx(SafeFileHandle file, int infoClass,
+        out AttributeTagInfo info, uint size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AttributeTagInfo { public uint Attributes; public uint Tag; }
+
+    [LibraryImport("cldapi.dll")]
+    private static partial uint CfGetPlaceholderStateFromAttributeTag(uint attributes, uint tag);
+
+    internal static string ReadPlaceholderIdentity(string path) => ReadPlaceholderIdentity(path, out _);
+
+    internal static string ReadPlaceholderIdentity(string path, out bool needsCloudData)
     {
         using SafeFileHandle handle = CreateFile(NativePath(path), FileReadAttributes,
             FileShareRead | FileShareWrite | FileShareDelete, 0, OpenExisting,
             FileFlagBackupSemantics | 0x00200000, 0);
         if (handle.IsInvalid)
             throw new IOException("Cannot inspect cloud identity: " + path, Marshal.GetHRForLastWin32Error());
+        // FileAttributeTagInfo on the reparse point does not hydrate missing ranges.
+        if (GetFileInformationByHandleEx(handle, 9, out var tag, 8) == 0)
+            throw new IOException("Cannot inspect cloud residency.", Marshal.GetHRForLastWin32Error());
+        uint state = CfGetPlaceholderStateFromAttributeTag(tag.Attributes, tag.Tag);
+        if (state == uint.MaxValue || (state & 1) == 0) throw new IOException("Unknown placeholder residency.");
+        needsCloudData = (state & 0x10) != 0; // CF_PLACEHOLDER_STATE_PARTIAL
         Span<byte> buffer = stackalloc byte[8192];
         PInvoke.CfGetPlaceholderInfo(handle, CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_BASIC, buffer).ThrowOnFailure();
         CF_PLACEHOLDER_BASIC_INFO info = MemoryMarshal.Read<CF_PLACEHOLDER_BASIC_INFO>(buffer);

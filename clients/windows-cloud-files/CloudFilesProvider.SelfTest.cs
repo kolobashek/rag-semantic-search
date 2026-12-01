@@ -107,6 +107,21 @@ internal sealed partial class CloudFilesProvider
         CheckRemoval(!TryRetireAbsentEntry("renamed-local.txt", renamed) && File.Exists(renamed),
             "a local rename was mistaken for a removed remote file");
 
+        CloudNode backing = new() { Path = "source.pdf", NodeType = "file", SizeBytes = 8192 };
+        _nodes[backing.Path] = backing;
+        ReconcileNamespace(CancellationToken.None);
+        string alias = "source (2).pdf";
+        string localAlias = CloudPath.LocalPath(_root, alias);
+        File.Move(CloudPath.LocalPath(_root, backing.Path), localAlias);
+        CheckRemoval(!TryRetireAbsentEntry(alias, localAlias), "an accessible backing file was retired");
+        _nodes.Remove(backing.Path);
+        await SyncLocalFileAsync(alias, CancellationToken.None);
+        await SyncLocalFileAsync(alias, CancellationToken.None);
+        string savedAlias = Directory.GetFiles(recovery, alias, SearchOption.AllDirectories).Single();
+        CheckRemoval(!File.Exists(localAlias) && CloudFilePinning.ReadPlaceholderIdentity(savedAlias) == backing.Path,
+            "renamed offline copy or its identity was lost");
+        CheckRemoval(handler.Requests == requestsBefore, "renamed offline copy fetched from trash");
+
         _nodes["newly-uploaded.txt"] = new CloudNode { Path = "newly-uploaded.txt", NodeType = "file" };
         string uploaded = Path.Combine(_root, "newly-uploaded.txt");
         File.WriteAllText(uploaded, "uploaded edit");

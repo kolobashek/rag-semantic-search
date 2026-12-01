@@ -15,6 +15,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 import tempfile
 import time
 import unicodedata
@@ -24,7 +25,8 @@ from email.header import decode_header, make_header
 from pathlib import Path
 from typing import Annotated, Any, Dict, List
 
-from fastapi import File, Header, HTTPException, Request, UploadFile
+from fastapi import File, Header, HTTPException, Request, Response, UploadFile
+from itsdangerous import BadData, URLSafeTimedSerializer
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from nicegui import app
 from starlette.background import BackgroundTask
@@ -566,10 +568,15 @@ def api_client_update_request(client_id: str, authorization: AuthHeader = ''):
 
 
 @app.get('/api/cloud-drive/sync/update/pending')
-def api_client_update_pending(client_id: str, app_version: str = '', authorization: AuthHeader = ''):
+def api_client_update_pending(client_id: str, app_version: str = '', authorization: AuthHeader = '', response: Response = None):
     cfg = load_config()
     _diagnostics_access(cfg, authorization, client_id, admin=False)
     row = ClientDiagnosticsDB.from_config(cfg).poll_update(client_id, app_version)
+    if response is not None and row.get('target_version') == _PILOT_VERSION and not row.get('completed_at'):
+        ticket = _PILOT_TICKETS.dumps([client_id, hashlib.sha256(authorization.encode()).hexdigest()])
+        response.set_cookie(_PILOT_COOKIE, ticket, max_age=600, path='/api', secure=True,
+                            httponly=True, samesite='strict')
+        response.headers['Cache-Control'] = 'private, no-store'
     return {'requested': bool(row and not row['completed_at']), 'target_version': row.get('target_version', '')}
 
 
@@ -636,6 +643,28 @@ def api_client_diagnostics_download(client_id: str, authorization: AuthHeader = 
 # Bump this whenever packaging/build.ps1 produces a new exe
 _SYNC_CLIENT_VERSION = "1.1.0"
 _CLOUD_FILES_VERSION = "0.6.18"
+_PILOT_VERSION = "0.6.20"
+_PILOT_DIRECTORY = Path(__file__).parents[3] / 'runtime' / 'client-pilots' / _PILOT_VERSION
+_PILOT_COOKIE = "rag_cloud_files_pilot"
+_PILOT_TICKETS = URLSafeTimedSerializer(secrets.token_bytes(32), salt='cloud-files-pilot')
+
+
+def _pilot_release(request, authorization):
+    if request is None or not authorization or not (ticket := request.cookies.get(_PILOT_COOKIE)):
+        return None
+    try:
+        client_id, binding = _PILOT_TICKETS.loads(ticket, max_age=600)
+        if not secrets.compare_digest(binding, hashlib.sha256(authorization.encode()).hexdigest()):
+            return None
+    except (BadData, TypeError, ValueError):
+        return None
+    cfg = load_config()
+    _diagnostics_access(cfg, authorization, client_id, admin=False)
+    row = ClientDiagnosticsDB.from_config(cfg).read_update(client_id)
+    if row.get('target_version') != _PILOT_VERSION or row.get('completed_at'):
+        return None
+    release = _cloud_files_release_metadata(_PILOT_DIRECTORY)
+    return (_PILOT_DIRECTORY, release) if release['available'] else None
 _CLOUD_FILES_SHELL_VERSION = "0.4.0"
 
 
@@ -671,7 +700,7 @@ def _cloud_files_shell_release_metadata(packaging: Path) -> Dict[str, Any]:
 
 
 @app.get("/api/sync-client/version")
-def api_sync_client_version() -> Dict[str, Any]:
+def api_sync_client_version(request: Request = None, response: Response = None, authorization: AuthHeader = "") -> Dict[str, Any]:
     """
     Return the latest sync-client version available on this server.
     No auth required — clients check this before/after authentication.
@@ -681,19 +710,25 @@ def api_sync_client_version() -> Dict[str, Any]:
     has_exe = (packaging / "rag_sync_client.exe").is_file()
     has_msi = (packaging / "RAGSyncClient.msi").is_file()
     cloud_files_release = _cloud_files_release_metadata(packaging)
+    pilot = _pilot_release(request, authorization)
+    if pilot:
+        cloud_files_release = pilot[1]
+    if response is not None:
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['Vary'] = 'Cookie, Authorization'
     cloud_files_shell = _cloud_files_shell_release_metadata(packaging)
     return {
         "version": _SYNC_CLIENT_VERSION,
         "has_exe": has_exe,
         "has_msi": has_msi,
         "has_cloud_files_exe": cloud_files_release["available"],
-        "cloud_files_version": _CLOUD_FILES_VERSION,
+        "cloud_files_version": _PILOT_VERSION if pilot else _CLOUD_FILES_VERSION,
         "cloud_files_sha256": cloud_files_release["sha256"],
         "cloud_files_size_bytes": cloud_files_release["size_bytes"],
-        "cloud_files_channel": "stable",
+        "cloud_files_channel": "pilot" if pilot else "stable",
         "cloud_files_download_url": (
             "/api/cloud-drive/sync/client-download"
-            f"?format=cloud-files-exe&v={_CLOUD_FILES_VERSION}"
+            + (f"?format=pilot-exe&v={_PILOT_VERSION}" if pilot else f"?format=cloud-files-exe&v={_CLOUD_FILES_VERSION}")
         ),
         "has_cloud_files_shell_msix": cloud_files_shell["available"],
         "cloud_files_shell_version": _CLOUD_FILES_SHELL_VERSION,
@@ -2017,12 +2052,19 @@ def api_cloud_drive_sync_pairs(
 def api_cloud_drive_sync_client_download(
     format: str = "auto",
     authorization: AuthHeader = "",
+    request: Request = None,
 ):
     cfg = load_config()
     _require_cloud_drive_api_user(cfg, authorization=authorization)
     root = Path(__file__).parents[3]
     packaging = root / "packaging" / "dist"
     fmt = str(format or "auto").strip().lower()
+    if fmt == "pilot-exe":
+        pilot = _pilot_release(request, authorization)
+        if not pilot:
+            raise HTTPException(404)
+        return FileResponse(pilot[0] / 'RagCloudFiles.exe', media_type='application/octet-stream',
+                            filename=f'RagCloudFiles-{_PILOT_VERSION}.exe', headers={'Cache-Control': 'private, no-store'})
     if fmt == "py":
         candidates = [
             (root / "rag_sync_client.py", "text/x-python", "rag_sync_client.py"),

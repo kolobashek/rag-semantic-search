@@ -1833,8 +1833,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             if (!CloudFilePinning.ReadPlaceholderState(localPath, out _)) return false;
             // A local rename/copy carries its original identity and is not a stale
             // placeholder for the destination. Leave it to the normal upload path.
-            if (!CloudFilePinning.ReadPlaceholderIdentity(localPath)
-                    .Equals(cloudPath, StringComparison.OrdinalIgnoreCase)) return false;
+            string origin = CloudFilePinning.ReadPlaceholderIdentity(localPath, out bool needsCloudData);
+            if (!origin.Equals(cloudPath, StringComparison.OrdinalIgnoreCase)
+                && (Directory.Exists(localPath) || !needsCloudData || HasRemoteNode(origin))) return false;
+            // A renamed sparse copy cannot be uploaded if its backing identity disappeared.
+            // Preserve its local ranges by rename, never by opening the file for copying.
         }
         if (!RetireMissingPath(cloudPath))
         {
