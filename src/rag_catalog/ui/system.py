@@ -689,7 +689,7 @@ def _schedules_due(schedules: List[Dict[str, Any]], *, now: datetime | None = No
                 continue
 
         if sched.get("stage") == nightly_index.STAGE and (
-            cadence == "hourly" or (current - scheduled_at).total_seconds() >= nightly_index.START_WINDOW_SECONDS
+            cadence == "hourly" or (current - scheduled_at).total_seconds() >= nightly_index.start_window_seconds(hh, mm)
         ):
             continue  # Never catch up an unattended overnight job during the day.
 

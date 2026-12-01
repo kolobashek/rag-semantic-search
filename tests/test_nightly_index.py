@@ -15,10 +15,16 @@ def test_daily_slot_roundtrip(tmp_path):
     rows = db.list_index_schedules()
     assert len(rows) == 1 and rows[0]["stage"] == nightly_index.STAGE
     start = datetime(2026, 11, 29, 3).astimezone()  # Sunday in the server's local time.
-    for minutes, expected in [(-1, False), (0, True), (9, True), (10, False), (600, False)]:
+    for minutes, expected in [(-1, False), (0, True), (10, True), (179, True), (180, False), (600, False)]:
         assert bool(system._schedules_due(rows, now=start + timedelta(minutes=minutes))) == expected
     rows[0]["last_run_at"] = start.isoformat()
     assert not system._schedules_due(rows, now=start + timedelta(minutes=1))
+
+
+def test_overnight_retry_window_never_spills_into_workday():
+    assert nightly_index.start_window_seconds(5, 58) == 120
+    assert nightly_index.start_window_seconds(0, 15) == 10800
+    assert nightly_index.start_window_seconds(10, 0) == 600
 
 
 @pytest.mark.parametrize("mib,source_ready", [(4096, True), (4095, True), (8192, False)])

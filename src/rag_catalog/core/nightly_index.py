@@ -10,6 +10,13 @@ MIN_AVAILABLE_MIB = 4096
 START_WINDOW_SECONDS = 600
 
 
+def start_window_seconds(hour: int, minute: int) -> int:
+    # Allow a blocked overnight job to wait for headroom, never catch up in office hours.
+    if 0 <= hour < 6:
+        return min(3 * 3600, (6 * 60 - hour * 60 - minute) * 60)
+    return START_WINDOW_SECONDS
+
+
 def check_resources(catalog: str | Path) -> None:
     try:
         available = psutil.virtual_memory().available // (1024 * 1024)
