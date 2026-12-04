@@ -257,6 +257,81 @@ def _local_model_reference(model_name: str) -> str:
         return clean
 
 
+_DIRECTML_FAILURE = re.compile(
+    r"directml|\bdml\b|dmlexecutionprovider|dmlfusednode|dml[_ ]ep|d3d12|dxgi_error_|"
+    r"\b(?:0x)?887a00(?:05|06|07|20)\b|\bdevice (?:was |has been )?(?:removed|lost|reset|hung)\b|"
+    r"\bgpu (?:device|memory|error|fail(?:ed|ure)|unavailable|out of memory)\b|"
+    r"\bexecution provider (?:failure|error)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_directml_failure(exc: BaseException | None) -> bool:
+    """Recognize device failures, including localized diagnostics from ORT's native binding."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, UnicodeDecodeError):
+            # pybind can fail to decode the Windows error before it reaches Python.
+            if _DIRECTML_FAILURE.search(exc.object.decode("ascii", errors="ignore")):
+                return True
+            frame = exc.__traceback__
+            while frame is not None:
+                if frame.tb_frame.f_globals.get("__name__", "").startswith("onnxruntime.capi."):
+                    return True
+                frame = frame.tb_next
+        native_error = type(exc).__module__.startswith("onnxruntime.")
+        if native_error and type(exc).__name__ == "EPFail":
+            return True
+        if native_error or isinstance(exc, (RuntimeError, ValueError, OSError)):
+            if not isinstance(exc, FileNotFoundError) and _DIRECTML_FAILURE.search(str(exc)):
+                return True
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return False
+
+
+class _DirectMLSearchEmbedder:
+    """Use one DirectML session at a time and retire it on a device failure."""
+
+    def __init__(self, load_model: Callable[[str], Any]) -> None:
+        self._lock = threading.Lock()
+        self._load_model = load_model
+        self._gpu = None
+        self._cpu = None
+        try:
+            self._gpu = load_model("DmlExecutionProvider")
+        except Exception as exc:
+            if not _is_directml_failure(exc):
+                raise
+            self._retire_gpu(exc)
+
+    def _retire_gpu(self, exc: Exception) -> None:
+        logger.warning("Сбой DirectML при поиске, переключение на CPUExecutionProvider: %s", exc)
+        self._gpu = None
+
+    def _cpu_model(self) -> Any:
+        if self._cpu is None:
+            self._cpu = self._load_model("CPUExecutionProvider")
+        return self._cpu
+
+    def encode(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            if self._gpu is not None:
+                try:
+                    return self._gpu.encode(*args, **kwargs)
+                except Exception as exc:
+                    if not _is_directml_failure(exc):
+                        raise
+                    self._retire_gpu(exc)
+            cpu = self._cpu_model()
+        return cpu.encode(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        with self._lock:
+            model = self._gpu if self._gpu is not None else self._cpu_model()
+            return getattr(model, name)
+
+
 _WEIGHT_LINE_RE = re.compile(
     r"(масса|вес|снаряженн\w*\s+масса|разрешенн\w*\s+максимальн\w*\s+масса)[^\n\r]{0,80}",
     re.IGNORECASE,
@@ -428,7 +503,12 @@ class RAGSearcher:
         Если embedding_model начинается с ``"ollama:"`` — использует OllamaEmbedder
         (nomic-embed-text и аналоги через Ollama API). Иначе — SentenceTransformer.
         """
-        if self._embedder is None:
+        if self._embedder is not None:
+            return self._embedder
+        lock = self.__dict__.setdefault("_embedder_load_lock", threading.Lock())
+        with lock:
+            if self._embedder is not None:
+                return self._embedder
             model_name = self.config["embedding_model"]
             if model_name.startswith("ollama:"):
                 from .llm import OllamaEmbedder  # noqa: PLC0415
@@ -441,26 +521,30 @@ class RAGSearcher:
                 local_model_name = _local_model_reference(model_name)
                 backend = str(self.config.get("embedding_backend") or "").strip().lower()
                 if backend == "onnx":
-                    model_kwargs = {
-                        key: value
-                        for key, value in {
-                            "provider": str(self.config.get("embedding_onnx_provider") or "").strip(),
-                            "file_name": str(self.config.get("embedding_onnx_file_name") or "").strip(),
-                        }.items()
-                        if value
-                    }
-                    logger.info(
-                        "Загрузка модели эмбеддинга: %s (backend=onnx, provider=%s, file=%s)",
-                        model_name,
-                        model_kwargs.get("provider") or "auto",
-                        model_kwargs.get("file_name") or "auto",
-                    )
-                    self._embedder = SentenceTransformer(
-                        local_model_name,
-                        backend="onnx",
-                        model_kwargs=model_kwargs,
-                        local_files_only=True,
-                    )
+                    file_name = str(self.config.get("embedding_onnx_file_name") or "").strip()
+
+                    def load_onnx(provider: str) -> Any:
+                        model_kwargs = {}
+                        if provider:
+                            model_kwargs["provider"] = provider
+                        if file_name:
+                            model_kwargs["file_name"] = file_name
+                        logger.info(
+                            "Загрузка модели эмбеддинга: %s (backend=onnx, provider=%s, file=%s)",
+                            model_name, provider or "auto", file_name or "auto",
+                        )
+                        return SentenceTransformer(
+                            local_model_name,
+                            backend="onnx",
+                            model_kwargs=model_kwargs,
+                            local_files_only=True,
+                        )
+
+                    provider = str(self.config.get("embedding_onnx_provider") or "").strip()
+                    if provider.lower() == "dmlexecutionprovider":
+                        self._embedder = _DirectMLSearchEmbedder(load_onnx)
+                    else:
+                        self._embedder = load_onnx(provider)
                 else:
                     logger.info("Загрузка модели эмбеддинга: %s", model_name)
                     self._embedder = SentenceTransformer(local_model_name, local_files_only=True)

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 from qdrant_client.models import Filter
@@ -1124,6 +1127,9 @@ def test_onnx_embedder_uses_cached_local_snapshot(monkeypatch) -> None:
             captured["model_name"] = model_name
             captured["kwargs"] = kwargs
 
+        def encode(self, text):
+            return f"encoded {text}"
+
     s = _make_searcher(connected=True)
     s.config = {
         "embedding_model": "intfloat/multilingual-e5-small",
@@ -1143,7 +1149,7 @@ def test_onnx_embedder_uses_cached_local_snapshot(monkeypatch) -> None:
         lambda _model_name: r"C:\cache\multilingual-e5-small",
     )
 
-    assert isinstance(s.embedder, FakeSentenceTransformer)
+    assert s.embedder.encode("query") == "encoded query"
     assert captured["model_name"] == r"C:\cache\multilingual-e5-small"
     assert captured["kwargs"] == {
         "backend": "onnx",
@@ -1153,6 +1159,155 @@ def test_onnx_embedder_uses_cached_local_snapshot(monkeypatch) -> None:
         },
         "local_files_only": True,
     }
+
+
+_DML = "DmlExecutionProvider"
+_CPU = "CPUExecutionProvider"
+_DEVICE_LOST = "DXGI_ERROR_DEVICE_REMOVED (0x887A0005)"
+
+
+def _onnx_searcher(monkeypatch, tmp_path, provider=_DML):
+    import sentence_transformers
+
+    from rag_catalog.core import rag_core
+
+    snapshot = tmp_path / "multilingual-e5-small"
+    snapshot.mkdir()
+    model_factory = Mock()
+    monkeypatch.setattr(sentence_transformers, "SentenceTransformer", model_factory)
+    qdrant = Mock()
+    qdrant.get_collection.return_value = SimpleNamespace(payload_schema={})
+    qdrant.query_points.return_value = SimpleNamespace(points=[
+        SimpleNamespace(score=0.9, payload={"type": "file_metadata", "path": "report.pdf"}),
+    ])
+    monkeypatch.setattr(rag_core, "create_qdrant_client", lambda **_kwargs: qdrant)
+    monkeypatch.setattr(rag_core, "TelemetryDB", lambda _path: _FakeTelemetry())
+    searcher = RAGSearcher({
+        "embedding_model": str(snapshot),
+        "embedding_backend": "onnx",
+        "embedding_onnx_provider": provider,
+        "embedding_onnx_file_name": "onnx/model.onnx",
+        "qdrant_db_path": str(tmp_path),
+    })
+    return searcher, model_factory
+
+
+@pytest.mark.parametrize(("stage", "failure"), [
+    ("encode", UnicodeDecodeError("utf-8", b"onnxruntime DirectML: \xdd ", 22, 23, "invalid continuation byte")),
+    ("encode", RuntimeError(_DEVICE_LOST)),
+    ("encode", RuntimeError("HRESULT 887A0005")),
+    ("load", RuntimeError(_DEVICE_LOST)),
+], ids=["native-decode", "device-lost", "bare-hresult", "initial-load"])
+def test_search_retries_directml_failure_on_cpu_and_keeps_model(monkeypatch, tmp_path, stage, failure):
+    searcher, model_factory = _onnx_searcher(monkeypatch, tmp_path)
+    gpu = Mock()
+    gpu.encode.side_effect = failure
+    cpu = Mock(wraps=_FakeEmbedder())
+    model_factory.side_effect = [failure if stage == "load" else gpu, cpu]
+
+    for query in ("first", "second"):
+        assert [hit["path"] for hit in searcher.search(query)] == ["report.pdf"]
+
+    assert model_factory.call_args_list == [
+        call(
+            searcher.config["embedding_model"],
+            backend="onnx",
+            local_files_only=True,
+            model_kwargs={"provider": provider, "file_name": "onnx/model.onnx"},
+        )
+        for provider in (_DML, _CPU)
+    ]
+    assert searcher.config["embedding_onnx_provider"] == _DML
+    assert gpu.encode.call_count == (0 if stage == "load" else 1)
+    assert cpu.encode.call_args_list == [
+        call("query: first", normalize_embeddings=True),
+        call("query: second", normalize_embeddings=True),
+    ]
+    assert [c.kwargs["query"] for c in searcher.qdrant.query_points.call_args_list] == [[0.1, 0.2, 0.3]] * 2
+    assert [entry["ok"] for entry in searcher.telemetry.search_calls] == [True, True]
+
+
+@pytest.mark.parametrize(("provider", "failure"), [
+    (_DML, RuntimeError("invalid model input shape")),
+    (_DML, UnicodeDecodeError("utf-8", b"text \xdd ", 5, 6, "invalid continuation byte")),
+    ("CUDAExecutionProvider", RuntimeError(_DEVICE_LOST)),
+    (_CPU, RuntimeError(_DEVICE_LOST)),
+], ids=["invalid-shape", "invalid-input-text", "cuda", "cpu"])
+def test_search_reports_unrelated_embedding_errors_without_retry(monkeypatch, tmp_path, provider, failure):
+    searcher, model_factory = _onnx_searcher(monkeypatch, tmp_path, provider)
+    model_factory.return_value.encode.side_effect = failure
+
+    with pytest.raises(RuntimeError) as error:
+        searcher.search("report")
+
+    assert str(failure) in str(error.value)
+    assert str(failure) in searcher.telemetry.search_calls[-1]["error"]
+    model_factory.assert_called_once()
+    model_factory.return_value.encode.assert_called_once()
+    searcher.qdrant.query_points.assert_not_called()
+
+
+@pytest.mark.parametrize(("gpu_stage", "cpu_stage"), [
+    ("encode", "encode"), ("encode", "load"), ("load", "load"),
+])
+def test_search_reports_cpu_failure_after_directml_fallback(monkeypatch, tmp_path, gpu_stage, cpu_stage):
+    searcher, model_factory = _onnx_searcher(monkeypatch, tmp_path)
+    gpu = Mock()
+    gpu_error = RuntimeError(_DEVICE_LOST)
+    gpu.encode.side_effect = gpu_error
+    cpu = Mock(wraps=_FakeEmbedder())
+    cpu_error = RuntimeError("CPU model failure")
+    gpu_load = gpu_error if gpu_stage == "load" else gpu
+    model_factory.side_effect = [gpu_load, cpu_error, cpu] if cpu_stage == "load" else [gpu_load, cpu]
+    if cpu_stage == "encode":
+        cpu.encode.side_effect = cpu_error
+
+    with pytest.raises(RuntimeError, match="CPU model failure"):
+        searcher.search("report")
+
+    assert [c.kwargs["model_kwargs"]["provider"] for c in model_factory.call_args_list] == [_DML, _CPU]
+    assert "CPU model failure" in searcher.telemetry.search_calls[-1]["error"]
+    searcher.qdrant.query_points.assert_not_called()
+
+    cpu.encode.side_effect = None
+    assert searcher.search("next request")[0]["path"] == "report.pdf"
+    expected_loads = [_DML, _CPU, _CPU] if cpu_stage == "load" else [_DML, _CPU]
+    assert [c.kwargs["model_kwargs"]["provider"] for c in model_factory.call_args_list] == expected_loads
+
+
+def test_concurrent_searches_share_cpu_fallback_model(monkeypatch, tmp_path):
+    searcher, model_factory = _onnx_searcher(monkeypatch, tmp_path)
+    loading_cpu, second_request = Event(), Event()
+    gpu = Mock()
+    gpu.encode.side_effect = RuntimeError(_DEVICE_LOST)
+    cpu = Mock(wraps=_FakeEmbedder())
+
+    def load_model(_model, *, model_kwargs, **_kwargs):
+        if model_kwargs["provider"] == _DML:
+            return gpu
+        loading_cpu.set()
+        assert second_request.wait(timeout=5)
+        return cpu
+
+    def expand_query(query):
+        if query == "second":
+            second_request.set()
+        return {}
+
+    model_factory.side_effect = load_model
+    searcher.telemetry.expand_search_query = expand_query
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(searcher.search, "first")
+        try:
+            assert loading_cpu.wait(timeout=5)
+            second = workers.submit(searcher.search, "second")
+            for request in (first, second):
+                assert request.result(timeout=5)[0]["path"] == "report.pdf"
+        finally:
+            second_request.set()
+
+    assert [c.kwargs["model_kwargs"]["provider"] for c in model_factory.call_args_list] == [_DML, _CPU]
+    assert sorted(c.args[0] for c in cpu.encode.call_args_list) == ["query: first", "query: second"]
 
 
 def test_refresh_fs_cache_uses_state_db_without_network_tree_walk(tmp_path: Path) -> None:
