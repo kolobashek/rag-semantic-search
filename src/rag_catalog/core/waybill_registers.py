@@ -369,4 +369,5 @@ def _write_sheet(ws, doc):
     ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
     ws.page_margins.left = ws.page_margins.right = 0.3
     ws.page_margins.top = ws.page_margins.bottom = 0.45
+    ws.page_margins.footer = 0.2
     ws.oddFooter.right.text = "Стр. &P из &N"

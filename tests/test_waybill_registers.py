@@ -123,6 +123,7 @@ def test_export_has_numeric_dates_formulas_zero_blank_and_both_signature_lines(a
     assert any("Исполнитель  _" in str(c.value) for c in sheet[10])
     assert any("Заказчик  _" in str(c.value) for c in sheet[10])
     assert sheet.page_setup.fitToWidth == 1
+    assert sheet.page_margins.bottom - sheet.page_margins.footer >= 0.25
 
 
 def test_changed_printed_form_invalidates_initial_snapshot_and_free_text_stays_optional(app):
