@@ -5,6 +5,7 @@ import shutil
 import stat
 import time
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -290,6 +291,68 @@ def test_purge_preserves_objects_referenced_outside_share(shared):
     service.shared_folders.purge(service, service.shared_folders.shares[0])
     assert service.storage.exists(node.storage_key)
     assert service.registry.get_file_by_path('other.txt').storage_key == node.storage_key
+
+
+def test_smb_inventory_does_not_block_independent_cloud_writes(shared, tmp_path):
+    service, _ = shared
+    bridge = service.shared_folders
+    src = tmp_path / 'input.txt'
+    src.write_bytes(b'local edits')
+    def ordinary():
+        service.create_folder(name='ordinary')
+        result = service.upload_file(parent_path='ordinary', filename='copy.txt', source_path=str(src))
+        service.delete_node(result['path'])
+        return result['path']
+
+    with ThreadPoolExecutor(1) as pool:
+        with bridge.lock:
+            path = pool.submit(ordinary).result(timeout=4)
+    assert service.registry.get_file_by_path(path).deleted_at
+    assert src.read_bytes() == b'local edits'
+
+
+def test_gc_defers_while_ordinary_upload_publishes(shared):
+    service, _ = shared
+    bridge = service.shared_folders
+    with bridge.connect() as conn:
+        conn.execute("INSERT INTO garbage VALUES ('pending-key')")
+    with ThreadPoolExecutor(1) as pool:
+        with bridge.publish_lock:
+            pool.submit(bridge.purge, service, bridge.shares[0]).result(timeout=4)
+    with bridge.connect() as conn:
+        assert conn.execute("SELECT storage_key FROM garbage").fetchone()[0] == 'pending-key'
+
+
+def test_busy_share_fails_before_staging_or_changing_files(shared, monkeypatch):
+    from filelock import Timeout
+    from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
+
+    service, root = shared
+    bridge = service.shared_folders
+    def busy():
+        raise Timeout('test-lock')
+    monkeypatch.setattr(bridge.lock, 'acquire', busy)
+    with pytest.raises(SharedWriteBusy):
+        service.create_folder(parent_path='Scans', name='not-yet')
+    assert not list(root.iterdir())
+    with bridge.connect() as conn:
+        assert not conn.execute('SELECT 1 FROM operations LIMIT 1').fetchone()
+
+
+def test_expiry_marker_before_registry_commit_is_recoverable(shared):
+    service, root = shared
+    (root / 'old.txt').write_text('old')
+    settle(service, root)
+    node = service.registry.get_file_by_path('Scans/old.txt')
+    service.delete_node(node.path)
+    past = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
+    with service.registry._connect() as conn:
+        conn.execute('UPDATE cloud_files SET deleted_at=? WHERE id=?', (past, node.id))
+    bridge = service.shared_folders
+    with bridge.connect() as conn:
+        conn.execute('INSERT INTO expired VALUES (?,?,?)', ('file', node.id, past))
+    bridge.purge(service, bridge.shares[0])
+    assert not service.storage.exists(node.storage_key)
 
 
 def test_role_permission_applies_to_current_and_future_users(shared):

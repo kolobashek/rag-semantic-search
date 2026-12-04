@@ -21,13 +21,17 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from .storage import compute_file_checksum
 
 _LOCKS: dict[str, FileLock] = {}
 _LOCKS_GUARD = threading.Lock()
 PRIVATE = '.rag-cloud'
+
+
+class SharedWriteBusy(Exception):
+    """Only raised before a mutation starts, so the client can retry."""
 
 
 def shared_write(method):
@@ -113,6 +117,8 @@ class SharedFolders:
         self.db_path = str(registry.db_path) + '.shared.sqlite3'
         with _LOCKS_GUARD:
             self.lock = _LOCKS.setdefault(self.db_path, FileLock(self.db_path + '.lock', timeout=5))
+            writers = self.db_path + '.publish.lock'
+            self.publish_lock = _LOCKS.setdefault(writers, FileLock(writers, timeout=5))
         with self.connect() as conn:
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS operations (
@@ -267,9 +273,23 @@ class SharedFolders:
                                             params.get('new_name') or (node.name if node else '')]))
             if self.mount(target) != share:
                 raise RuntimeError('Move across a shared folder boundary is not supported; copy first')
-        # The lock also protects content-addressed object GC from ordinary uploads.
-        with self.lock:
+        # Bulk imports can publish to both namespaces. Always take SMB first
+        # when both locks are needed, including during object GC.
+        bulk = action in {'import_from_folder', 'bootstrap_from_catalog'}
+        lock = self.lock if share or bulk else self.publish_lock
+        try:
+            acquired = lock.acquire()
+        except Timeout as exc:
+            raise SharedWriteBusy from exc
+        with acquired:
             if share is None:
+                if bulk:
+                    try:
+                        publish = self.publish_lock.acquire()
+                    except Timeout as exc:
+                        raise SharedWriteBusy from exc
+                    with publish:
+                        return method(service, **params)
                 return method(service, **params)
             self._ready(share)
             path = clean_path(path)
@@ -430,14 +450,17 @@ class SharedFolders:
                     with self.registry._connect() as conn:
                         conn.execute('UPDATE cloud_files SET source_mtime=? WHERE path=?', (info.st_mtime, path))
                 imported += 1
-        with self.lock:
-            self._ready(share)
-            deleted_folders = []
-            for row in sorted(self.rows(share), key=lambda r: (r['path'].count('/'), r['kind'] != 'folder')):
-                path = row['path']
-                if path == share.path or path in inventory:
-                    continue
-                if any(path.startswith(folder + '/') for folder in deleted_folders):
+        deleted_folders = []
+        missing = [row for row in self.rows(share)
+                   if row['path'] != share.path and row['path'] not in inventory]
+        for row in sorted(missing, key=lambda r: (r['path'].count('/'), r['kind'] != 'folder')):
+            path = row['path']
+            if any(path.startswith(folder + '/') for folder in deleted_folders):
+                continue
+            with self.lock:
+                self._ready(share)
+                node = self.registry.get_node_by_path(path)
+                if not node or node.deleted_at or node.id != row['id'] or node.updated_at != row['updated_at']:
                     continue
                 # Recheck absence under the lock: a concurrent cloud write may
                 # have created it after the inventory was taken.
@@ -449,6 +472,8 @@ class SharedFolders:
                 service.delete_node.__wrapped__(service, path)
                 if row['kind'] == 'folder':
                     deleted_folders.append(path)
+        with self.lock:
+            self._ready(share)
             self.purge(service, share)
             with self.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO status VALUES (?,?,?,?,?)',
@@ -468,8 +493,15 @@ class SharedFolders:
 
     def purge(self, service, share):
         cutoff = datetime.now(timezone.utc) - timedelta(days=share.retention_days)
+        with self.connect() as state:
+            marked = set(map(tuple, state.execute('SELECT kind,id,deleted_at FROM expired')))
         for row in self.rows(share, deleted=True):
             if datetime.fromisoformat(row['deleted_at']) > cutoff:
+                continue
+            # A marker alone can precede a crash. Only skip file cleanup after
+            # the registry transaction also cleared the content reference.
+            if ((row['kind'], row['id'], row['deleted_at']) in marked
+                    and (row['kind'] == 'folder' or not row['storage_key'])):
                 continue
             with self.connect() as state:
                 state.execute('INSERT OR IGNORE INTO expired VALUES (?,?,?)',
@@ -487,13 +519,18 @@ class SharedFolders:
         with self.connect() as conn:
             keys = [r[0] for r in conn.execute('SELECT storage_key FROM garbage LIMIT 100')]
         for key in keys:
-            with self.registry._connect() as conn:
-                used = conn.execute('SELECT 1 FROM cloud_file_versions WHERE storage_key=? UNION ALL '
-                                    'SELECT 1 FROM cloud_files WHERE storage_key=? LIMIT 1', (key, key)).fetchone()
-            if not used:
-                service.storage.delete(key)
-            with self.connect() as conn:
-                conn.execute('DELETE FROM garbage WHERE storage_key=?', (key,))
+            try:
+                publish = self.publish_lock.acquire(timeout=0)
+            except Timeout:
+                break  # Durable intent remains for the next scan.
+            with publish:
+                with self.registry._connect() as conn:
+                    used = conn.execute('SELECT 1 FROM cloud_file_versions WHERE storage_key=? UNION ALL '
+                                        'SELECT 1 FROM cloud_files WHERE storage_key=? LIMIT 1', (key, key)).fetchone()
+                if not used:
+                    service.storage.delete(key)
+                with self.connect() as conn:
+                    conn.execute('DELETE FROM garbage WHERE storage_key=?', (key,))
         with self.connect() as conn:
             expired = conn.execute("SELECT id FROM operations WHERE mount=? AND status IN ('done','staged') AND expires<?",
                                    (share.path, time.time())).fetchall()

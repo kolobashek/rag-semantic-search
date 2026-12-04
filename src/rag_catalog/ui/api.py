@@ -27,7 +27,7 @@ from typing import Annotated, Any, Dict, List
 
 from fastapi import File, Header, HTTPException, Request, Response, UploadFile
 from itsdangerous import BadData, URLSafeTimedSerializer
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from nicegui import app
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from rag_catalog.core.client_diagnostics import MAX_LOG_BYTES, ClientDiagnosticsDB
 from rag_catalog.core.client_logs import MAX_EVENTS_PER_BATCH, ingest_client_events
 from rag_catalog.core.cloud_drive import CloudDriveService
+from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 from rag_catalog.core.cloud_drive.operations import cloud_drive_backup_freshness, cloud_drive_operations_health
 from rag_catalog.core.rag_core import RAGSearcher, load_config
 from rag_catalog.core.sqlite_runtime import cached_database
@@ -111,6 +112,12 @@ _ACTIVE_PREVIEW_MEDIA_TYPES = {
 def _normalise_correlation_id(value: str) -> str:
     candidate = str(value or "").strip()
     return candidate if _CORRELATION_ID_PATTERN.fullmatch(candidate) else uuid.uuid4().hex
+
+
+@app.exception_handler(SharedWriteBusy)
+async def _shared_write_busy(request: Request, exc: SharedWriteBusy) -> JSONResponse:
+    return JSONResponse(status_code=503, headers={"Retry-After": "5"},
+                        content={"detail": "Хранилище занято. Повторите запись через несколько секунд."})
 
 
 @app.middleware("http")
