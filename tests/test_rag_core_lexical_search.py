@@ -207,6 +207,29 @@ def test_clear_filesystem_cache_forces_rescan(tmp_path: Path) -> None:
     assert [x["filename"] for x in refreshed] == ["new.pdf"]
 
 
+def test_metadata_cache_ttl_starts_after_slow_scan_finishes(tmp_path, monkeypatch):
+    from rag_catalog.core import rag_core
+
+    (tmp_path / "old.pdf").touch()
+    searcher = _searcher_with_catalog(tmp_path)
+    current_time = 1000.0
+    walk = rag_core.os.walk
+
+    def slow_walk(path):
+        nonlocal current_time
+        current_time += rag_core.FS_CACHE_TTL_SEC + 1
+        return walk(path)
+
+    monkeypatch.setattr(rag_core.time, "time", lambda: current_time)
+    monkeypatch.setattr(rag_core.os, "walk", slow_walk)
+    first = searcher._refresh_fs_cache()
+    (tmp_path / "new.pdf").touch()
+    current_time += rag_core.FS_CACHE_TTL_SEC - 1
+    assert searcher._refresh_fs_cache() is first
+    current_time += 1
+    assert {row["filename"] for row in searcher._refresh_fs_cache()} == {"old.pdf", "new.pdf"}
+
+
 def test_metadata_candidate_index_supports_prefix_stems(tmp_path: Path) -> None:
     from rag_catalog.core.retrieval import prepare_bm25_items
 

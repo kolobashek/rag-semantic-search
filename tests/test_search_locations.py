@@ -1,5 +1,6 @@
 import asyncio
 import io
+import sqlite3
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ from fastapi import HTTPException
 
 from rag_catalog.core import archive_preview
 from rag_catalog.core.cloud_drive import CloudDriveService
-from rag_catalog.core.index_state_db import IndexStateDB
 from rag_catalog.core.rag_core import RAGSearcher
 from rag_catalog.ui import api, helpers
 
@@ -48,13 +48,14 @@ def test_quick_gate_keeps_all_terms_across_folder_and_name(tmp_path):
     assert [r['filename'] for r in found] == ['УСТАВ.pdf']
 
 
-def test_metadata_cache_can_read_index_when_mapped_drive_is_offline(tmp_path, monkeypatch):
+def test_metadata_cache_can_read_legacy_index_when_mapped_drive_is_offline(tmp_path):
     catalog = tmp_path / 'offline'
     state_path = tmp_path / 'index_state.db'
-    state_path.touch()
-    rows = [{'full_path': str(catalog / 'TSK' / 'docs.rar') + '::inner/УСТАВ.pdf', 'extension': '.pdf'}]
-    monkeypatch.setattr(IndexStateDB, '__init__', lambda self, *a: None)
-    monkeypatch.setattr(IndexStateDB, 'iter_search_entries', lambda self: rows)
+    with sqlite3.connect(state_path) as db:
+        db.execute('CREATE TABLE state_entries(full_path TEXT PRIMARY KEY, mtime REAL, size_bytes INTEGER, extension TEXT)')
+        db.execute('INSERT INTO state_entries VALUES (?, 0, 0, ?)',
+                   (str(catalog / 'TSK' / 'docs.rar') + '::inner/УСТАВ.pdf', '.pdf'))
+        schema_version = db.execute('PRAGMA schema_version').fetchone()
     s = object.__new__(RAGSearcher)
     s.config = {'catalog_path': str(catalog), 'qdrant_db_path': str(tmp_path)}
     s._fs_cache = {'ts': 0., 'items': []}
@@ -63,6 +64,8 @@ def test_metadata_cache_can_read_index_when_mapped_drive_is_offline(tmp_path, mo
     assert files[0]['filename'] == 'УСТАВ.pdf'
     assert files[0]['path'].endswith('docs.rar/inner/УСТАВ.pdf')
     assert all('::' not in item['path'] for item in items if item['kind'] == 'folder')
+    with sqlite3.connect(state_path) as db:
+        assert db.execute('PRAGMA schema_version').fetchone() == schema_version
 
 
 def test_tree_does_not_enumerate_child_files(cloud, monkeypatch):

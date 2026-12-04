@@ -572,14 +572,16 @@ class IndexStateDB:
         """Return only fields required to build the filename/path search cache."""
         with self._lock:
             with self._connect() as conn:
+                # This reads every row. An ordered lookup through the non-covering
+                # path index would seek back into the table once per file on disk.
                 cur = conn.execute(
                     """
                     SELECT full_path, mtime, size_bytes, extension
-                    FROM state_entries
+                    FROM state_entries NOT INDEXED
                     ORDER BY full_path
                     """
                 )
-                return [dict(row) for row in cur.fetchall()]
+                return [dict(row) for row in cur]
 
     def find_by_content_hash(self, content_hash: str, *, exclude_path: str = "") -> Optional[Dict[str, Any]]:
         value = str(content_hash or "").strip()

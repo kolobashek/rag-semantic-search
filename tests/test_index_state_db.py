@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from rag_catalog.core.index_state_db import IndexStateDB
+
+
+def test_search_entries_keep_sqlite_path_collation_and_storage_types(tmp_path):
+    path = tmp_path / "index_state.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE state_entries(full_path TEXT COLLATE NOCASE PRIMARY KEY, mtime REAL, size_bytes INTEGER, extension TEXT)")
+        db.executemany("INSERT INTO state_entries VALUES (?, 1.25, 4, '.pdf')",
+                       [(b"binary",), ("B.pdf",), ("a.pdf",)])
+
+    rows = IndexStateDB(str(path), read_only=True).iter_search_entries()
+
+    assert [row["full_path"] for row in rows] == ["a.pdf", "B.pdf", b"binary"]
+    assert rows[0] == {"full_path": "a.pdf", "mtime": 1.25, "size_bytes": 4, "extension": ".pdf"}
 
 
 def test_state_db_upsert_get_delete_and_count(tmp_path: Path) -> None:

@@ -1121,19 +1121,18 @@ class RAGSearcher:
     def _refresh_fs_cache(self) -> List[Dict[str, Any]]:
         lock = self.__dict__.setdefault('_fs_refresh_lock', threading.RLock())
         with lock:
-            return self._refresh_fs_cache_locked()
+            cache = getattr(self, "_fs_cache", {})
+            cached = cache.get("items")
+            if cached and time.time() - float(cache.get("ts") or 0) < FS_CACHE_TTL_SEC:
+                return cached
+            items = self._load_fs_cache_items()
+            self._fs_cache = {"ts": time.time(), "items": items}
+            return items
 
-    def _refresh_fs_cache_locked(self) -> List[Dict[str, Any]]:
-        now = time.time()
-        cache = getattr(self, "_fs_cache", {"ts": 0.0, "items": []})
-        cached = cache.get("items") or []
-        if cached and now - float(cache.get("ts") or 0) < FS_CACHE_TTL_SEC:
-            return cached
-
+    def _load_fs_cache_items(self) -> List[Dict[str, Any]]:
         config = getattr(self, "config", {})
         catalog_path = str(config.get("catalog_path") or "").strip()
         if not catalog_path:
-            self._fs_cache = {"ts": now, "items": []}
             return []
         root = Path(catalog_path)
 
@@ -1142,7 +1141,7 @@ class RAGSearcher:
         state_db_path = self._state_db_path()
         if state_db_path and state_db_path.exists():
             try:
-                entries = IndexStateDB(str(state_db_path)).iter_search_entries()
+                entries = IndexStateDB(str(state_db_path), read_only=True).iter_search_entries()
                 folder_seen: set[str] = set()
 
                 def add_folder(rel_folder: str) -> None:
@@ -1191,20 +1190,16 @@ class RAGSearcher:
                     for idx in range(1, len(parent_parts) + 1):
                         add_folder("\\".join(parent_parts[:idx]))
                     if len(items) >= max_items:
-                        self._fs_cache = {"ts": now, "items": items}
                         return items
                 if items:
-                    self._fs_cache = {"ts": now, "items": items}
                     return items
                 for dirpath, dirnames, _filenames in os.walk(root):
                     base = Path(dirpath)
                     for dirname in dirnames:
                         add_folder(str((base / dirname).relative_to(root)))
                         if len(items) >= max_items:
-                            self._fs_cache = {"ts": now, "items": items}
                             return items
                 if items:
-                    self._fs_cache = {"ts": now, "items": items}
                     return items
             except Exception:
                 items = []
@@ -1222,7 +1217,6 @@ class RAGSearcher:
                     "extension": "",
                 })
                 if len(items) >= max_items:
-                    self._fs_cache = {"ts": now, "items": items}
                     return items
             for filename in filenames:
                 p = base / filename
@@ -1245,9 +1239,7 @@ class RAGSearcher:
                     "modified": modified,
                 })
                 if len(items) >= max_items:
-                    self._fs_cache = {"ts": now, "items": items}
                     return items
-        self._fs_cache = {"ts": now, "items": items}
         return items
 
     def _state_db_path(self) -> Optional[Path]:
@@ -1267,13 +1259,15 @@ class RAGSearcher:
 
     def clear_filesystem_cache(self) -> None:
         """Force the next lexical catalog search to rescan the filesystem."""
-        self._fs_cache = {"ts": 0.0, "items": []}
-        self._metadata_index_source = 0
-        self._metadata_token_docs = {}
-        self._metadata_sorted_tokens = ()
-        self._metadata_needle_docs = OrderedDict()
-        self._metadata_corpus_size = 0
-        self._metadata_average_doc_length = 0.0
+        lock = self.__dict__.setdefault('_fs_refresh_lock', threading.RLock())
+        with lock:
+            self._fs_cache = {"ts": 0.0, "items": []}
+            self._metadata_index_source = 0
+            self._metadata_token_docs = {}
+            self._metadata_sorted_tokens = ()
+            self._metadata_needle_docs = OrderedDict()
+            self._metadata_corpus_size = 0
+            self._metadata_average_doc_length = 0.0
 
     def _prepare_metadata_search_item(self, item: Dict[str, Any]) -> None:
         if isinstance(item.get("_search_name_terms"), set):
