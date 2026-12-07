@@ -28,6 +28,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
     private bool _hasSnapshot;
     private readonly HydrationRequests _hydrations = new();
     private readonly SemaphoreSlim _hydrationSlots = new(4, 4);
+    private readonly VerifiedDownloads _verifiedDownloads = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingLocalChanges =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _internalDeletePaths =
@@ -44,6 +45,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
     private readonly string _root;
     private FileSystemWatcher? _watcher;
     private Task? _localSyncTask;
+    private Task? _integrityTask;
     private CF_CONNECTION_KEY _connectionKey;
     private bool _connected;
     private string _cursor = "";
@@ -86,6 +88,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         _status.SetState(ClientRunState.Syncing, "Подготовка облачной папки…");
         Directory.CreateDirectory(_root);
         await SyncRootRegistrar.EnsureRegisteredAsync(_config, _root, cancellationToken);
+        _integrityTask = Task.Run(() => IntegrityLoopAsync(_localSyncShutdown.Token));
         ConnectSyncRoot();
         if (_config.MountAsDrive)
         {
@@ -257,7 +260,8 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                         NodeType = "file", SizeBytes = 663418,
                     }).ToArray();
                 nodes = [.. nodes,
-                    new CloudNode { Path = "hydration-a.pdf", NodeType = "file", SizeBytes = 301561 },
+                    new CloudNode { Path = "hydration-a.pdf", NodeType = "file", SizeBytes = 301561,
+                        Checksum = SelfTest.HydrationTestHandler.Checksum(301561, false) },
                     new CloudNode { Path = "hydration-b.pdf", NodeType = "file", SizeBytes = 350809 },
                 ];
                 SelfTest.HydrationTestHandler hydrationHandler = new();
@@ -289,7 +293,18 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                 }
                 if (errors > 0 || provider._namespaceIncomplete)
                     throw new InvalidOperationException($"Native fixture failed: {errors} unreadable entries");
+                CloudNode verified = provider._nodes["hydration-a.pdf"];
+                string verifiedPath = CloudPath.LocalPath(replacement, verified.Path);
+                int requestsBefore = hydrationHandler.Requests;
+                if (await CheckResidentCopyAsync(verifiedPath, verified, CancellationToken.None) is not null
+                    || hydrationHandler.Requests != requestsBefore)
+                    throw new InvalidOperationException("Integrity audit recalled an offline fixture.");
                 await SelfTest.TestNativeHydrationReadsAsync(replacement);
+                if (await CheckResidentCopyAsync(verifiedPath, verified, CancellationToken.None) != true)
+                    throw new InvalidOperationException("Could not verify a fully hydrated fixture from disk.");
+                CloudNode wrong = new() { Path = verified.Path, SizeBytes = verified.SizeBytes, Checksum = new string('A', 64) };
+                if (await CheckResidentCopyAsync(verifiedPath, wrong, CancellationToken.None) != false)
+                    throw new InvalidOperationException("A disk checksum mismatch was not detected.");
                 if (hydrationHandler.PeakActiveRequests is < 2 or > 4)
                     throw new InvalidOperationException("Hydration did not respect bounded concurrent downloads.");
                 await provider.TestNativeRemoteRemovalAsync(hydrationHandler);
@@ -489,6 +504,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                             CloudFilePinning.SetPinState(localPath, pinned: true, recursive: false);
                             CloudFilePinning.HydrateFile(localPath);
                         }, token);
+                        QueueIntegrityCheck(node.Path);
                     });
             }
 
@@ -685,6 +701,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             {
                 if (_openFiles.TryRemove(cloudPath, out _))
                 {
+                    QueueIntegrityCheck(cloudPath);
                     return;
                 }
             }
@@ -700,6 +717,12 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         _watcher?.Dispose();
         _watcher = null;
         _localSyncShutdown.Cancel();
+        _integrityQueue.Writer.TryComplete();
+        if (_integrityTask is not null)
+        {
+            try { await _integrityTask; }
+            catch (OperationCanceledException) when (_localSyncShutdown.IsCancellationRequested) { }
+        }
         if (_localSyncTask is not null)
         {
             try
@@ -1339,9 +1362,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             && _state.LocalFingerprints.GetValueOrDefault(cloudPath, "")
                 .Equals(fingerprint, StringComparison.Ordinal))
         {
-            CloudFilePinning.ConvertToPlaceholder(localPath, cloudPath);
-            _state.LocalFingerprints[cloudPath] = LocalFingerprint(localPath);
-            _store.SaveState(_state);
+            // Size and mtime can survive a corrupt copy. Don't promote it or upload over the original.
+            var reference = GetRemoteNode(cloudPath);
+            if (reference is null || !await TryAdoptMatchingRemoteFileAsync(
+                    cloudPath, localPath, reference, false, cancellationToken))
+                throw new IOException("download_integrity: не удалось подтвердить локальную копию; оба файла сохранены.");
             return;
         }
         CloudNode? remote = managed ? null : GetRemoteNode(cloudPath);
@@ -2009,12 +2034,19 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
 
     private async Task HydrateAsync(HydrationRequest request, CancellationToken cancellationToken)
     {
+        CloudNode? node;
         lock (_nodesSync)
         {
-            if (_hasSnapshot && !_nodes.ContainsKey(request.CloudPath))
+            node = _nodes.GetValueOrDefault(request.CloudPath);
+            if (node is null && !_hasSnapshot)
+                throw new IOException("Список файлов ещё не получен; повторите открытие.");
+            if (node is null)
                 throw new FileNotFoundException("Cloud entry was removed or is no longer visible; local data is preserved.");
         }
+        if (node.IsFolder || node.SizeBytes != request.FileSize)
+            throw new InvalidDataException("download_integrity: размер файла изменился, требуется обновить список.");
         (long start, long end) = HydrationRange(request.FileSize, request.Offset, request.Length);
+        bool verifyWhole = start < end && request.FileSize <= TransferChunkBytes && node.Checksum.Length > 0;
         long position = start;
         while (position < end)
         {
@@ -2023,19 +2055,28 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             await _hydrationSlots.WaitAsync(cancellationToken);
             try
             {
-                byte[] bytes = await _api.DownloadRangeAsync(request.CloudPath, position, length, cancellationToken);
-                if (bytes.Length != length)
-                {
-                    throw new EndOfStreamException($"Получено {bytes.Length} байт вместо {length}.");
-                }
-                TransferData(request, position, bytes);
-                position += bytes.Length;
+                byte[] bytes = verifyWhole
+                    ? await _verifiedDownloads.GetAsync(request.CloudPath, node.Checksum, request.TransferKey,
+                        token => _api.DownloadRangeAsync(request.CloudPath, 0, checked((int)request.FileSize), request.FileSize, token),
+                        cancellationToken)
+                    : await _api.DownloadRangeAsync(request.CloudPath, position, length, request.FileSize, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (GetRemoteNode(request.CloudPath) is not { } current || NodeSignature(current) != NodeSignature(node))
+                    throw new IOException("Облачная версия изменилась во время загрузки.");
+                TransferData(request, position, bytes, verifyWhole ? (int)position : 0, length);
+                position += length;
             }
             finally
             {
                 _hydrationSlots.Release();
             }
         }
+    }
+
+    internal static void VerifyDownloadedBytes(byte[] bytes, string checksum)
+    {
+        if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(checksum, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("download_integrity: SHA-256 загруженного файла не совпадает с облаком.");
     }
 
     internal static (long Start, long End) HydrationRange(long fileSize, long offset, long length)
@@ -2054,9 +2095,9 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         return (offset / Alignment * Alignment, end);
     }
 
-    private static unsafe void TransferData(HydrationRequest request, long offset, byte[] bytes)
+    private static unsafe void TransferData(HydrationRequest request, long offset, byte[] bytes, int bufferOffset, int length)
     {
-        fixed (byte* buffer = bytes)
+        fixed (byte* buffer = bytes.AsSpan(bufferOffset, length))
         {
             CF_OPERATION_INFO operation = CreateOperationInfo(request);
             CF_OPERATION_PARAMETERS parameters = new()
@@ -2067,7 +2108,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             parameters.TransferData.CompletionStatus = (NTSTATUS)0;
             parameters.TransferData.Buffer = buffer;
             parameters.TransferData.Offset = offset;
-            parameters.TransferData.Length = bytes.Length;
+            parameters.TransferData.Length = length;
             PInvoke.CfExecute(operation, ref parameters).ThrowOnFailure();
         }
     }

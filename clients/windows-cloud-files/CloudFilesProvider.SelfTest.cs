@@ -19,6 +19,24 @@ internal sealed partial class CloudFilesProvider
         {
             using CloudDriveApi api = new(config.Server, "test", handler);
             await using CloudFilesProvider provider = new(config, store, api);
+            string ordinary = Path.Combine(root, "unchanged-size.pdf");
+            File.WriteAllBytes(ordinary, [0, 0, 0]);
+            CloudNode original = new() { Path = "unchanged-size.pdf", NodeType = "file", SizeBytes = 3,
+                Checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(new byte[] { 1, 2, 3 })) };
+            provider._nodes[original.Path] = original;
+            provider._state.ManagedPaths.Add(original.Path);
+            provider._state.LocalFingerprints[original.Path] = LocalFingerprint(ordinary);
+            try
+            {
+                await provider.SyncLocalFileAsync(original.Path, CancellationToken.None);
+                throw new InvalidOperationException("Corrupt ordinary file was marked in sync");
+            }
+            catch (IOException ex) when (ex.Message.Contains("download_integrity")) { }
+            CheckRemoval(handler.Requests == 0 && File.ReadAllBytes(ordinary).All(b => b == 0)
+                && !CloudFilePinning.IsPlaceholder(ordinary), "mismatch uploaded or local edits lost");
+            provider._nodes.Remove(original.Path);
+            provider._state.ManagedPaths.Remove(original.Path);
+            provider._state.LocalFingerprints.Remove(original.Path);
             string path = Path.Combine(root, "edited.txt");
             File.WriteAllText(path, "unsynchronized local edit");
             provider._state.ManagedPaths.Add("edited.txt");

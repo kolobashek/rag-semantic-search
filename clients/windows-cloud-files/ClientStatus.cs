@@ -24,6 +24,7 @@ internal sealed class ClientStatusModel
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, string> _fileErrors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _integrityErrors = new(StringComparer.OrdinalIgnoreCase);
     private int _syncIssues;
     private string _syncIssueMessage = "";
     private ClientStatusSnapshot _current = new(
@@ -73,7 +74,7 @@ internal sealed class ClientStatusModel
                 ? $"Загружается файлов: {current.ActiveTransfers}"
                 : "Синхронизировано",
             ObjectCount = objectCount,
-            LastSync = _syncIssues == 0 && _fileErrors.Count == 0 ? lastSync : current.LastSync,
+            LastSync = _syncIssues == 0 && _fileErrors.Count == 0 && _integrityErrors.Count == 0 ? lastSync : current.LastSync,
             LastError = "",
         });
     }
@@ -93,6 +94,18 @@ internal sealed class ClientStatusModel
         Update(current =>
         {
             _fileErrors.Remove(cloudPath);
+            return current;
+        });
+    }
+
+    public void SetIntegrityError(string path, string? error)
+    {
+        lock (_sync)
+            if (_integrityErrors.GetValueOrDefault(path) == error) return;
+        Update(current =>
+        {
+            if (error is null) _integrityErrors.Remove(path);
+            else _integrityErrors[path] = error;
             return current;
         });
     }
@@ -159,14 +172,14 @@ internal sealed class ClientStatusModel
         lock (_sync)
         {
             _current = updater(_current);
-            if ((_syncIssues > 0 || _fileErrors.Count > 0)
+            if ((_syncIssues > 0 || _fileErrors.Count > 0 || _integrityErrors.Count > 0)
                 && _current.State is ClientRunState.UpToDate or ClientRunState.Syncing or ClientRunState.Error)
             {
                 _current = _current with
                 {
                     State = ClientRunState.Error,
                     Message = "Есть несинхронизированные файлы",
-                    LastError = _fileErrors.Count > 0 ? _fileErrors.Values.First() : _syncIssueMessage,
+                    LastError = _integrityErrors.Values.FirstOrDefault() ?? _fileErrors.Values.FirstOrDefault() ?? _syncIssueMessage,
                 };
             }
             snapshot = _current;

@@ -74,6 +74,18 @@ internal static partial class CloudFilePinning
 
     internal static string ReadPlaceholderIdentity(string path) => ReadPlaceholderIdentity(path, out _);
 
+    internal static bool IsResidentCleanCopy(string path, string expectedIdentity)
+    {
+        using SafeFileHandle handle = CreateFile(NativePath(path), FileReadAttributes,
+            FileShareRead | FileShareWrite | FileShareDelete, 0, OpenExisting,
+            FileFlagBackupSemantics | 0x00200000, 0);
+        if (handle.IsInvalid || GetFileInformationByHandleEx(handle, 9, out var tag, 8) == 0) return false;
+        uint state = CfGetPlaceholderStateFromAttributeTag(tag.Attributes, tag.Tag);
+        // Only a fully resident, in-sync placeholder. Never recall content to audit it.
+        if ((state & 0x39) != 0x09 || (tag.Attributes & (uint)FileAttributes.Directory) != 0) return false;
+        return DecodePlaceholderIdentity(handle).Equals(expectedIdentity, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static string ReadPlaceholderIdentity(string path, out bool needsCloudData)
     {
         using SafeFileHandle handle = CreateFile(NativePath(path), FileReadAttributes,
@@ -87,6 +99,11 @@ internal static partial class CloudFilePinning
         uint state = CfGetPlaceholderStateFromAttributeTag(tag.Attributes, tag.Tag);
         if (state == uint.MaxValue || (state & 1) == 0) throw new IOException("Unknown placeholder residency.");
         needsCloudData = (state & 0x10) != 0; // CF_PLACEHOLDER_STATE_PARTIAL
+        return DecodePlaceholderIdentity(handle);
+    }
+
+    private static string DecodePlaceholderIdentity(SafeFileHandle handle)
+    {
         Span<byte> buffer = stackalloc byte[8192];
         PInvoke.CfGetPlaceholderInfo(handle, CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_BASIC, buffer).ThrowOnFailure();
         CF_PLACEHOLDER_BASIC_INFO info = MemoryMarshal.Read<CF_PLACEHOLDER_BASIC_INFO>(buffer);

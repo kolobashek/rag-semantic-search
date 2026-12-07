@@ -59,6 +59,8 @@ internal static class SelfTest
         public int Requests => Volatile.Read(ref _requests);
         public int PeakActiveRequests => Volatile.Read(ref _peak);
         internal static byte ExpectedByte(long offset, bool second) => (byte)((offset * 31 + (second ? 73 : 19)) % 251);
+        internal static string Checksum(int size, bool second) => Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Enumerable.Range(0, size).Select(i => ExpectedByte(i, second)).ToArray()));
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
@@ -182,6 +184,8 @@ internal static class SelfTest
 
     public static void Run()
     {
+        TestDownloadIntegrity();
+        TestVerifiedCacheAsync().GetAwaiter().GetResult();
         Equal(typeof(SelfTest).Assembly.GetName().Version!.ToString(3), AppDefaults.Version);
         Equal(true, SyncRootRegistrar.CanReuseRegistration("Provider!A", "provider!a"));
         Equal(false, SyncRootRegistrar.CanReuseRegistration("other", "Provider!A"));
@@ -528,6 +532,62 @@ internal static class SelfTest
                 Directory.Delete(temporary, true);
             }
         }
+    }
+
+    private static async Task TestVerifiedCacheAsync()
+    {
+        VerifiedDownloads cache = new();
+        byte[] source = [1, 2, 3];
+        string checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(source));
+        int calls = 0;
+        Task<byte[]> Fetch(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return Task.FromResult(++calls == 1 ? new byte[3] : source);
+        }
+        bool rejected = false;
+        try { await cache.GetAsync("same.pdf", checksum, 7, Fetch, CancellationToken.None); }
+        catch (InvalidDataException) { rejected = true; }
+        Equal(true, rejected);
+        await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => cache.GetAsync("same.pdf", checksum, 7, Fetch, CancellationToken.None)));
+        Equal(2, calls);
+        await cache.GetAsync("same.pdf", checksum, 8, Fetch, CancellationToken.None);
+        Equal(3, calls);
+    }
+
+    private static void TestDownloadIntegrity()
+    {
+        byte[] source = Enumerable.Repeat((byte)31, 170000).ToArray();
+        string checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(source));
+        CloudFilesProvider.VerifyDownloadedBytes(source, checksum.ToLowerInvariant());
+        Array.Clear(source, 102400, 61440);
+        Throws<InvalidDataException>(() => CloudFilesProvider.VerifyDownloadedBytes(source, checksum));
+        using HttpResponseMessage response = new(System.Net.HttpStatusCode.PartialContent) { Content = new ByteArrayContent(new byte[4096]) };
+        void Check() => CloudDriveApi.ValidateDownloadHeaders(response, 4096, 4096, 16384);
+        Throws<InvalidDataException>(Check);
+        response.Content.Headers.ContentRange = new(0, 4095, 16384);
+        Throws<InvalidDataException>(Check);
+        response.Content.Headers.ContentRange = new(4096, 8191, 20000);
+        Throws<InvalidDataException>(Check);
+        response.Content.Headers.ContentRange = new(4096, 8191, 16384);
+        Check();
+        response.Content.Headers.ContentLength = 4000;
+        Throws<InvalidDataException>(Check);
+        response.Content.Headers.ContentLength = 4096;
+        response.Content.Headers.ContentRange = null;
+        response.StatusCode = System.Net.HttpStatusCode.OK;
+        Throws<InvalidDataException>(Check);
+        CloudDriveApi.ValidateDownloadHeaders(response, 0, 4096, 4096);
+        response.Content.Headers.ContentLength = 16384;
+        Check();
+        ClientStatusModel status = new();
+        status.SetIntegrityError("test.pdf", "mismatch");
+        status.BeginTransfer("test.pdf");
+        status.EndTransfer("test.pdf");
+        Equal(ClientRunState.Error, status.Current.State);
+        status.SetIntegrityError("test.pdf", null);
+        status.SetInventory(1, DateTimeOffset.UtcNow);
+        Equal(ClientRunState.UpToDate, status.Current.State);
     }
 
     private static void TestNavigationVisibility()

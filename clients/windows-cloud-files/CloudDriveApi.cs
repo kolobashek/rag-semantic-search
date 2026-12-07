@@ -364,8 +364,11 @@ internal sealed class CloudDriveApi : IDisposable
         string cloudPath,
         long offset,
         int length,
+        long fileSize,
         CancellationToken cancellationToken)
     {
+        if (offset < 0 || length <= 0 || offset > fileSize - length)
+            throw new ArgumentOutOfRangeException(nameof(length));
         string path = "api/cloud-drive/download?path=" + Uri.EscapeDataString(cloudPath);
         using HttpRequestMessage request = new(HttpMethod.Get, path);
         request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
@@ -374,45 +377,41 @@ internal sealed class CloudDriveApi : IDisposable
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken);
         response.EnsureSuccessStatusCode();
+        ValidateDownloadHeaders(response, offset, length, fileSize);
         await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-
         if (response.StatusCode == HttpStatusCode.OK && offset > 0)
         {
-            await SkipExactlyAsync(stream, offset, cancellationToken);
-        }
-
-        byte[] result = new byte[length];
-        int read = 0;
-        while (read < result.Length)
-        {
-            int count = await stream.ReadAsync(result.AsMemory(read), cancellationToken);
-            if (count == 0)
+            // Some backends ignore Range and send the complete, identity-encoded object.
+            byte[] discard = new byte[64 * 1024];
+            for (long skip = offset; skip > 0;)
             {
-                break;
+                int count = (int)Math.Min(skip, discard.Length);
+                await stream.ReadExactlyAsync(discard.AsMemory(0, count), cancellationToken);
+                skip -= count;
             }
-
-            read += count;
         }
-
-        return read == result.Length ? result : result[..read];
+        byte[] result = new byte[length];
+        await stream.ReadExactlyAsync(result, cancellationToken);
+        return result;
     }
 
     public void Dispose() => _http.Dispose();
 
-    private static async Task SkipExactlyAsync(Stream stream, long bytes, CancellationToken cancellationToken)
+    internal static void ValidateDownloadHeaders(HttpResponseMessage response, long offset, int length, long fileSize)
     {
-        byte[] buffer = new byte[64 * 1024];
-        long remaining = bytes;
-        while (remaining > 0)
+        var headers = response.Content.Headers;
+        var range = headers.ContentRange;
+        bool valid = response.StatusCode switch
         {
-            int read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), cancellationToken);
-            if (read == 0)
-            {
-                throw new EndOfStreamException("Сервер вернул меньше данных, чем ожидалось.");
-            }
-
-            remaining -= read;
-        }
+            HttpStatusCode.PartialContent => range?.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) == true
+                && range.From == offset && range.To == offset + length - 1 && range.Length == fileSize,
+            HttpStatusCode.OK => range is null,
+            _ => false,
+        };
+        long expectedLength = response.StatusCode == HttpStatusCode.OK ? fileSize : length;
+        if (!valid || headers.ContentLength != expectedLength || headers.ContentEncoding.Any(e =>
+                !e.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("download_integrity: неверный диапазон или длина ответа сервера.");
     }
 
     private static string QueryString(IReadOnlyDictionary<string, string> values) => string.Join(
