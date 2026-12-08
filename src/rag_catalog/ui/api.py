@@ -650,7 +650,7 @@ def api_client_diagnostics_download(client_id: str, authorization: AuthHeader = 
 # Bump this whenever packaging/build.ps1 produces a new exe
 _SYNC_CLIENT_VERSION = "1.1.0"
 _CLOUD_FILES_VERSION = "0.6.18"
-_PILOT_VERSION = "0.6.20"
+_PILOT_VERSION = "0.6.22"
 _PILOT_DIRECTORY = Path(__file__).parents[3] / 'runtime' / 'client-pilots' / _PILOT_VERSION
 _PILOT_COOKIE = "rag_cloud_files_pilot"
 _PILOT_TICKETS = URLSafeTimedSerializer(secrets.token_bytes(32), salt='cloud-files-pilot')

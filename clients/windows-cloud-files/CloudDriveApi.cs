@@ -327,15 +327,9 @@ internal sealed class CloudDriveApi : IDisposable
         string normalized = CloudPath.Normalize(cloudPath);
         string fileName = Path.GetFileName(normalized.Replace('/', Path.DirectorySeparatorChar));
         string parentPath = CloudPath.Parent(normalized);
-        await using FileStream source = new(
-            localPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            bufferSize: 1024 * 1024,
-            useAsync: true);
+        await using UploadSnapshot snapshot = await UploadSnapshot.CaptureAsync(localPath, cancellationToken);
         using MultipartFormDataContent form = new();
-        using StreamContent file = new(source);
+        using StreamContent file = new(snapshot.Body);
         file.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         form.Add(file, "file", fileName);
         string path = "api/cloud-drive/upload?parent_path=" + Uri.EscapeDataString(parentPath);
@@ -348,8 +342,11 @@ internal sealed class CloudDriveApi : IDisposable
                 null, response.StatusCode);
         }
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<CloudNode>(JsonOptions, cancellationToken)
+        var uploaded = await response.Content.ReadFromJsonAsync<CloudNode>(JsonOptions, cancellationToken)
             ?? throw new InvalidOperationException("Сервер не вернул загруженный файл.");
+        if (uploaded.SizeBytes != snapshot.Length || !snapshot.Checksum.Equals(uploaded.Checksum, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Сервер не подтвердил SHA-256 отправленной версии.");
+        return uploaded;
     }
 
     public async Task DeleteNodeAsync(string cloudPath, CancellationToken cancellationToken)

@@ -31,6 +31,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
     private readonly VerifiedDownloads _verifiedDownloads = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingLocalChanges =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _busyLocalFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _internalDeletePaths =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _explicitLocalDeletes =
@@ -307,6 +308,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                     throw new InvalidOperationException("A disk checksum mismatch was not detected.");
                 if (hydrationHandler.PeakActiveRequests is < 2 or > 4)
                     throw new InvalidOperationException("Hydration did not respect bounded concurrent downloads.");
+                await provider.TestNativeOfficeSaveAsync(hydrationHandler);
                 await provider.TestNativeRemoteRemovalAsync(hydrationHandler);
                 provider.TestNativeIncrementalReconcile();
             }
@@ -1013,6 +1015,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                     try
                     {
                         await SyncLocalPathAsync(cloudPath, explicitDelete, cancellationToken);
+                        lock (_busyLocalFiles) _busyLocalFiles.Remove(cloudPath);
                         _status.ClearFileError(cloudPath);
                         _status.SetInventory(GetObjectCount(), DateTimeOffset.Now);
                     }
@@ -1031,6 +1034,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                     {
                         _explicitLocalDeletes[cloudPath] = 0;
                     }
+                    if (!explicitDelete && DeferBusyFile(cloudPath, exception)) continue;
                     DeferLocalChange(cloudPath, exception);
                     _status.SetState(ClientRunState.Error, "Не удалось синхронизировать файл", exception.Message);
                     if (exception is not AccessDeniedSyncException { RequestAttempted: false })
@@ -1038,6 +1042,24 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                 }
             }
         }
+    }
+
+    private bool DeferBusyFile(string path, Exception error)
+    {
+        if (!IsSharingViolation(error)) return false;
+        _pendingLocalChanges[path] = DateTimeOffset.UtcNow.AddSeconds(30);
+        const string message = "Файл занят. Изменения сохранены на ПК; клиент повторит проверку после освобождения файла.";
+        lock (_busyLocalFiles)
+            if (_busyLocalFiles.Add(path)) AppLog.Info($"Local file busy; sync deferred: {path}.");
+        _status.RecordFileError(path, new IOException(message));
+        return true;
+    }
+
+    internal static bool IsSharingViolation(Exception? error)
+    {
+        for (; error is not null; error = error.InnerException)
+            if (error.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021)) return true;
+        return false;
     }
 
     private void DeferLocalChange(string cloudPath, Exception exception)
@@ -1104,12 +1126,14 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                 try
                 {
                     await SyncLocalFileAsync(cloudPath, cancellationToken);
+                    lock (_busyLocalFiles) _busyLocalFiles.Remove(cloudPath);
                     _status.ClearFileError(cloudPath);
                 }
                 catch (Exception exception)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     failedFiles++;
+                    if (DeferBusyFile(cloudPath, exception)) continue;
                     DeferLocalChange(cloudPath, exception);
                     _status.SetState(ClientRunState.Error, "Не удалось синхронизировать файл", exception.Message);
                     if (failedFiles <= 5 && exception is not AccessDeniedSyncException { RequestAttempted: false })
@@ -1358,16 +1382,16 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             return;
         }
         if (managed
-            && !placeholder
             && _state.LocalFingerprints.GetValueOrDefault(cloudPath, "")
                 .Equals(fingerprint, StringComparison.Ordinal))
         {
-            // Size and mtime can survive a corrupt copy. Don't promote it or upload over the original.
             var reference = GetRemoteNode(cloudPath);
-            if (reference is null || !await TryAdoptMatchingRemoteFileAsync(
-                    cloudPath, localPath, reference, false, cancellationToken))
+            // A previous POST may already be committed even if Windows refused its in-sync mark.
+            if (reference is not null && await TryAdoptMatchingRemoteFileAsync(
+                    cloudPath, localPath, reference, placeholder, cancellationToken))
+                return;
+            if (!placeholder)
                 throw new IOException("download_integrity: не удалось подтвердить локальную копию; оба файла сохранены.");
-            return;
         }
         CloudNode? remote = managed ? null : GetRemoteNode(cloudPath);
         if (remote is not null)
@@ -1415,16 +1439,8 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                 throw new IOException($"Файл изменился во время загрузки и будет отправлен повторно: {cloudPath}");
             }
 
-            if (placeholder)
-            {
-                CloudFilePinning.MarkInSync(localPath);
-            }
-            else
-            {
-                CloudFilePinning.ConvertToPlaceholder(localPath, cloudPath);
-            }
-            _state.LocalFingerprints[cloudPath] = LocalFingerprint(localPath);
-            _store.SaveState(_state);
+            if (!await VerifyLocalFileAsync(uploaded, localPath, placeholder, cancellationToken))
+                throw new IOException("Во время отправки появился другой вариант файла. Локальные изменения ожидают отправки.");
         }
         catch (Exception exception)
         {
@@ -1458,7 +1474,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         await WaitForStableFileAsync(localPath, cancellationToken);
-        if (!await RemoteContentMatchesAsync(remote, localPath, cancellationToken))
+        if (!await VerifyLocalFileAsync(remote, localPath, placeholder, cancellationToken))
         {
             return false;
         }
@@ -1469,24 +1485,17 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         _state.LocalFingerprints[cloudPath] = fingerprint;
         _store.SaveState(_state);
 
-        if (placeholder)
-        {
-            CloudFilePinning.MarkInSync(localPath);
-        }
-        else
-        {
-            CloudFilePinning.ConvertToPlaceholder(localPath, cloudPath);
-        }
-        _state.LocalFingerprints[cloudPath] = LocalFingerprint(localPath);
-        _store.SaveState(_state);
         AppLog.Info($"Recovered matching local and cloud file state for {cloudPath}.");
         return true;
     }
 
-    internal static async Task<bool> RemoteContentMatchesAsync(
+    internal static Task<bool> RemoteContentMatchesAsync(
         CloudNode remote,
         string localPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => VerifyLocalFileAsync(remote, localPath, null, cancellationToken);
+
+    private static async Task<bool> VerifyLocalFileAsync(
+        CloudNode remote, string localPath, bool? markPlaceholder, CancellationToken cancellationToken)
     {
         if (remote.IsFolder || remote.Checksum.Length != 64)
         {
@@ -1510,8 +1519,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             useAsync: true);
         byte[] digest = await SHA256.HashDataAsync(source, cancellationToken);
         string after = LocalFingerprint(localPath);
-        return before.Equals(after, StringComparison.Ordinal)
-            && Convert.ToHexString(digest).Equals(remote.Checksum, StringComparison.OrdinalIgnoreCase);
+        if (before != after || !Convert.ToHexString(digest).Equals(remote.Checksum, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (markPlaceholder.HasValue)
+            CloudFilePinning.MarkVerifiedFile(localPath, remote.Path, markPlaceholder.Value);
+        return true;
     }
 
     private static async Task WaitForStableFileAsync(string path, CancellationToken cancellationToken)

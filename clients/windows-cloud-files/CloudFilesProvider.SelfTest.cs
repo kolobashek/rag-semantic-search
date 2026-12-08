@@ -83,6 +83,42 @@ internal sealed partial class CloudFilesProvider
         finally { Directory.Delete(fixture, recursive: true); }
     }
 
+    private async Task TestNativeOfficeSaveAsync(SelfTest.HydrationTestHandler handler)
+    {
+        const string name = "office-save-test.docx";
+        string path = CloudPath.LocalPath(_root, name);
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var node = new CloudNode { Path = name, NodeType = "file", SizeBytes = 3,
+            Checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(new byte[] { 4, 5, 6 })) };
+        var token = CancellationToken.None;
+        var requests = handler.Requests;
+        // A saved document can remain open with read sharing only.
+        using (var office = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var first = new CloudNode { Path = name, NodeType = "file", SizeBytes = 3,
+                Checksum = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(new byte[] { 1, 2, 3 })) };
+            if (!await VerifyLocalFileAsync(first, path, false, token))
+                throw new InvalidOperationException("Cannot adopt a read-shared document.");
+        }
+        File.WriteAllBytes(path, [4, 5, 6]);
+        _nodes[name] = node;
+        _state.ManagedPaths.Add(name);
+        _state.ManagedVersions[name] = NodeSignature(node);
+        _state.LocalFingerprints[name] = LocalFingerprint(path);
+        using (var writer = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+        {
+            bool busy = false;
+            try { await SyncLocalFileAsync(name, token); }
+            catch (Exception ex) when (IsSharingViolation(ex)) { busy = true; }
+            if (!busy || handler.Requests != requests) throw new InvalidOperationException("Locked file retransmitted.");
+        }
+        using (var office = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            await SyncLocalFileAsync(name, token);
+        if (handler.Requests != requests || !CloudFilePinning.IsInSync(path))
+            throw new InvalidOperationException("Cannot acknowledge existing server content without retransmitting.");
+        Console.WriteLine("Native Office save: shared document, busy writer and no duplicate POST verified.");
+    }
+
     private async Task TestNativeRemoteRemovalAsync(SelfTest.HydrationTestHandler handler)
     {
         CloudNode removed = new() { Path = "removed-native.pdf", NodeType = "file", SizeBytes = 1024 };

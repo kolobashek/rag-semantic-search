@@ -128,11 +128,25 @@ internal static partial class CloudFilePinning
 
     public static void MarkInSync(string path)
     {
-        using SafeFileHandle handle = OpenForPlaceholderManagement(path);
+        using SafeFileHandle handle = OpenForPlaceholderManagement(path, FileReadAttributes);
         PInvoke.CfSetInSyncState(
             handle,
             CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC,
             CF_SET_IN_SYNC_FLAGS.CF_SET_IN_SYNC_FLAG_NONE).ThrowOnFailure();
+        RefreshShell(path);
+    }
+
+    internal static void MarkVerifiedFile(string path, string cloudPath, bool placeholder)
+    {
+        // CfAPI must not post its native completions to an asynchronous .NET FileStream handle.
+        // The caller's read lease still prevents replacement or a write between hash and mark.
+        using SafeFileHandle metadata = OpenForPlaceholderManagement(path, FileReadAttributes);
+        if (placeholder)
+            PInvoke.CfSetInSyncState(metadata, CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC,
+                CF_SET_IN_SYNC_FLAGS.CF_SET_IN_SYNC_FLAG_NONE).ThrowOnFailure();
+        else
+            PInvoke.CfConvertToPlaceholder(metadata, FileIdentityCodec.Encode(cloudPath),
+                CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC).ThrowOnFailure();
         RefreshShell(path);
     }
 
@@ -266,11 +280,12 @@ internal static partial class CloudFilePinning
         return true;
     }
 
-    private static SafeFileHandle OpenForPlaceholderManagement(string path)
+    private static SafeFileHandle OpenForPlaceholderManagement(string path,
+        uint access = FileReadData | FileWriteData | FileReadAttributes | FileWriteAttributes)
     {
         SafeFileHandle handle = CreateFile(
             NativePath(path),
-            FileReadData | FileWriteData | FileReadAttributes | FileWriteAttributes,
+            access,
             FileShareRead | FileShareWrite | FileShareDelete,
             0,
             OpenExisting,

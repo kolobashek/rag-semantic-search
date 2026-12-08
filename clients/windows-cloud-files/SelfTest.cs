@@ -185,6 +185,7 @@ internal static class SelfTest
     public static void Run()
     {
         TestDownloadIntegrity();
+        TestSaveWhileUploadingAsync().GetAwaiter().GetResult();
         TestVerifiedCacheAsync().GetAwaiter().GetResult();
         Equal(typeof(SelfTest).Assembly.GetName().Version!.ToString(3), AppDefaults.Version);
         Equal(true, SyncRootRegistrar.CanReuseRegistration("Provider!A", "provider!a"));
@@ -532,6 +533,48 @@ internal static class SelfTest
                 Directory.Delete(temporary, true);
             }
         }
+    }
+
+    private sealed class OfficeUploadHandler(string local, byte[] original) : HttpMessageHandler
+    {
+        internal bool WrongReply { get; set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            string tmp = local + ".saved";
+            await File.WriteAllBytesAsync(tmp, [9, 8, 7], token);
+            File.Move(tmp, local, true); // Word's save-by-replacement while HTTP is still in flight.
+            byte[] transmitted = await ((MultipartFormDataContent)request.Content!).Single().ReadAsByteArrayAsync(token);
+            Equal(true, transmitted.SequenceEqual(original));
+            var result = new CloudNode { Path = "saved.docx", SizeBytes = transmitted.Length,
+                Checksum = WrongReply ? new string('0', 64) : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(transmitted)) };
+            return new(System.Net.HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(result) };
+        }
+    }
+
+    private static async Task TestSaveWhileUploadingAsync()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"rag-save-test-{Guid.NewGuid():N}.docx");
+        try
+        {
+            foreach (int length in new[] { 20000, 4 * 1024 * 1024 + 1 })
+            {
+                byte[] original = new byte[length];
+                new Random(7).NextBytes(original);
+                var handler = new OfficeUploadHandler(path, original);
+                using var api = new CloudDriveApi("https://test.invalid", "test", handler);
+                await File.WriteAllBytesAsync(path, original);
+                var uploaded = await api.UploadFileAsync("saved.docx", path, CancellationToken.None);
+                Equal((long)length, uploaded.SizeBytes);
+                Equal(true, (await File.ReadAllBytesAsync(path)).SequenceEqual(new byte[] { 9, 8, 7 }));
+                handler.WrongReply = true;
+                await File.WriteAllBytesAsync(path, original);
+                bool refused = false;
+                try { await api.UploadFileAsync("saved.docx", path, CancellationToken.None); }
+                catch (InvalidDataException) { refused = true; }
+                Equal(true, refused);
+            }
+        }
+        finally { File.Delete(path); File.Delete(path + ".saved"); }
     }
 
     private static async Task TestVerifiedCacheAsync()
