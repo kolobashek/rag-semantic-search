@@ -98,16 +98,9 @@ def _pid_alive(pid: int) -> bool:
         return False
     if os.name == "nt":
         try:
-            result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            line = (result.stdout or "").strip()
-            return bool(line) and "No tasks are running" not in line
-        except Exception:
-            return False
+            return int(pid) in psutil.pids()
+        except (psutil.Error, OSError):
+            return True  # Enumeration failed; that is not proof of process exit.
     try:
         os.kill(int(pid), 0)
     except PermissionError:
@@ -144,13 +137,15 @@ def _pid_commandline(pid: int) -> str:
     return ""
 
 
-def _pid_runs_module(pid: int, module: str) -> bool:
-    """Return True only when pid is alive and still belongs to the expected service."""
+def _pid_runs_module(pid: int, module: str) -> bool | None:
+    """None means an existing process cannot be identified in this logon session."""
     if not _pid_alive(pid):
         return False
     commandline = _pid_commandline(pid).casefold()
     expected = str(module or "").strip().casefold()
-    return bool(commandline and expected and expected in commandline)
+    if not commandline:
+        return None
+    return bool(expected and re.search(r'(?:^|\s)-m\s+"?' + re.escape(expected) + r'"?(?:\s|$)', commandline))
 
 
 def _find_python_module_pid(module: str) -> int:
@@ -201,7 +196,7 @@ def _remove_pid(pid_path: Path) -> None:
 def _stale_pid_note(pid_path: Path, service: str, module: str) -> str:
     payload = _read_pid_payload(pid_path)
     pid = int(payload.get("pid") or 0)
-    if pid <= 0 or _pid_runs_module(pid, module):
+    if pid <= 0 or _pid_runs_module(pid, module) is not False:
         return ""
     _remove_pid(pid_path)
     return f"{service}.note: cleared stale pid {pid}"
@@ -387,8 +382,12 @@ def _start_web(cfg: Dict[str, Any], host: str, port: int) -> str:
     _stale_pid_note(web_pid_file, "web", WEB_MODULE)
     payload = _read_pid_payload(web_pid_file)
     pid = int(payload.get("pid") or 0)
-    if pid and _pid_runs_module(pid, WEB_MODULE):
-        return f"web=already-up (pid={pid}, {host}:{port})"
+    if pid:
+        identity = _pid_runs_module(pid, WEB_MODULE)
+        if identity is None:
+            return f"web=identity-unknown (pid={pid}; start deferred)"
+        if identity:
+            return f"web=already-up (pid={pid}, {host}:{port})"
     running_pid = _find_python_module_pid(WEB_MODULE)
     if running_pid:
         _write_pid(
@@ -423,7 +422,10 @@ def _stop_web() -> str:
     web_pid_file = _pid_file(cfg, "web")
     payload = _read_pid_payload(web_pid_file)
     pid = int(payload.get("pid") or 0)
-    if pid > 0 and not _pid_runs_module(pid, WEB_MODULE):
+    identity = _pid_runs_module(pid, WEB_MODULE) if pid > 0 else False
+    if identity is None:
+        return f"web=identity-unknown (pid={pid}; not stopped)"
+    if pid > 0 and not identity:
         _remove_pid(web_pid_file)
         pid = 0
     if pid <= 0:
@@ -450,8 +452,12 @@ def _start_bot(enable_mode: str) -> str:
         return "bot=skipped (telegram_enabled=false or empty token)"
     payload = _read_pid_payload(bot_pid_file)
     pid = int(payload.get("pid") or 0)
-    if pid and _pid_runs_module(pid, BOT_MODULE):
-        return f"bot=already-up (pid={pid})"
+    if pid:
+        identity = _pid_runs_module(pid, BOT_MODULE)
+        if identity is None:
+            return f"bot=identity-unknown (pid={pid}; start deferred)"
+        if identity:
+            return f"bot=already-up (pid={pid})"
     running_pid = _find_python_module_pid(BOT_MODULE)
     if running_pid:
         _write_pid(bot_pid_file, running_pid, {"module": BOT_MODULE, "discovered": True})
@@ -478,7 +484,10 @@ def _stop_bot() -> str:
     bot_pid_file = _pid_file(cfg, "bot")
     payload = _read_pid_payload(bot_pid_file)
     pid = int(payload.get("pid") or 0)
-    if pid > 0 and not _pid_runs_module(pid, BOT_MODULE):
+    identity = _pid_runs_module(pid, BOT_MODULE) if pid > 0 else False
+    if identity is None:
+        return f"bot=identity-unknown (pid={pid}; not stopped)"
+    if pid > 0 and not identity:
         _remove_pid(bot_pid_file)
         pid = 0
     if pid <= 0:
@@ -501,43 +510,36 @@ def _status(host: str, port: int) -> int:
     web_alive = _pid_runs_module(web_pid, WEB_MODULE)
     bot_alive = _pid_runs_module(bot_pid, BOT_MODULE)
     notes: list[str] = []
-    if web_pid and not web_alive:
-        _remove_pid(_pid_file(cfg, "web"))
-        notes.append(f"web.note: cleared stale pid {web_pid}")
+    if web_pid and web_alive is False:
+        notes.append(f"web.note: stale pid {web_pid}")
         web_pid = 0
-    if bot_pid and not bot_alive:
-        _remove_pid(bot_pid_file)
-        notes.append(f"bot.note: cleared stale pid {bot_pid}")
+    if bot_pid and bot_alive is False:
+        notes.append(f"bot.note: stale pid {bot_pid}")
         bot_pid = 0
     web_discovered = False
-    if not web_alive:
+    if web_alive is False:
         discovered_pid = _find_python_module_pid(WEB_MODULE)
         if discovered_pid:
-            _write_pid(
-                _pid_file(cfg, "web"),
-                discovered_pid,
-                {"host": host, "port": port, "module": WEB_MODULE, "discovered": True},
-            )
             web_pid = discovered_pid
             web_alive = True
             web_discovered = True
     bot_discovered = False
-    if not bot_alive:
+    if bot_alive is False:
         discovered_pid = _find_python_module_pid(BOT_MODULE)
         if discovered_pid:
-            _write_pid(bot_pid_file, discovered_pid, {"module": BOT_MODULE, "discovered": True})
             bot_pid = discovered_pid
             bot_alive = True
             bot_discovered = True
 
     print("Launcher status")
     web_port_open = _port_open(host, port)
-    print(f"- web.process: {'up' if web_alive else 'down'} (pid={web_pid or '-'})")
+    states = {True: 'up', False: 'down', None: 'unknown'}
+    print(f"- web.process: {states[web_alive]} (pid={web_pid or '-'})")
     if web_discovered:
         print("- web.note: discovered running process from another worktree/runtime")
     print(f"- web.port: {'open' if web_port_open else 'closed'} ({host}:{port})")
     print(f"- web.managed: {'yes' if web_alive else 'no'}")
-    if (not web_alive) and web_port_open:
+    if web_alive is False and web_port_open:
         print("- web.note: port is open by unmanaged process")
     for note in [n for n in notes if n.startswith("web.")]:
         print(f"- {note}")
@@ -554,12 +556,12 @@ def _status(host: str, port: int) -> int:
         print(f"- qdrant.ready: {'yes' if q_ready else 'no'}")
         print(f"- qdrant.managed: {'yes' if _pid_file(cfg, 'qdrant').exists() else 'no'}")
 
-    print(f"- bot.process: {'up' if bot_alive else 'down'} (pid={bot_pid or '-'})")
+    print(f"- bot.process: {states[bot_alive]} (pid={bot_pid or '-'})")
     if bot_discovered:
         print("- bot.note: discovered running process from another worktree/runtime")
     for note in [n for n in notes if n.startswith("bot.")]:
         print(f"- {note}")
-    if not bot_alive:
+    if bot_alive is False:
         last_error = last_error_from_history("telegram_bot.log", include_fallback=False)
         if last_error:
             print(f"- bot.last_error: {last_error}")

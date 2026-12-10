@@ -184,6 +184,45 @@ def test_live_foreign_process_is_treated_as_stale_pid(monkeypatch, tmp_path: Pat
     assert not pid_file.exists()
 
 
+def test_uninspectable_pid_is_not_changed_stopped_or_replaced(monkeypatch, tmp_path, capsys):
+    from rag_catalog.cli import launcher_recovery
+
+    cfg = {"telemetry_db_path": str(tmp_path / "t.db"), "telegram_enabled": True,
+           "telegram_bot_token": "test", "qdrant_url": "http://localhost:6333"}
+    monkeypatch.setattr(launcher, "load_config", lambda: cfg)
+    monkeypatch.setattr(launcher, "_pid_alive", lambda pid: pid > 0)
+    monkeypatch.setattr(launcher, "_pid_commandline", lambda pid: "")
+    monkeypatch.setattr(launcher, "_port_open", lambda *args: False)
+    for fn in ("_spawn_python_module", "_kill_pid", "_find_python_module_pid"):
+        monkeypatch.setattr(launcher, fn, lambda *args: pytest.fail("unknown PID must be preserved"))
+    files = [launcher._pid_file(cfg, kind) for kind in ("web", "bot")]
+    for file in files:
+        launcher._write_pid(file, 4567)
+    before = [file.read_bytes() for file in files]
+    assert "identity-unknown" in launcher._start_bot("on")
+    assert "identity-unknown" in launcher._start_web(cfg, "localhost", 8080)
+    assert "not stopped" in launcher._stop_bot()
+    assert "not stopped" in launcher._stop_web()
+    assert launcher_recovery._service_pid(cfg, "bot", launcher.BOT_MODULE) == -1
+    launcher._status("localhost", 8080)
+    assert "bot.process: unknown" in capsys.readouterr().out
+    assert before == [file.read_bytes() for file in files]
+
+
+def test_status_is_read_only_even_if_it_discovers_another_pid(monkeypatch, tmp_path):
+    cfg = {"telemetry_db_path": str(tmp_path / "t.db"), "qdrant_url": ""}
+    monkeypatch.setattr(launcher, "load_config", lambda: cfg)
+    monkeypatch.setattr(launcher, "_pid_runs_module", lambda *args: False)
+    monkeypatch.setattr(launcher, "_port_open", lambda *args: False)
+    monkeypatch.setattr(launcher, "_find_python_module_pid", lambda *args: 4567)
+    file = launcher._pid_file(cfg, "bot")
+    launcher._write_pid(file, 1234)
+    original = file.read_bytes()
+    launcher._status("localhost", 8080)
+    assert file.read_bytes() == original
+    assert not launcher._pid_file(cfg, "web").exists()
+
+
 def test_stop_web_never_kills_reused_foreign_pid(monkeypatch, tmp_path: Path) -> None:
     cfg = {
         "telemetry_db_path": str(tmp_path / "shared" / "rag_telemetry.db"),

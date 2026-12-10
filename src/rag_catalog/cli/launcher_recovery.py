@@ -143,7 +143,16 @@ def _recover_dependencies(cfg: dict, state: dict, now: float) -> dict:
 def _service_pid(cfg: dict, kind: str, module: str) -> int:
     payload = launcher._read_pid_payload(launcher._pid_file(cfg, kind))
     pid = int(payload.get("pid") or 0)
-    return pid if launcher._pid_runs_module(pid, module) else launcher._find_python_module_pid(module)
+    identity = launcher._pid_runs_module(pid, module)
+    if identity is None:
+        return -1  # Do not start a replacement for an uninspectable tracked process.
+    if identity:
+        return pid
+    discovered = launcher._find_python_module_pid(module)
+    if discovered:
+        # Recovery owns the control lock. Persist confirmed discovery for other logon sessions.
+        launcher._write_pid(launcher._pid_file(cfg, kind), discovered, {"module": module, "discovered": True})
+    return discovered
 
 
 def _runtime_ready() -> bool:
@@ -162,6 +171,8 @@ def _recover_services(cfg: dict, state: dict, now: float, host: str, port: int) 
     host_url = f"http://{'[' + host + ']' if ':' in host else host}:{port}/api/ping"
     web_ready = _ready(host_url)
     result = {"web": "ready" if web_ready else "not-ready", "bot": "process-running" if bot_pid else "not-running"}
+    if bot_pid < 0:
+        result["bot"] = "identity-unknown"
     if not bot_required:
         result["bot"] = "disabled-or-embedded"
     missing = []
