@@ -67,6 +67,39 @@ def test_nightly_cli_never_requests_large_or_ocr(monkeypatch, tmp_path):
     engine.index_directory.assert_not_called()
 
 
+def test_busy_nightly_worker_never_runs_second_copy(tmp_path, monkeypatch):
+    from filelock import FileLock
+
+    cfg = dict(index_rag.load_config(), log_file="", qdrant_db_path=str(tmp_path))
+    monkeypatch.setattr(index_rag, "load_config", lambda: cfg)
+    monkeypatch.setattr(index_rag, "_run_parsed", lambda *args: pytest.fail("duplicate worker"))
+    monkeypatch.setattr("sys.argv", ["index_rag", "--stage", nightly_index.STAGE])
+    with FileLock(tmp_path / ".nightly-worker.lock"):
+        index_rag.main()
+
+
+def test_session_fallback_requires_recent_source_failure_for_this_schedule(tmp_path, monkeypatch):
+    db = TelemetryDB(str(tmp_path / "telemetry.db"))
+    db.save_index_schedule(stage=nightly_index.STAGE)
+    db.save_index_schedule(stage="ocr")
+    slot = next(s for s in db.list_index_schedules() if s["stage"] == nightly_index.STAGE)
+    cfg = {"telemetry_db_path": str(db.db_path), "catalog_path": str(tmp_path)}
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: cfg)
+    monkeypatch.setattr(system, "_schedules_due", lambda rows: [s for s in rows if not s["last_run_at"]])
+    monkeypatch.setattr(nightly_index.psutil, "virtual_memory", lambda: SimpleNamespace(available=4096 << 20))
+    launch = Mock(return_value=123)
+    monkeypatch.setattr(system, "_launch_indexer", launch)
+    monkeypatch.setattr(system, "_launch_ocr", lambda *a, **k: pytest.fail("unexpected OCR"))
+    for reason in ("low RAM", nightly_index.SOURCE_UNAVAILABLE):
+        system._log_scheduler_event(db, "launch_blocked", ok=False, details={
+            "id": slot["id"], "stage": nightly_index.STAGE, "error": reason})
+        system._run_scheduler_tick(cfg, interactive_fallback=True)
+        assert launch.call_count == int(reason == nightly_index.SOURCE_UNAVAILABLE)
+    system._run_scheduler_tick(cfg, interactive_fallback=True)
+    launch.assert_called_once_with(cfg, stage=nightly_index.STAGE, workers=1, max_chunks=5,
+                                  recreate=False, skip_inline_ocr=True, force_ocr=False)
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_watchdog_never_relaunches_nightly_run(monkeypatch, active):
     row = {"run_id": "night", "note": "stage=nightly_quick | interrupted", "ts_started": datetime.now().astimezone().isoformat()}

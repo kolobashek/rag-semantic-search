@@ -8,6 +8,7 @@ PHASES = ("metadata", "small")
 MAX_CHUNKS = 5
 MIN_AVAILABLE_MIB = 4096
 START_WINDOW_SECONDS = 600
+SOURCE_UNAVAILABLE = "Исходный каталог недоступен"
 
 
 def start_window_seconds(hour: int, minute: int) -> int:
@@ -26,7 +27,7 @@ def check_resources(catalog: str | Path) -> None:
     if available < MIN_AVAILABLE_MIB:
         raise RuntimeError(f"Недостаточно RAM: доступно {available} МиБ, требуется {MIN_AVAILABLE_MIB} МиБ")
     if not accessible:
-        raise RuntimeError("Исходный каталог недоступен")
+        raise RuntimeError(SOURCE_UNAVAILABLE)
 
 
 def is_nightly_run(row: dict) -> bool:

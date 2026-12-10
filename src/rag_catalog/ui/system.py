@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -754,7 +754,7 @@ def _log_scheduler_event(
         pass
 
 
-def _run_scheduler_tick(cfg: Dict[str, Any]) -> None:
+def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = False) -> None:
     # Reload config each tick so catalog_path and other settings are always current
     from rag_catalog.core.rag_core import load_config as _load_cfg
     try:
@@ -762,16 +762,40 @@ def _run_scheduler_tick(cfg: Dict[str, Any]) -> None:
     except Exception:
         live_cfg = cfg
 
+    from filelock import FileLock, Timeout
+    lock = FileLock(str(_telemetry_db_path(live_cfg)) + ".scheduler.lock", timeout=0)
+    try:
+        lock.acquire()
+    except Timeout:
+        return
+    try:
+        _dispatch_schedules(live_cfg, interactive_fallback)
+    finally:
+        lock.release()
+
+
+def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) -> None:
     tdb = TelemetryDB(str(_telemetry_db_path(live_cfg)))
     if not hasattr(tdb, "list_index_schedules"):
         return
     schedules = tdb.list_index_schedules()
     due = _schedules_due(schedules)
+    if interactive_fallback and due:
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        recent = tdb.fetch_dicts(
+            "SELECT details_json FROM app_events WHERE ts>=? AND feature='scheduler' "
+            "AND action='launch_blocked' ORDER BY id DESC LIMIT 16", [cutoff])
+        blocked = set()
+        for event in recent:
+            data = json.loads(event["details_json"])
+            if data.get("stage") == nightly_index.STAGE and data.get("error") == nightly_index.SOURCE_UNAVAILABLE:
+                blocked.add(data.get("id"))
+        due = [s for s in due if s.get("stage") == nightly_index.STAGE and s["id"] in blocked]
     if not due:
         return
     _log_scheduler_event(
         tdb,
-        "due",
+        "session_fallback_due" if interactive_fallback else "due",
         details={
             "schedule_ids": [str(item.get("id") or "") for item in due],
             "stages": [str(item.get("stage") or "all") for item in due],
@@ -836,7 +860,7 @@ def _run_scheduler_tick(cfg: Dict[str, Any]) -> None:
         except RuntimeError as exc:
             _log_scheduler_event(
                 tdb,
-                "launch_blocked",
+                "session_fallback_blocked" if interactive_fallback else "launch_blocked",
                 ok=False,
                 details={"id": sched_id, "stage": stage, "error": str(exc)},
             )
@@ -845,7 +869,8 @@ def _run_scheduler_tick(cfg: Dict[str, Any]) -> None:
         _log_scheduler_event(
             tdb,
             "launched",
-            details={"id": sched_id, "stage": stage, "pid": int(pid or 0)},
+            details={"id": sched_id, "stage": stage, "pid": int(pid or 0),
+                     "session_fallback": interactive_fallback},
         )
         if stage != "ocr":
             launched_index_stage = stage

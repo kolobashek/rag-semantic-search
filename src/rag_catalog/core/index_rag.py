@@ -2320,6 +2320,24 @@ def main() -> None:
         help="Не выполнять валидацию config.json при старте (только для отладки).",
     )
     args = parser.parse_args()
+    if args.stage == nightly_index.STAGE:
+        from filelock import FileLock, Timeout
+        # A web process from before a rolling update may still use the old dispatcher.
+        lock = FileLock(str(Path(args.db) / ".nightly-worker.lock"), timeout=0)
+        try:
+            lock.acquire()
+        except Timeout:
+            logger.info("Nightly index worker already running")
+            return
+        try:
+            _run_parsed(cfg, args, parser)
+        finally:
+            lock.release()
+    else:
+        _run_parsed(cfg, args, parser)
+
+
+def _run_parsed(cfg, args, parser) -> None:
     nightly = args.stage == nightly_index.STAGE
     if nightly:
         if any((args.recreate, args.force_ocr, args.cleanup, args.watch, args.metadata_only,
