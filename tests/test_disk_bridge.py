@@ -239,6 +239,28 @@ def test_file_changed_after_comparison_is_deferred(setup):
     assert contents(service) == b'initial'
 
 
+@pytest.mark.parametrize('deleted_name,live_name', [('OLD', 'old'), ('old', 'OLD')])
+def test_trashed_alias_is_not_a_second_live_folder(setup, deleted_name, live_name):
+    service, bridge, _, _ = setup
+    registry = service.registry
+    registry.create_folder(parent_path='Shared', name=deleted_name)
+    registry.delete_folder(f'Shared/{deleted_name}')
+    registry.create_folder(parent_path='Shared', name=live_name)
+    _, folders = bridge.cloud_rows('Shared', [live_name])
+    assert folders['old']['path'] == f'Shared/{live_name}'
+    assert not bridge.run(apply=False)['errors']
+    with pytest.raises(RuntimeError, match='trashed cloud alias'):
+        bridge.cloud_rows('Shared', [deleted_name])
+
+
+def test_two_live_folder_aliases_still_require_review(setup):
+    service, bridge, _, _ = setup
+    for name in ('OLD', 'old'):
+        service.registry.create_folder(parent_path='Shared', name=name)
+    with pytest.raises(RuntimeError, match='Case-colliding'):
+        bridge.cloud_rows('Shared')
+
+
 def test_deleted_parent_is_not_recreated(setup):
     service, bridge, _, file = setup
     service.registry.create_folder(parent_path='Shared', name='Old')

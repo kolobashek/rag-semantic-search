@@ -184,7 +184,7 @@ class DiskBridge:
                         files[key] = (relative, f'{info.st_size}:{info.st_mtime_ns}')
         return files, folders
 
-    def cloud_rows(self, path):
+    def cloud_rows(self, path, source_folders=()):
         with self.registry._connect() as db:
             if path:
                 rows = db.execute("SELECT * FROM cloud_files WHERE path LIKE ? ESCAPE '\\'",
@@ -204,13 +204,27 @@ class DiskBridge:
                 raise RuntimeError('Case-colliding cloud filenames; manual reconciliation required')
             result[key] = dict(row)
         directory_rows = {}
+        aliases = set()
         for row in folders:
             relative = row['path'][len(path) + 1:]
             if any(self.ignored(part) for part in relative.split('/')):
                 continue
-            if relative.casefold() in directory_rows:
-                raise RuntimeError('Case-colliding cloud folders; manual reconciliation required')
-            directory_rows[relative.casefold()] = dict(row)
+            key = relative.casefold()
+            previous = directory_rows.get(key)
+            if previous is not None:
+                if not previous['deleted_at'] and not row['deleted_at']:
+                    raise RuntimeError('Case-colliding cloud folders; manual reconciliation required')
+                aliases.add(key)
+                if row['deleted_at']:
+                    continue
+            directory_rows[key] = dict(row)
+        # A local tree still using the trashed spelling must not be imported into the live one.
+        for relative in source_folders:
+            key = relative.casefold()
+            if key in aliases:
+                row = directory_rows[key]
+                if not row['deleted_at'] and row['path'] != f'{path}/{relative}':
+                    raise RuntimeError('Local folder matches a trashed cloud alias; manual reconciliation required')
         return result, directory_rows
 
     @staticmethod
@@ -431,7 +445,7 @@ class DiskBridge:
             try:
                 root_path, source = self.binding(item)
                 disk, folders = self.inventory(source, recursive=bool(root_path))
-                cloud, cloud_folders = self.cloud_rows(root_path)
+                cloud, cloud_folders = self.cloud_rows(root_path, folders)
                 deleted_folders = {row['path'].casefold() for row in cloud_folders.values() if row['deleted_at']}
                 with self.connect() as db:
                     state = {row['relative']: dict(row) for row in db.execute(
