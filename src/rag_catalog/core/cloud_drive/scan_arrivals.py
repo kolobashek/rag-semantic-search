@@ -9,6 +9,8 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+from filelock import Timeout
+
 from .shared_folders import PRIVATE, clean_path
 from .storage import compute_file_checksum
 
@@ -16,6 +18,7 @@ log = logging.getLogger(__name__)
 MOUNT = 'Сканы'
 EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp'}
 QUIET = 1.5
+LOCK_RETRY_WINDOW = 15 * 60
 
 
 class Arrivals:
@@ -50,6 +53,13 @@ def scan_path(share, physical):
         return None
 
 
+def notify_inventory_import(share, physical):
+    if share.path == MOUNT:
+        logical = scan_path(share, physical)
+        if logical:
+            arrivals.publish(logical)
+
+
 @contextmanager
 def read_finished(path):
     """Windows/SMB sharing refuses an existing writer and denies writes/rename until release."""
@@ -68,14 +78,16 @@ def read_finished(path):
 
 def import_arrival(service, share, logical):
     bridge = service.shared_folders
-    with bridge.lock:
+    with bridge.lock.acquire(timeout=0.15, poll_interval=0.025):
         bridge._ready(share)
         src = share.physical(logical)
         if scan_path(share, src) != logical:
             return
         with read_finished(src) as stream:
             st = os.fstat(stream.fileno())
-            if not 0 < st.st_size <= 64 * 1024**2:
+            if not st.st_size:
+                return False
+            if st.st_size > 64 * 1024**2:
                 return
             node = service.registry.get_node_by_path(logical)
             if node and not node.deleted_at and node.size_bytes == st.st_size and node.source_mtime == st.st_mtime:
@@ -84,14 +96,14 @@ def import_arrival(service, share, logical):
             if src.suffix.lower() == '.pdf':
                 stream.seek(max(0, st.st_size - 1024))
                 if b'%%EOF' not in stream.read():
-                    return
+                    return False
                 stream.seek(0)
             with tempfile.TemporaryDirectory(prefix='rag-scan-') as tmp:
                 snap = Path(tmp) / src.name
                 with snap.open('xb') as f:
                     shutil.copyfileobj(stream, f)
                 if snap.stat().st_size != st.st_size:
-                    return
+                    return False
                 if not node or node.deleted_at or node.checksum != compute_file_checksum(snap):
                     parent, _, filename = logical.rpartition('/')
                     service._ensure_folder_path(parent)
@@ -99,6 +111,36 @@ def import_arrival(service, share, logical):
                 with service.registry._connect() as conn:
                     conn.execute('UPDATE cloud_files SET source_mtime=? WHERE path=?', (st.st_mtime, logical))
             arrivals.publish(logical)
+
+
+def _process_pending(service, share, pending, guard):
+    now = time.monotonic()
+    with guard:
+        work = [(p, queued) for p, (due, queued) in pending.items() if due <= now][:8]
+        for path, _ in work:
+            del pending[path]
+    for path, queued in work:
+        window = 45
+        try:
+            if import_arrival(service, share, path) is not False:
+                continue
+            reason = 'unfinished'
+        except FileNotFoundError:
+            continue
+        except Timeout:
+            # A busy share is not a failed scan. Let other notifications run
+            # between attempts and keep the original deadline.
+            window = LOCK_RETRY_WINDOW
+            reason = 'share busy'
+        except Exception as exc:
+            reason = type(exc).__name__
+        now = time.monotonic()
+        if now - queued < window:
+            with guard:
+                if len(pending) < 1024:
+                    pending.setdefault(path, (now + QUIET, queued))
+        else:
+            log.warning('Fast scan deferred to inventory: %s', reason)
 
 
 def watch_scanner(config_loader, service_factory):
@@ -129,7 +171,8 @@ def watch_scanner(config_loader, service_factory):
                     if logical:
                         with guard:
                             if logical in pending or len(pending) < 1024:
-                                pending[logical] = (time.monotonic() + QUIET, time.monotonic() + 45)
+                                now = time.monotonic()
+                                pending[logical] = (now + QUIET, now)
 
             observer = Observer()
             observer.schedule(Handler(), str(share.root), recursive=True)
@@ -140,26 +183,15 @@ def watch_scanner(config_loader, service_factory):
                 time.sleep(0.25)
                 now = time.monotonic()
                 with guard:
-                    work = [(p, deadline) for p, (due, deadline) in pending.items() if due <= now][:8]
-                    for p, _ in work:
-                        del pending[p]
-                if work or now - last_check >= 30:
+                    has_work = any(due <= now for due, _ in pending.values())
+                if has_work or now - last_check >= 30:
                     current = config_loader()
                     if (not current.get('cloud_drive_enabled') or spec not in (current.get('cloud_drive_shared_folders') or [])
                             or current.get('cloud_drive_db_path') != cfg.get('cloud_drive_db_path')):
                         break
                     last_check = now
-                for p, deadline in work:
-                    try:
-                        import_arrival(service, share, p)
-                    except FileNotFoundError:
-                        pass
-                    except Exception as exc:
-                        if time.monotonic() < deadline:
-                            with guard:
-                                pending.setdefault(p, (time.monotonic() + QUIET, deadline))
-                        else:
-                            log.warning('Fast scan deferred to inventory: %s', type(exc).__name__)
+                if has_work:
+                    _process_pending(service, share, pending, guard)
         except Exception as exc:
             log.warning('Scanner notifications unavailable: %s; periodic inventory remains active', type(exc).__name__)
         finally:

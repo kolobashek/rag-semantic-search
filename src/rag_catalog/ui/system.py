@@ -282,6 +282,7 @@ def _start_cloud_drive_job_worker(cfg: Dict[str, Any]) -> None:
     _CLOUD_JOB_WORKER_STARTED = True
 
     def _shared_loop() -> None:
+        from rag_catalog.core.cloud_drive.scan_arrivals import notify_inventory_import
         from rag_catalog.core.rag_core import load_config
 
         while True:
@@ -289,7 +290,7 @@ def _start_cloud_drive_job_worker(cfg: Dict[str, Any]) -> None:
                 current = load_config()
                 if current.get('cloud_drive_enabled') and current.get('cloud_drive_shared_folders'):
                     service = CloudDriveService.from_config(current)
-                    service.shared_folders.tick(service)
+                    service.shared_folders.tick(service, on_file_imported=notify_inventory_import)
             except Exception as exc:
                 print(f'[nice_app] shared folder worker: {exc}', file=sys.stderr)
             time.sleep(60)

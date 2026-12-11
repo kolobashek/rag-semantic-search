@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import threading
 import time
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -76,6 +77,73 @@ def test_fast_scan_closed_file_and_recovery_fence(shared, monkeypatch):
     assert fast.scan_path(share, root / '.RAG-CLOUD' / 'a.pdf') is None
     assert fast.scan_path(share, root.parent / 'other.pdf') is None
     assert fast.scan_path(share, root / 'foo.tmp') is None
+
+
+@pytest.mark.parametrize('obstacle', ['busy_share', 'unfinished_pdf'])
+def test_scanner_retries_without_another_filesystem_event(shared, monkeypatch, obstacle):
+    from filelock import FileLock
+    from rag_catalog.core.cloud_drive import scan_arrivals as fast
+
+    service, root = shared
+    bridge = service.shared_folders
+    share = bridge.shares[0]
+    monkeypatch.setattr(fast, 'arrivals', fast.Arrivals())
+    if os.name != 'nt':
+        monkeypatch.setattr(fast, 'read_finished', lambda p: p.open('rb'))
+    file = root / 'scan.pdf'
+    logical = fast.scan_path(share, file)
+    queued = time.monotonic() - (100 if obstacle == 'busy_share' else 1)
+    pending = {logical: (0, queued)}
+    guard = threading.Lock()
+    complete = b'%PDF-1.4\n%%EOF\n'
+    if obstacle == 'busy_share':
+        file.write_bytes(complete)
+        with FileLock(bridge.lock.lock_file, timeout=0):
+            fast._process_pending(service, share, pending, guard)
+    else:
+        file.write_bytes(b'%PDF-1.4\n')
+        fast._process_pending(service, share, pending, guard)
+        file.write_bytes(complete)
+    assert pending[logical][1] == queued
+    assert not service.registry.get_file_by_path(logical)
+    assert fast.arrivals.read(0)[1] == []
+    pending[logical] = (0, queued)
+    fast._process_pending(service, share, pending, guard)
+    assert not pending
+    node = service.registry.get_file_by_path(logical)
+    assert node and service.storage.exists(node.storage_key)
+    assert fast.arrivals.read(0)[1] == [logical]
+
+
+def test_inventory_wakes_only_for_newly_published_scans(shared, monkeypatch):
+    from rag_catalog.core.cloud_drive import scan_arrivals as fast
+
+    service, root = shared
+    bridge = service.shared_folders
+    share = bridge.shares[0]
+    monkeypatch.setattr(fast, 'MOUNT', share.path)
+    monkeypatch.setattr(fast, 'arrivals', fast.Arrivals())
+    for name in ['scan.pdf', 'other.txt']:
+        p = root / name
+        p.write_bytes(b'%PDF-1.4\n%%EOF\n')
+        os.utime(p, (time.time() - 120, time.time() - 120))
+    def on_import(mount, physical):
+        logical = f'{mount.path}/{physical.name}'
+        node = service.registry.get_file_by_path(logical)
+        assert node and service.storage.exists(node.storage_key)
+        fast.notify_inventory_import(mount, physical)
+
+    bridge.scan(service, share, on_file_imported=on_import)
+    assert fast.arrivals.read(0)[1] == []
+    with bridge.connect() as conn:
+        conn.execute('UPDATE observations SET since=?', (time.time() - 120,))
+    bridge.tick(service, on_file_imported=on_import)
+    cursor, paths = fast.arrivals.read(0)
+    assert paths == ['Scans/scan.pdf']
+    bridge.scan(service, share, on_file_imported=on_import)
+    monkeypatch.setattr(fast, 'MOUNT', 'Another')
+    fast.notify_inventory_import(share, root / 'scan.pdf')
+    assert fast.arrivals.read(cursor)[1] == []
 
 
 def test_external_create_edit_delete_restore(shared):

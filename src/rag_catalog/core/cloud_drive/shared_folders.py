@@ -385,7 +385,7 @@ class SharedFolders:
                 if compute_file_checksum(local) != row['checksum']:
                     raise RuntimeError('Restore checksum mismatch')
 
-    def scan(self, service, share, *, limit=100):
+    def scan(self, service, share, *, limit=100, on_file_imported=None):
         self._ready(share)
         inventory = self._inventory(share)  # Complete or fail; never partial deletes.
         imported = pending = 0
@@ -444,12 +444,15 @@ class SharedFolders:
                         pending += 1
                         continue
                     checksum = compute_file_checksum(snapshot)
-                    if not node or node.checksum != checksum:
+                    changed = not node or node.checksum != checksum
+                    if changed:
                         service.upload_file.__wrapped__(service, parent_path=path.rsplit('/', 1)[0],
                                                         filename=physical.name, source_path=str(snapshot))
                     with self.registry._connect() as conn:
                         conn.execute('UPDATE cloud_files SET source_mtime=? WHERE path=?', (info.st_mtime, path))
                 imported += 1
+            if changed and on_file_imported is not None:
+                on_file_imported(share, physical)
         deleted_folders = []
         missing = [row for row in self.rows(share)
                    if row['path'] != share.path and row['path'] not in inventory]
@@ -480,10 +483,10 @@ class SharedFolders:
                              (share.path, time.time(), '', imported, pending))
         return {'imported': imported, 'pending': pending, 'entries': len(inventory)}
 
-    def tick(self, service):
+    def tick(self, service, *, on_file_imported=None):
         for share in self.shares:
             try:
-                self.scan(service, share)
+                self.scan(service, share, on_file_imported=on_file_imported)
             except Exception as exc:
                 with self.connect() as conn:
                     conn.execute('INSERT OR REPLACE INTO status VALUES (?,?,?,?,?)',
