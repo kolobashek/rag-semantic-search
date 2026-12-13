@@ -9,12 +9,16 @@ internal static class AppLog
     private static readonly TimeSpan ArchiveRetention = TimeSpan.FromDays(30);
     private static readonly object Sync = new();
 
-    public static string DirectoryPath { get; } = Path.Combine(
+    private static readonly string LogRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "RAGCloudFiles",
         "logs");
 
-    public static string FilePath { get; } = Path.Combine(DirectoryPath, "RagCloudFiles.log");
+    public static string DirectoryPath { get; private set; } = LogRoot;
+    public static string FilePath => Path.Combine(DirectoryPath, "RagCloudFiles.log");
+
+    // Called only during startup of a dedicated fixture process, before any worker runs.
+    public static void UseSelfTestLog() => DirectoryPath = Path.Combine(LogRoot, "self-tests");
 
     public static void Info(string message) => Write("INFO", message);
 

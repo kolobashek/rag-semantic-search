@@ -26,20 +26,33 @@ internal static class Program
         }
         if (options.TryGetValue("check-recovery-fixture", out string? checkedFixture))
         {
+            AppLog.UseSelfTestLog();
             ProviderRecovery.CheckFixture(options["fixture-task"], checkedFixture, options["fixture-mode"]);
             return 0;
         }
         if (options.ContainsKey("self-test-recovery"))
         {
+            AppLog.UseSelfTestLog();
             await RecoverySmoke.RunAsync(options.GetValueOrDefault("recovery-report", ""));
             return 0;
         }
         if (options.TryGetValue("recovery-fixture", out string? fixture))
+        {
+            AppLog.UseSelfTestLog();
             return await RecoverySmoke.RunChildAsync(fixture, options["fixture-mode"], options["fixture-task"]);
+        }
         if (options.ContainsKey("self-test-cloud"))
         {
+            AppLog.UseSelfTestLog();
             await CloudFilesProvider.TestNativePlaceholdersAsync(options.GetValueOrDefault("native-fixture"));
             Console.WriteLine("Native CfAPI self-test: OK");
+            return 0;
+        }
+        if (options.ContainsKey("self-test"))
+        {
+            AppLog.UseSelfTestLog();
+            SelfTest.Run();
+            Console.WriteLine("Self-test: OK");
             return 0;
         }
         if (options.ContainsKey("apply-update"))
@@ -108,13 +121,6 @@ internal static class Program
         int runSeconds = options.TryGetValue("run-seconds", out string? runSecondsValue)
             ? int.Parse(runSecondsValue)
             : 0;
-
-        if (options.ContainsKey("self-test"))
-        {
-            SelfTest.Run();
-            Console.WriteLine("Self-test: OK");
-            return 0;
-        }
 
         if (options.ContainsKey("unregister"))
         {

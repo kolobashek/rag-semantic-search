@@ -184,6 +184,7 @@ internal static class SelfTest
 
     public static void Run()
     {
+        Equal("self-tests", Path.GetFileName(Path.GetDirectoryName(AppLog.FilePath)));
         TestDownloadIntegrity();
         TestSaveWhileUploadingAsync().GetAwaiter().GetResult();
         TestVerifiedCacheAsync().GetAwaiter().GetResult();
