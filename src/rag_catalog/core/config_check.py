@@ -47,6 +47,8 @@ EXTRA_KNOWN_KEYS: frozenset[str] = frozenset(
         "cloud_drive_backup_dir",
         "cloud_drive_backup_max_age_hours",
         "cloud_drive_queue_lag_warn_sec",
+        "cloud_drive_shared_folders",
+        "employee_office_url",
         "filesystem_search_max_items",
         "launcher_web_start_timeout_sec",
         "llm_expand_timeout_sec",

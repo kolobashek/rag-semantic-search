@@ -1,12 +1,61 @@
 import asyncio
 import sqlite3
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from nicegui.testing import user_simulation
 
 from rag_catalog.ui import index_view as view
+from rag_catalog.ui import system
 from rag_catalog.ui.state import PageState
+
+
+def test_busy_scheduler_records_only_due_attempts_and_later_launch_wins(tmp_path):
+    from rag_catalog.core.telemetry_db import TelemetryDB
+
+    db = TelemetryDB(str(tmp_path / "night.db"))
+    db.save_index_schedule(stage="nightly_quick", cadence="daily", time="03:00", days=[])
+    slots = db.list_index_schedules()
+    now = datetime(2026, 12, 14, 3, 5).astimezone()
+    system._record_nightly_deferral(db.db_path, now - timedelta(minutes=10))
+    assert "отложена" not in view._nightly_summary(db, slots)
+    with sqlite3.connect(db.db_path) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        system._record_nightly_deferral(db.db_path, now)
+    summary = view._nightly_summary(db, slots)
+    assert "14.12 03:05" in summary and "планировщик занят" in summary
+    assert "успешных проходов нет" in summary
+    assert not db.list_index_schedules()[0]["last_run_at"]
+    assert "отложена" not in view._nightly_summary(db, [{**slots[0], "id": "different"}])
+    db.log_app_event(username="system", screen="index", feature="scheduler", action="launched",
+                     details={"id": slots[0]["id"], "stage": "nightly_quick", "pid": 42})
+    with sqlite3.connect(db.db_path) as writer:
+        writer.execute("UPDATE app_events SET ts=? WHERE action='launched'",
+                       ((now + timedelta(minutes=1)).astimezone(timezone.utc).isoformat(),))
+    summary = view._nightly_summary(db, slots)
+    assert "отложена" not in summary and "запуск планировщиком" in summary
+    assert "успешных проходов нет" in summary
+    marker = tmp_path / "night.db.scheduler-wait.json"
+    for bad_data in ('{"ids":', '{"ts":null,"ids":[]}', '[]'):
+        marker.write_text(bad_data, encoding="utf-8")
+        assert view._nightly_summary(db, slots) == summary
+
+
+def test_lock_contention_never_dispatches_or_writes_from_session_fallback(tmp_path, monkeypatch):
+    from filelock import FileLock
+    from unittest.mock import Mock
+
+    cfg = {"telemetry_db_path": str(tmp_path / "night.db")}
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: cfg)
+    record = Mock()
+    monkeypatch.setattr(system, "_record_nightly_deferral", record)
+    monkeypatch.setattr(system, "_dispatch_schedules", lambda *_: pytest.fail("busy scheduler dispatched"))
+    with FileLock(cfg["telemetry_db_path"] + ".scheduler.lock"):
+        system._run_scheduler_tick(cfg, interactive_fallback=True)
+        record.assert_not_called()
+        system._run_scheduler_tick(cfg)
+        record.assert_called_once()
 
 
 def test_nightly_dashboard_distinguishes_schedule_from_completed_stages():

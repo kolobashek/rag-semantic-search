@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional
@@ -768,6 +771,28 @@ def _log_scheduler_event(
         pass
 
 
+def _record_nightly_deferral(path: Path, now: datetime) -> None:
+    """Keep evidence of a due tick without writing to a busy telemetry database."""
+    logger = logging.getLogger(__name__)
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+            db.row_factory = sqlite3.Row
+            slots = [dict(row) for row in db.execute(
+                "SELECT id,enabled,stage,time,cadence,days_json,last_run_at FROM index_schedules "
+                "WHERE enabled=1 AND stage=?", (nightly_index.STAGE,))]
+        due = _schedules_due(slots, now=now)
+        if not due:
+            return
+        stamp = now.astimezone(timezone.utc).isoformat()
+        marker = Path(str(path) + '.scheduler-wait.json')
+        temp = marker.with_suffix(f'.{os.getpid()}.tmp')
+        temp.write_text(json.dumps({'ts': stamp, 'ids': [slot['id'] for slot in due]}), encoding='utf-8')
+        temp.replace(marker)
+        logger.info("nightly_quick deferred: scheduler lock busy, due=%d", len(due))
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        logger.warning("Scheduler lock busy; could not verify the due night slot")
+
+
 def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = False) -> None:
     # Reload config each tick so catalog_path and other settings are always current
     from rag_catalog.core.rag_core import load_config as _load_cfg
@@ -781,6 +806,8 @@ def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = Fal
     try:
         lock.acquire()
     except Timeout:
+        if not interactive_fallback:
+            _record_nightly_deferral(_telemetry_db_path(live_cfg), datetime.now().astimezone())
         return
     try:
         _dispatch_schedules(live_cfg, interactive_fallback)

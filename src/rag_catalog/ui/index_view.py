@@ -64,8 +64,11 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     ids = {s["id"] for s in slots}
     times = ", ".join(sorted({str(s.get("time") or "") for s in slots}))
 
+    def parsed(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
+
     def local(value):
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%d.%m %H:%M")
+        return parsed(value).strftime("%d.%m %H:%M")
 
     # Each query uses (feature, action, ts); never scan the full application event log.
     events = []
@@ -97,8 +100,28 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     success = db.fetch_dicts("SELECT ts_finished " + nightly_runs +
                             " AND status='completed' AND ts_finished<>'' ORDER BY ts_finished DESC LIMIT 1")
     parts = [f"Ночной проход: {times}"]
-    if events:
-        ts, action, details = max(events, key=lambda event: event[0])
+    # A busy planner cannot safely write app_events while a backup owns the lock.
+    # Never label a past retry as a missed night, or hide a later real launch.
+    deferred = None
+    if getattr(db, 'db_path', None):
+        try:
+            marker = Path(str(db.db_path) + '.scheduler-wait.json')
+            info = json.loads(marker.read_text(encoding='utf-8'))
+            if (isinstance(info, dict) and isinstance(info.get('ts'), str)
+                    and isinstance(info.get('ids'), list) and ids.intersection(info['ids'])):
+                deferred = parsed(info['ts'])
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    last_event = max(events, key=lambda event: parsed(event[0]), default=None)
+    observations = (
+        last_event[0] if last_event else None,
+        latest[0].get('ts_started') if latest else None,
+        success[0].get('ts_finished') if success else None,
+    )
+    if deferred and not any(value and parsed(value) >= deferred for value in observations):
+        parts.append(f"попытка {deferred:%d.%m %H:%M} отложена: планировщик занят")
+    elif last_event:
+        ts, action, details = last_event
         if action == "launched":
             parts.append(f"запуск планировщиком {local(ts)}")
         else:
