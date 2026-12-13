@@ -11,7 +11,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -264,15 +264,23 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _snapshot_sqlite(source: Path, target: Path) -> None:
+def _copy_sqlite(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)) as source_conn, closing(sqlite3.connect(str(target))) as target_conn:
         # A paged backup restarts on every concurrent telemetry write.
         source_conn.backup(target_conn)
-    with closing(sqlite3.connect(str(target))) as conn:
+
+
+def _check_sqlite_copy(target: Path) -> None:
+    with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
         result = str(conn.execute('PRAGMA integrity_check').fetchone()[0])
     if result.lower() != 'ok':
-        raise RuntimeError(f'SQLite snapshot integrity check failed for {source}: {result}')
+        raise RuntimeError(f'SQLite snapshot integrity check failed for {target.name}')
+
+
+def _snapshot_sqlite(source: Path, target: Path) -> None:
+    _copy_sqlite(source, target)
+    _check_sqlite_copy(target)
 
 
 def _redact_config(value: Any, *, key: str = '') -> Any:
@@ -595,21 +603,32 @@ def _safe_object_relative_path(storage_key: str) -> Path:
     return relative
 
 
-def _snapshot_provider_state(cfg: dict, name: str, source: Path, target: Path) -> None:
+@contextmanager
+def _index_backup_window(cfg: dict):
     from filelock import FileLock, Timeout
 
     # The telemetry DB may use rollback journaling: a consistent read can stall
     # progress commits. Coordinate with both the dispatcher and direct night jobs.
-    base = Path(cfg.get('qdrant_db_path') or source.parent)
+    base = Path(cfg.get('qdrant_db_path') or '.').resolve()
     telemetry = Path(cfg.get('telemetry_db_path') or base / 'rag_telemetry.db')
     with ExitStack() as stack:
-        if name in {'telemetry_db', 'index_state_db'}:
+        for lock_path in (str(telemetry) + '.scheduler.lock', base / '.nightly-worker.lock'):
             try:
-                for lock_path in (str(telemetry) + '.scheduler.lock', base / '.nightly-worker.lock'):
-                    stack.enter_context(FileLock(str(lock_path), timeout=0))
+                stack.enter_context(FileLock(str(lock_path), timeout=0))
             except Timeout as exc:
-                raise SystemExit('Резервирование отложено: занят планировщик или ночной индексатор.') from exc
-        _snapshot_sqlite(source, target)
+                raise SystemExit(f'Резервирование отложено: занят планировщик или ночной индексатор ({Path(lock_path).name}).') from exc
+        yield
+
+
+def _snapshot_provider_state(cfg: dict, name: str, source: Path, target: Path) -> dict:
+    guard = _index_backup_window(cfg) if name in {'telemetry_db', 'index_state_db'} else nullcontext()
+    with guard:
+        _copy_sqlite(source, target)
+    # Read the copy sequentially for the digest before SQLite's random reads
+    # on HDD. Neither verification step needs the scheduler locks.
+    entry = _manifest_entry(target, name=name, archive_path=f'state/{target.name}')
+    _check_sqlite_copy(target)
+    return entry
 
 
 def _verified_base(cfg: dict, directory: Path) -> dict[str, tuple[Path, int, str]]:
@@ -660,7 +679,7 @@ def _provider_cycle(cfg: dict, args: argparse.Namespace) -> int:
             snapshot = directory / f's3-provider-{stamp}'
             options = argparse.Namespace(output_dir=str(snapshot), snapshot=str(snapshot),
                                          workers=max(1, args.workers), sample_size=args.sample_size)
-            _provider_backup(cfg, options, reuse=_verified_base(cfg, directory), reserve=args.reserve_gib * 1024**3)
+            _provider_backup(cfg, options, reuse_from=directory, reserve=args.reserve_gib * 1024**3)
             _provider_verify(options)
             _provider_restore_drill(cfg, options)
             health = cloud_drive_backup_freshness(cfg)
@@ -672,7 +691,12 @@ def _provider_cycle(cfg: dict, args: argparse.Namespace) -> int:
         raise SystemExit('Уже выполняется цикл резервирования.') from exc
 
 
-def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=None, reserve: int = 0) -> int:
+def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse_from=None, reserve: int = 0) -> int:
+    state_files = _configured_state_files(cfg)
+    if 'telemetry_db' in state_files or 'index_state_db' in state_files:
+        # Probe early, then re-acquire at copy time in case a worker starts meanwhile.
+        with _index_backup_window(cfg):
+            pass
     storage = resolve_storage_adapter(cfg)
     if not isinstance(storage, S3StorageAdapter):
         raise SystemExit('provider-backup предназначен для S3/MinIO storage.')
@@ -687,7 +711,6 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=Non
         raise SystemExit(f'Provider snapshot target уже существует: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
     workers = max(1, min(int(args.workers or 8), 32))
-    state_files = _configured_state_files(cfg)
     if 'cloud_drive_db' not in state_files:
         raise SystemExit('Provider backup: не найден реестр облака.')
     if cfg.get('cloud_drive_shared_folders') and 'shared_db' not in state_files:
@@ -695,7 +718,7 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=Non
     for key in ('users_db', 'work_shifts_db'):
         if cfg.get(key + '_path') and key not in state_files:
             raise SystemExit(f'Provider backup: не найдена настроенная база {key}.')
-    reusable = reuse or {}
+    reusable = _verified_base(cfg, reuse_from) if reuse_from else {}
     sizes = None
     if reserve:
         sizes = storage.snapshot_sizes()
@@ -715,10 +738,11 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=Non
         skipped_state_files: list[Dict[str, Any]] = []
         for name, source in state_files.items():
             target = state_dir / f'{name}{source.suffix}'
+            print(f'provider-backup copying state={name}', file=sys.stderr, flush=True)
             snapshot_error = ''
             for attempt in range(3):
                 try:
-                    _snapshot_provider_state(cfg, name, source, target)
+                    entry = _snapshot_provider_state(cfg, name, source, target)
                     snapshot_error = ''
                     break
                 except sqlite3.Error as exc:
@@ -740,9 +764,9 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=Non
                     )
                     continue
                 raise RuntimeError(f'Provider backup state snapshot failed for {name}: {snapshot_error}')
-            entry = _manifest_entry(target, name=name, archive_path=f'state/{target.name}')
             entry['original_path'] = str(source)
             state_entries.append(entry)
+            print(f'provider-backup verified state={name}', file=sys.stderr, flush=True)
 
         keys = sorted(sizes if sizes is not None else storage.list_keys())
 

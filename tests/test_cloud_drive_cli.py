@@ -183,6 +183,53 @@ def test_snapshot_defers_during_index(tmp_path, lock_name):
     assert not (tmp_path / 'snapshot.db').exists()
 
 
+@pytest.mark.parametrize('lock_name', ['.nightly-worker.lock', 'outside.db.scheduler.lock'])
+def test_busy_index_defers_cycle_before_accessing_objects(tmp_path, monkeypatch, lock_name):
+    from filelock import FileLock
+
+    telemetry = tmp_path / 'outside.db'
+    telemetry.touch()
+    cfg = dict(cloud_drive_backup_dir=str(tmp_path), qdrant_db_path=str(tmp_path),
+               telemetry_db_path=str(telemetry))
+    monkeypatch.setattr(cloud_drive, 'load_config', lambda: cfg)
+    monkeypatch.setattr(cloud_drive, 'resolve_storage_adapter', lambda *_: pytest.fail('unexpected storage IO'))
+    monkeypatch.setattr(cloud_drive, '_verified_base', lambda *_: pytest.fail('unexpected backup IO'))
+    with FileLock(tmp_path / lock_name):
+        with pytest.raises(SystemExit, match='отложено'):
+            cloud_drive.main(['provider-cycle'])
+    assert not list(tmp_path.glob('s3-provider-*'))
+
+
+def test_snapshot_releases_index_before_hash_and_integrity_check(tmp_path, monkeypatch):
+    from filelock import FileLock, Timeout
+
+    source = tmp_path / 'rag_telemetry.db'
+    target = tmp_path / 'copy.db'
+    with sqlite3.connect(source) as db:
+        db.execute('CREATE TABLE events (id INTEGER PRIMARY KEY)')
+    lock = FileLock(tmp_path / '.nightly-worker.lock', timeout=0)
+    copy = cloud_drive._copy_sqlite
+    verify = cloud_drive._check_sqlite_copy
+    events = []
+
+    def copy_locked(src, dst):
+        with pytest.raises(Timeout):
+            lock.acquire()
+        copy(src, dst)
+        events.append('copied')
+
+    def check_released(path):
+        with lock:
+            verify(path)
+        events.append('checked')
+
+    monkeypatch.setattr(cloud_drive, '_copy_sqlite', copy_locked)
+    monkeypatch.setattr(cloud_drive, '_check_sqlite_copy', check_released)
+    entry = cloud_drive._snapshot_provider_state({'qdrant_db_path': str(tmp_path)}, 'telemetry_db', source, target)
+    assert events == ['copied', 'checked']
+    assert entry['sha256'] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+
 def test_snapshot_download_checks_stream_length(tmp_path):
     storage = object.__new__(cloud_drive.S3StorageAdapter)
     storage.bucket = 'demo'
