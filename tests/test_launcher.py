@@ -21,8 +21,10 @@ def isolated_control_lock(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("command", ["restart-web", "restart-bot", "restart", "start"])
-def test_missing_search_runtime_does_not_stop_or_start_services(monkeypatch, command, capsys):
-    monkeypatch.setattr(launcher, "load_config", lambda: {"embedding_backend": "onnx"})
+def test_missing_search_runtime_does_not_stop_or_start_services(monkeypatch, command, capsys, tmp_path):
+    monkeypatch.setattr(launcher, "load_config", lambda: {
+        "embedding_backend": "onnx", "telemetry_db_path": str(tmp_path / "telemetry.db"),
+    })
     monkeypatch.setattr(launcher, "_runtime_dir", lambda: None)
     def missing_module(name):
         raise ImportError(f"No module named {name}")
@@ -318,6 +320,58 @@ def test_restart_web_does_not_restart_other_services(monkeypatch) -> None:
 
     assert result == 0
     assert events == ["runtime", "config", "stop_web", "wait:127.0.0.1:8080", "start_web:127.0.0.1:8080"]
+
+
+@pytest.mark.parametrize("identity", [None, True])
+def test_restart_web_keeps_live_pid_on_access_failure(monkeypatch, tmp_path, identity, capsys):
+    cfg = {"telemetry_db_path": str(tmp_path / "telemetry.db")}
+    pid_file = launcher._pid_file(cfg, "web")
+    launcher._write_pid(pid_file, 1024)
+    original = pid_file.read_bytes()
+    monkeypatch.setattr(launcher, "load_config", lambda: cfg)
+    monkeypatch.setattr(launcher, "_runtime_dir", lambda: tmp_path)
+    monkeypatch.setattr(launcher, "_pid_runs_module", lambda *_: identity)
+    monkeypatch.setattr(launcher, "_pid_alive", lambda pid: True)
+    attempts = []
+    monkeypatch.setattr(launcher, "_kill_pid", lambda pid: attempts.append(pid) or False)
+    monkeypatch.setattr(launcher, "_start_web", lambda *_: pytest.fail("no second instance"))
+    assert launcher.main(["restart-web"]) == 1
+    assert "PID retained" in capsys.readouterr().out
+    assert attempts == ([] if identity is None else [1024])
+    assert pid_file.read_bytes() == original
+
+
+def test_restart_web_does_not_stop_replacement_after_wait(monkeypatch, tmp_path, capsys):
+    from rag_catalog.cli import launcher_recovery
+
+    cfg = {"telemetry_db_path": str(tmp_path / "telemetry.db")}
+    pid_path = launcher._pid_file(cfg, "web")
+    launcher._write_pid(pid_path, 1024)
+
+    class BusyLock:
+        def __enter__(self):
+            assert 0 < self.timeout <= 15
+            launcher._write_pid(pid_path, 2048)
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(launcher, "load_config", lambda: cfg)
+    monkeypatch.setattr(launcher_recovery, "control_lock", lambda _: BusyLock())
+    monkeypatch.setattr(launcher, "_restart_web", lambda *_: pytest.fail("replacement must stay up"))
+    assert launcher.main(["restart-web"]) == 1
+    assert "restart-deferred" in capsys.readouterr().out
+    assert launcher._read_pid_payload(pid_path)["pid"] == 2048
+
+
+@pytest.mark.parametrize("result", ["web=already-up (pid=123)", "web=identity-unknown (pid=123)"])
+def test_restart_web_requires_a_new_instance(monkeypatch, result):
+    monkeypatch.setattr(launcher, "_runtime_dir", lambda: None)
+    monkeypatch.setattr(launcher, "load_config", lambda: {})
+    monkeypatch.setattr(launcher, "_stop_web", lambda: "web=stopped")
+    monkeypatch.setattr(launcher, "_wait_port_closed", lambda *_: True)
+    monkeypatch.setattr(launcher, "_start_web", lambda *_: result)
+    assert launcher._restart_web(SimpleNamespace(host="127.0.0.1", port=8080)) == 1
 
 
 def test_restart_web_refuses_to_start_on_occupied_port(monkeypatch) -> None:

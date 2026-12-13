@@ -433,6 +433,8 @@ def _stop_web() -> str:
         if pid <= 0:
             return "web=not-managed"
     stopped = _kill_pid(pid)
+    if not stopped and _pid_alive(pid):
+        return f"web=stop-failed (pid={pid}; still running, check permissions)"
     _remove_pid(web_pid_file)
     return f"web={'stopped' if stopped else 'already-down'} (pid={pid})"
 
@@ -628,13 +630,17 @@ def _restart_web(args: argparse.Namespace) -> int:
     cfg = load_config()
     if not _search_runtime_ready(cfg):
         return 1
-    print(_stop_web())
+    stopped = _stop_web()
+    print(stopped)
+    if stopped.startswith(("web=identity-unknown", "web=stop-failed")):
+        print("web=restart-failed (check access to the existing web process; PID retained)")
+        return 1
     if not _wait_port_closed(args.host, int(args.port)):
         print(f"web=restart-failed (port still open: {args.host}:{int(args.port)})")
         return 1
     result = _start_web(cfg, args.host, int(args.port))
     print(result)
-    return 1 if "not-ready" in result else 0
+    return 0 if result.startswith("web=started (") else 1
 
 
 def _redact_config(value: Any) -> Any:
@@ -784,7 +790,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     cfg = load_config()
     try:
         # Manual control and watchdog share one OS-backed lock, including startup.
-        with control_lock(cfg):
+        lock = control_lock(cfg)
+        if args.cmd == "restart-web":
+            # A scheduled recovery pass can hold this lock for several seconds.
+            # Do not stop a replacement started by another operator while waiting.
+            pid_path = _pid_file(cfg, "web")
+            previous = _read_pid_payload(pid_path)
+            lock.timeout = 15
+        with lock:
+            if args.cmd == "restart-web" and _read_pid_payload(pid_path) != previous:
+                print("web=restart-deferred (web process changed while waiting; verify live version)")
+                return 1
             if args.cmd == "stop":
                 maintenance(cfg, enabled=True)
                 return _stop(args)
