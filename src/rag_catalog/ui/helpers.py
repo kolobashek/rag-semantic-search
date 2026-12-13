@@ -1404,8 +1404,9 @@ def _cd_registry_acl_filter(
     *,
     service: CloudDriveService | None = None,
     required_level: str = "viewer",
+    require_complete: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Filter Cloud Drive rows with one registry ACL snapshot; fail closed."""
+    """Fail closed; cursor consumers must distinguish failed reads from denials."""
     if not items:
         return []
     candidates = [item for item in items if _cd_acl_allows(cfg, user, str(item.get("path") or ""))]
@@ -1414,7 +1415,7 @@ def _cd_registry_acl_filter(
     try:
         svc = service or _cd_cached_service(cfg)
         if svc is None:
-            return []
+            raise RuntimeError("Cloud registry unavailable")
         nodes = [
             (
                 str(item.get("path") or ""),
@@ -1429,8 +1430,12 @@ def _cd_registry_acl_filter(
             nodes=nodes,
             required_level=required_level,
         )
+        if require_complete and any(type(decisions.get(node)) is not bool for node in nodes):
+            raise RuntimeError("Incomplete cloud access decisions")
         return [item for item, node in zip(candidates, nodes) if decisions.get(node, False)]
     except Exception:
+        if require_complete:
+            raise
         return []
 
 

@@ -1955,15 +1955,35 @@ async def api_scan_wakeup(request: Request, since: int = 0, authorization: AuthH
 
 @app.get("/api/cloud-drive/changes")
 def api_cloud_drive_changes(since: str = "", limit: int = 500, authorization: AuthHeader = "") -> Dict[str, Any]:
+    started = time.perf_counter()
     cfg = load_config()
     user = _require_cloud_drive_api_user(cfg, authorization=authorization)
+    authorized = time.perf_counter()
     service = CloudDriveService.from_config(cfg)
     result = service.list_changes(since=since, limit=max(1, min(int(limit or 500), 5000)))
-    changes = _cd_registry_acl_filter(cfg, user, result.get("changes", []), service=service)
+    fetched = time.perf_counter()
+    # Returning an empty success here would advance the cursor and make a
+    # transient registry failure look like a page of revoked or removed files.
+    try:
+        changes = _cd_registry_acl_filter(cfg, user, result["changes"], service=service, require_complete=True)
+    except Exception as exc:
+        _audit_cloud_drive_api_event(cfg, user, "changes", ok=False, details={"reason": "acl_unavailable"})
+        raise HTTPException(status_code=503, detail="Проверка доступа временно недоступна.",
+                            headers={"Retry-After": "5"}) from exc
     result["changes"] = changes
     result["count"] = len(changes)
+    filtered = time.perf_counter()
     result["acl_revision"] = _cloud_drive_acl_revision(cfg, user, service)
+    revision = time.perf_counter()
     _audit_cloud_drive_api_event(cfg, user, "changes", details={"since": since, "count": len(changes)})
+    finished = time.perf_counter()
+    if finished - started >= 1:
+        logger.info(
+            "slow_changes count=%d auth_ms=%.0f registry_ms=%.0f acl_ms=%.0f revision_ms=%.0f audit_ms=%.0f handler_ms=%.0f",
+            len(changes), (authorized - started) * 1000, (fetched - authorized) * 1000,
+            (filtered - fetched) * 1000, (revision - filtered) * 1000,
+            (finished - revision) * 1000, (finished - started) * 1000,
+        )
     return result
 
 

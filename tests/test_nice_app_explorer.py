@@ -2346,6 +2346,69 @@ def test_registry_acl_filter_uses_one_bulk_snapshot_and_fails_closed() -> None:
     assert ui_helpers._cd_registry_acl_filter(cfg, user, items, service=BulkService(broken=True)) == []
 
 
+@pytest.mark.parametrize("failure", ["busy", "partial", "invalid"])
+def test_changes_retry_same_cursor_when_access_check_is_incomplete(monkeypatch, failure):
+    cfg = {"cloud_drive_acl": {}}
+    calls = []
+    events = []
+    item = {"node_type": "file", "id": "id1", "path": "Shared/example.txt"}
+    key = (item["path"], item["id"])
+
+    class Service:
+        def list_changes(self, *, since, limit):
+            calls.append(since)
+            return {"changes": [item], "next_cursor": "after"}
+
+        def user_access_map(self, **kwargs):
+            if len(calls) == 1:
+                if failure == "busy":
+                    raise sqlite3.OperationalError("database is locked")
+                return {} if failure == "partial" else {key: "false"}
+            return {key: len(calls) == 2}
+
+        def list_permissions(self):
+            return []
+
+    monkeypatch.setattr(cloud_api, "load_config", lambda: cfg)
+    monkeypatch.setattr(cloud_api, "_require_cloud_drive_api_user",
+                        lambda *a, **kw: {"username": "worker", "role": "user"})
+    monkeypatch.setattr(cloud_api.CloudDriveService, "from_config", lambda cfg: Service())
+    monkeypatch.setattr(cloud_api, "_audit_cloud_drive_api_event",
+                        lambda *a, **kw: events.append(kw))
+    with pytest.raises(HTTPException) as error:
+        cloud_api.api_cloud_drive_changes(since="before")
+    assert error.value.status_code == 503
+    assert error.value.headers["Retry-After"] == "5"
+    assert "next_cursor" not in error.value.detail and item["path"] not in error.value.detail
+    assert events == [{"ok": False, "details": {"reason": "acl_unavailable"}}]
+    recovered = cloud_api.api_cloud_drive_changes(since="before")
+    assert recovered["changes"] == [item] and recovered["next_cursor"] == "after"
+    denied = cloud_api.api_cloud_drive_changes(since="before")
+    assert denied["changes"] == [] and denied["next_cursor"] == "after"
+    assert calls == ["before"] * 3
+
+
+def test_slow_changes_timings_exclude_request_data(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    cfg = {"cloud_drive_db_path": str(tmp_path / "drive.db"), "cloud_drive_storage": "local",
+           "cloud_drive_storage_root": str(tmp_path / "storage")}
+    service = CloudDriveService.from_config(cfg)
+    service.registry.ensure_user_home_folder(username="private-folder")
+    monkeypatch.setattr(cloud_api, "load_config", lambda: cfg)
+    monkeypatch.setattr(cloud_api, "_require_cloud_drive_api_user",
+                        lambda *a, **kw: {"username": "private-user", "role": "admin"})
+    ticks = iter([0, .1, .2, .3, .4, .5, 1, 1.1, 1.8, 2, 2.2, 2.3])
+    monkeypatch.setattr(cloud_api, "time", SimpleNamespace(perf_counter=lambda: next(ticks)))
+    with caplog.at_level("INFO", logger=cloud_api.logger.name):
+        for _ in range(2):
+            cloud_api.api_cloud_drive_changes(since="0000-private-cursor", authorization="private-auth")
+    timings = [line for line in caplog.messages if line.startswith("slow_changes ")]
+    assert len(timings) == 1
+    assert "auth_ms=100 registry_ms=700 acl_ms=200 revision_ms=200 audit_ms=100 handler_ms=1300" in timings[0]
+    assert "private-" not in timings[0]
+
+
 def test_sync_client_version_advertises_files_on_demand_channel() -> None:
     result = cloud_api.api_sync_client_version()
 
