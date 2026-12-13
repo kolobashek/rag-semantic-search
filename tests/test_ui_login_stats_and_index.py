@@ -244,7 +244,8 @@ def test_launch_indexer_passes_recreate_and_force_ocr(monkeypatch, tmp_path: Pat
     assert "--no-ocr" in captured["args"]
 
 
-def test_scheduler_forwards_recreate_force_ocr_and_ocr_min_text_len(monkeypatch) -> None:
+def test_scheduler_forwards_recreate_force_ocr_and_ocr_min_text_len(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: {"qdrant_db_path": str(tmp_path)})
     schedules = [
         {"id": "daily-all", "stage": "all", "created_at": "2026-04-28T05:28:39+00:00"},
         {"id": "ocr", "stage": "ocr", "created_at": "2026-04-28T05:28:40+00:00"},
@@ -285,7 +286,8 @@ def test_scheduler_forwards_recreate_force_ocr_and_ocr_min_text_len(monkeypatch)
     assert ocr_calls and ocr_calls[0]["min_text_len"] == 120
 
 
-def test_scheduler_does_not_recreate_on_partial_stage(monkeypatch) -> None:
+def test_scheduler_does_not_recreate_on_partial_stage(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: {"qdrant_db_path": str(tmp_path)})
     index_calls: list[dict] = []
 
     class FakeTelemetryDB:

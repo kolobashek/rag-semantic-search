@@ -57,7 +57,7 @@ def test_hourly_schedule_runs_once_per_hour_after_minute_zero() -> None:
 
 
 def test_scheduler_prioritizes_full_index_over_hourly_metadata(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(system, "_telemetry_db_path", lambda _cfg: tmp_path / "test.db")
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: {"qdrant_db_path": str(tmp_path)})
     schedules = [
         {
             "id": "hourly-metadata",
@@ -105,7 +105,7 @@ def test_scheduler_prioritizes_full_index_over_hourly_metadata(monkeypatch, tmp_
 
 
 def test_scheduler_logs_blocked_launch(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(system, "_telemetry_db_path", lambda _cfg: tmp_path / "test.db")
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: {"qdrant_db_path": str(tmp_path)})
     schedules = [{"id": "daily-small", "stage": "small", "created_at": "2026-05-14T03:00:00+00:00"}]
     events: list[tuple[str, bool, dict]] = []
 

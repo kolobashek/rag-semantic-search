@@ -47,6 +47,7 @@ from .state import (
 )
 from .system import (
     _STAGE_LABELS,
+    _index_launch_window,
     _launch_indexer,
     _launch_ocr,
     _recreate_applies,
@@ -274,16 +275,17 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         async def handler() -> None:
             s = current_index_settings()
             try:
-                pid = _launch_indexer(
-                    state.cfg,
-                    stage=stage_key,
-                    recreate=_recreate_applies(stage_key, s["recreate"]),
-                    workers=s["workers"],
-                    max_chunks=s["max_chunks"],
-                    skip_inline_ocr=s["skip_inline_ocr"],
-                    force_ocr=s["ocr_enabled"],
-                    ocr_engine=s["ocr_engine"],
-                )
+                with _index_launch_window(state.cfg):
+                    pid = _launch_indexer(
+                        state.cfg,
+                        stage=stage_key,
+                        recreate=_recreate_applies(stage_key, s["recreate"]),
+                        workers=s["workers"],
+                        max_chunks=s["max_chunks"],
+                        skip_inline_ocr=s["skip_inline_ocr"],
+                        force_ocr=s["ocr_enabled"],
+                        ocr_engine=s["ocr_engine"],
+                    )
             except RuntimeError as exc:
                 ui.notify(str(exc), type="warning")
                 return
@@ -308,12 +310,13 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
     async def run_ocr_now() -> None:
         s = current_index_settings()
         try:
-            pid = _launch_ocr(
-                state.cfg,
-                min_text_len=s["ocr_min_text_len"],
-                workers=s["workers"],
-                ocr_engine=s["ocr_engine"],
-            )
+            with _index_launch_window(state.cfg):
+                pid = _launch_ocr(
+                    state.cfg,
+                    min_text_len=s["ocr_min_text_len"],
+                    workers=s["workers"],
+                    ocr_engine=s["ocr_engine"],
+                )
         except RuntimeError as exc:
             ui.notify(str(exc), type="warning")
             return

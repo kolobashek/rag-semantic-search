@@ -27,6 +27,42 @@ def test_overnight_retry_window_never_spills_into_workday():
     assert nightly_index.start_window_seconds(10, 0) == 600
 
 
+@pytest.mark.parametrize("busy", ["scheduler", "worker"])
+def test_external_reservation_blocks_dispatch_recovery_and_manual_launch(monkeypatch, tmp_path, busy):
+    from filelock import FileLock, Timeout
+
+    cfg = {"telemetry_db_path": str(tmp_path / "telemetry.db"), "qdrant_db_path": str(tmp_path / "data")}
+    scheduler = cfg["telemetry_db_path"] + ".scheduler.lock"
+    worker = str(tmp_path / "data" / ".nightly-worker.lock")
+    dispatch, recovery, deferred = Mock(), Mock(), Mock()
+    monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: cfg)
+    monkeypatch.setattr(system, "_dispatch_schedules", dispatch)
+    monkeypatch.setattr(system, "_record_nightly_deferral", deferred)
+    monkeypatch.setattr(system, "_recover_background_tasks", recovery)
+
+    with FileLock(scheduler if busy == "scheduler" else worker, timeout=0):
+        system._run_scheduler_tick(cfg)
+        system._run_recovery_cycle(cfg, recovery_note="test", allow_failed_restart=True)
+        with pytest.raises(system._IndexWindowBusy):
+            with system._index_launch_window(cfg):
+                pytest.fail("manual launch bypassed the external reservation")
+        dispatch.assert_not_called()
+        recovery.assert_not_called()
+        deferred.assert_called_once()
+
+    # A name left behind is not a lock. A spawned worker must be able to acquire
+    # its own lease while other dispatchers still wait.
+    with system._index_launch_window(cfg):
+        with pytest.raises(Timeout):
+            FileLock(scheduler, timeout=0).acquire()
+        with FileLock(worker, timeout=0):
+            pass
+    system._run_scheduler_tick(cfg)
+    system._run_recovery_cycle(cfg, recovery_note="test", allow_failed_restart=True)
+    dispatch.assert_called_once_with(cfg, False)
+    recovery.assert_called_once_with(cfg, recovery_note="test", allow_failed_restart=True)
+
+
 @pytest.mark.parametrize("mib,source_ready", [(4096, True), (4095, True), (8192, False)])
 def test_scheduler_respects_budget(monkeypatch, tmp_path, mib, source_ready):
     db = TelemetryDB(str(tmp_path / "telemetry.db"))

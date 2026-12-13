@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional
@@ -793,6 +793,35 @@ def _record_nightly_deferral(path: Path, now: datetime) -> None:
         logger.warning("Scheduler lock busy; could not verify the due night slot")
 
 
+class _IndexWindowBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def _index_launch_window(cfg: Dict[str, Any]):
+    """Serialize launch decisions with external queues and database snapshots."""
+    from filelock import FileLock, Timeout
+
+    telemetry = _telemetry_db_path(cfg)
+    base = Path(cfg.get("qdrant_db_path") or telemetry.parent)
+    scheduler = FileLock(str(telemetry) + ".scheduler.lock", timeout=0)
+    try:
+        try:
+            scheduler.acquire()
+            # A nightly child takes its own lock. Probe it here, but do not
+            # hold it through spawn or the new child could skip its own run.
+            with FileLock(str(base / ".nightly-worker.lock"), timeout=0):
+                pass
+        except Timeout as exc:
+            raise _IndexWindowBusy("Планировщик или ночной индексатор занят. Повторите позже.") from exc
+        except OSError as exc:
+            raise RuntimeError("Не удалось проверить доступ к блокировкам индексации.") from exc
+        yield
+    finally:
+        if scheduler.is_locked:
+            scheduler.release()
+
+
 def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = False) -> None:
     # Reload config each tick so catalog_path and other settings are always current
     from rag_catalog.core.rag_core import load_config as _load_cfg
@@ -801,18 +830,12 @@ def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = Fal
     except Exception:
         live_cfg = cfg
 
-    from filelock import FileLock, Timeout
-    lock = FileLock(str(_telemetry_db_path(live_cfg)) + ".scheduler.lock", timeout=0)
     try:
-        lock.acquire()
-    except Timeout:
+        with _index_launch_window(live_cfg):
+            _dispatch_schedules(live_cfg, interactive_fallback)
+    except _IndexWindowBusy:
         if not interactive_fallback:
             _record_nightly_deferral(_telemetry_db_path(live_cfg), datetime.now().astimezone())
-        return
-    try:
-        _dispatch_schedules(live_cfg, interactive_fallback)
-    finally:
-        lock.release()
 
 
 def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) -> None:
@@ -1110,8 +1133,13 @@ def _run_recovery_cycle(
     recovery_note: str,
     allow_failed_restart: bool,
 ) -> None:
-    with _RECOVERY_LOCK:
-        _recover_background_tasks(cfg, recovery_note=recovery_note, allow_failed_restart=allow_failed_restart)
+    try:
+        with _RECOVERY_LOCK, _index_launch_window(cfg):
+            _recover_background_tasks(cfg, recovery_note=recovery_note, allow_failed_restart=allow_failed_restart)
+    except _IndexWindowBusy:
+        # A separate worker can have its own telemetry. Leave recovery state
+        # intact until the next watchdog tick, including between its batches.
+        return
 
 
 def _start_recovery_watchdog(cfg: Dict[str, Any]) -> None:
