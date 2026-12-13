@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from rag_catalog.core.cloud_drive import CloudDriveService
+from rag_catalog.core.cloud_drive.operations import cloud_drive_backup_freshness
 from rag_catalog.core.cloud_drive.storage import S3StorageAdapter, resolve_storage_adapter
 from rag_catalog.core.rag_core import load_config, save_config
 
@@ -79,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
     drill_cmd.add_argument('--target-dir', default='', help='Keep the drill restore in this empty directory')
     preflight_cmd = sub.add_parser('preflight', help='Validate a fresh install or upgrade before changing runtime state')
     preflight_cmd.add_argument('--mode', choices=['fresh-install', 'upgrade'], default='upgrade')
-    preflight_cmd.add_argument('--backup-dir', default='runtime/backups', help='Directory containing upgrade backups')
+    preflight_cmd.add_argument('--backup-dir', default='', help='Directory containing upgrade backups')
     preflight_cmd.add_argument('--max-backup-age-hours', type=float, default=24.0)
     preflight_cmd.add_argument('--min-free-gb', type=float, default=1.0)
     provider_backup_cmd = sub.add_parser('provider-backup', help='Create a full S3/MinIO object and SQLite snapshot')
@@ -227,11 +228,13 @@ def _import_source_run(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
 
 def _configured_state_files(cfg: Dict[str, Any]) -> Dict[str, Path]:
     base = Path(str(cfg.get('qdrant_db_path') or '.')).resolve()
+    shifts = cfg.get('work_shifts_db_path')
     candidates = {
         'cloud_drive_db': Path(str(cfg.get('cloud_drive_db_path') or base / 'cloud_drive.db')).resolve(),
         'users_db': Path(str(cfg.get('users_db_path') or cfg.get('user_db_path') or base / 'rag_users.db')).resolve(),
         'telemetry_db': Path(str(cfg.get('telemetry_db_path') or base / 'rag_telemetry.db')).resolve(),
         'index_state_db': (base / 'index_state.db').resolve(),
+        'work_shifts_db': (Path(__file__).resolve().parents[3] / shifts if shifts else base / 'work_shifts.db').resolve(),
     }
     return {name: path for name, path in candidates.items() if path.exists() and path.is_file()}
 
@@ -256,7 +259,8 @@ def _sha256_file(path: Path) -> str:
 
 def _snapshot_sqlite(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(source), timeout=30)) as source_conn, closing(sqlite3.connect(str(target))) as target_conn:
+    with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=30)) as source_conn, closing(sqlite3.connect(str(target))) as target_conn:
+        # A paged backup restarts on every concurrent telemetry write.
         source_conn.backup(target_conn)
     with closing(sqlite3.connect(str(target))) as conn:
         result = str(conn.execute('PRAGMA integrity_check').fetchone()[0])
@@ -538,8 +542,17 @@ def _preflight_cloud(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     else:
         record('registry_integrity', args.mode == 'fresh-install', 'new registry' if args.mode == 'fresh-install' else 'missing')
 
-    if args.mode == 'upgrade':
-        backup_dir = Path(str(args.backup_dir or 'runtime/backups')).expanduser().resolve()
+    if args.mode == 'upgrade' and str(cfg.get('cloud_drive_storage', '')).lower() == 's3':
+        check_cfg = dict(cfg)
+        if args.backup_dir:
+            check_cfg['cloud_drive_backup_dir'] = args.backup_dir
+        check_cfg['cloud_drive_backup_max_age_hours'] = min(
+            float(cfg.get('cloud_drive_backup_max_age_hours') or 24), args.max_backup_age_hours
+        )
+        report = cloud_drive_backup_freshness(check_cfg)
+        record('fresh_verified_backup', report['ok'], f"S3: {report['status']}; drill={report.get('restore_drill_ok', False)}")
+    elif args.mode == 'upgrade':
+        backup_dir = Path(str(args.backup_dir or cfg.get('cloud_drive_backup_dir') or 'runtime/backups')).expanduser().resolve()
         candidates = sorted(backup_dir.glob('*.zip'), key=lambda item: item.stat().st_mtime, reverse=True) if backup_dir.exists() else []
         if not candidates:
             record('fresh_verified_backup', False, f'no backup in {backup_dir}')
@@ -570,8 +583,8 @@ def _provider_snapshot_path(value: str) -> Path:
 
 def _safe_object_relative_path(storage_key: str) -> Path:
     relative = Path(str(storage_key or '').replace('\\', '/'))
-    if not str(relative) or relative.is_absolute() or '..' in relative.parts:
-        raise RuntimeError(f'Небезопасный storage key: {storage_key}')
+    if not relative.parts or relative.anchor or '..' in relative.parts or ':' in str(relative):
+        raise RuntimeError('Небезопасный storage key')
     return relative
 
 
@@ -584,13 +597,19 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     output = (
         Path(output_arg).expanduser().resolve()
         if output_arg
-        else (Path('runtime') / 'backups' / f's3-provider-{timestamp}').resolve()
+        else (Path(cfg.get('cloud_drive_backup_dir') or 'runtime/backups') / f's3-provider-{timestamp}').resolve()
     )
     if output.exists():
         raise SystemExit(f'Provider snapshot target уже существует: {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
     workers = max(1, min(int(args.workers or 8), 32))
     state_files = _configured_state_files(cfg)
+    if 'cloud_drive_db' not in state_files:
+        raise SystemExit('Provider backup: не найден реестр облака.')
+    for key in ('users_db', 'work_shifts_db'):
+        if cfg.get(key + '_path') and key not in state_files:
+            raise SystemExit(f'Provider backup: не найдена настроенная база {key}.')
+    started_at = datetime.now().astimezone().isoformat(timespec='seconds')
 
     with tempfile.TemporaryDirectory(prefix=f'{output.name}.partial-', dir=output.parent) as temp_value:
         snapshot = Path(temp_value)
@@ -634,17 +653,26 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
         def download_object(storage_key: str) -> Dict[str, Any]:
             relative = _safe_object_relative_path(storage_key)
             target = object_dir / relative
-            storage.download_file(storage_key, target)
+            # A single streaming GET avoids a HEAD and transfer manager per small object.
+            if hasattr(storage, 'download_snapshot_object'):
+                checksum = storage.download_snapshot_object(storage_key, target)
+            else:
+                storage.download_file(storage_key, target)
+                checksum = _sha256_file(target)
             return {
                 'storage_key': storage_key,
                 'relative_path': relative.as_posix(),
                 'size_bytes': target.stat().st_size,
-                'sha256': _sha256_file(target),
+                'sha256': checksum,
             }
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='provider-backup') as executor:
             object_entries = []
-            for index, entry in enumerate(executor.map(download_object, keys), start=1):
+            def downloaded():
+                for start in range(0, len(keys), 500):
+                    yield from executor.map(download_object, keys[start:start + 500])
+
+            for index, entry in enumerate(downloaded(), start=1):
                 object_entries.append(entry)
                 if index % 1000 == 0 or index == len(keys):
                     print(
@@ -657,7 +685,8 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
         manifest = {
             'kind': 'rag-catalog-s3-provider-backup',
             'version': 1,
-            'created_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'created_at': started_at,
+            'finished_at': datetime.now().astimezone().isoformat(timespec='seconds'),
             'backend': 's3',
             'endpoint': str(cfg.get('cloud_drive_s3_endpoint') or ''),
             'bucket': str(cfg.get('cloud_drive_bucket') or ''),
@@ -689,6 +718,35 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_registry_objects(registry: Path, entries: list[dict]) -> dict:
+    """Keep live data failures distinct from unavailable historical references."""
+    inventory = {item['storage_key']: (item['sha256'], int(item['size_bytes'])) for item in entries}
+    if len(inventory) != len(entries):
+        raise SystemExit('Provider snapshot: duplicate object key')
+    digests = set(inventory.values())
+    live = set()
+    missing, aliases = set(), set()
+    with closing(sqlite3.connect(registry.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        for key, checksum, size in db.execute(
+            "SELECT storage_key, checksum, size_bytes FROM cloud_files WHERE deleted_at=''"
+        ):
+            actual = inventory.get(key)
+            if not actual or actual[1] != size or (checksum and actual[0] != checksum):
+                raise SystemExit('Provider snapshot: active registry object missing or mismatched')
+            live.add(key)
+        for table, condition in [('cloud_file_versions', ''), ('cloud_files', "WHERE deleted_at<>''")]:
+            for key, checksum, size in db.execute(f'SELECT storage_key, checksum, size_bytes FROM {table} {condition}'):
+                actual = inventory.get(key)
+                if actual and actual[1] == size and (not checksum or checksum == actual[0]):
+                    continue
+                if (checksum, size) in digests:
+                    aliases.add(key)
+                else:
+                    missing.add(key)
+    return {'registry_keys_checked': len(live), 'history_missing_keys': len(missing),
+            'history_alias_keys': len(aliases), 'history_complete': not (missing or aliases)}
+
+
 def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, Any]:
     try:
         manifest = json.loads((snapshot / 'manifest.json').read_text(encoding='utf-8'))
@@ -699,13 +757,13 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
     checked_state = 0
     restored_registry: Path | None = None
     for entry in manifest.get('state_files', []):
-        target = snapshot / str(entry.get('archive_path') or '')
+        target = snapshot / _safe_object_relative_path(entry.get('archive_path'))
         expected_size = int(entry['size_bytes']) if entry.get('size_bytes') is not None else -1
         if not target.is_file() or target.stat().st_size != expected_size:
             raise SystemExit(f'Provider state file отсутствует или имеет неверный размер: {target}')
         if _sha256_file(target) != str(entry.get('sha256') or ''):
             raise SystemExit(f'Provider state SHA-256 не совпадает: {target}')
-        with closing(sqlite3.connect(str(target))) as conn:
+        with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             integrity = str(conn.execute('PRAGMA integrity_check').fetchone()[0])
         if integrity.lower() != 'ok':
             raise SystemExit(f'Provider state SQLite integrity failed: {target}: {integrity}')
@@ -719,6 +777,8 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
         )
 
     object_entries = list(manifest.get('objects', []))
+    if restored_registry is None or manifest.get('object_count') != len(object_entries):
+        raise SystemExit('Provider snapshot: missing registry or invalid object count')
 
     def verify_object(entry: Dict[str, Any]) -> tuple[str, int]:
         storage_key = str(entry.get('storage_key') or '')
@@ -730,13 +790,11 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
             raise SystemExit(f'Provider object SHA-256 не совпадает: {storage_key}')
         return storage_key, target.stat().st_size
 
-    object_keys: set[str] = set()
     checked_objects = 0
     checked_bytes = 0
     worker_count = max(1, min(int(workers or 8), 32))
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix='provider-verify') as executor:
         for storage_key, size_bytes in executor.map(verify_object, object_entries):
-            object_keys.add(storage_key)
             checked_objects += 1
             checked_bytes += size_bytes
             if checked_objects % 2000 == 0 or checked_objects == len(object_entries):
@@ -746,16 +804,9 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
                     flush=True,
                 )
 
-    registry_keys: set[str] = set()
-    if restored_registry is not None:
-        with closing(sqlite3.connect(str(restored_registry))) as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT storage_key FROM cloud_files WHERE deleted_at='' AND storage_key<>''"
-            ).fetchall()
-        registry_keys = {str(row[0]) for row in rows if str(row[0] or '').strip()}
-        missing = sorted(registry_keys - object_keys)
-        if missing:
-            raise SystemExit(f'Provider snapshot не содержит {len(missing)} registry objects; пример: {missing[0]}')
+    if manifest.get('total_object_bytes') != checked_bytes:
+        raise SystemExit('Provider snapshot: incorrect total object size')
+    coverage = _check_registry_objects(restored_registry, object_entries)
     return {
         'ok': True,
         'snapshot_path': str(snapshot),
@@ -763,7 +814,7 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
         'state_files_checked': checked_state,
         'objects_checked': checked_objects,
         'object_bytes_checked': checked_bytes,
-        'registry_keys_checked': len(registry_keys),
+        **coverage,
         'manifest': manifest,
     }
 
@@ -925,7 +976,7 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
     verification: Dict[str, Any] | None = None
     if verification_artifact.is_file():
         candidate = json.loads(verification_artifact.read_text(encoding='utf-8'))
-        if bool(candidate.get('ok')) and str(candidate.get('manifest_sha256') or '') == manifest_sha256:
+        if candidate.get('ok') and 'history_complete' in candidate and candidate.get('manifest_sha256') == manifest_sha256:
             verification = {**candidate, 'manifest': manifest}
     if verification is None:
         verification = _verify_provider_snapshot(snapshot, workers=int(args.workers or 8))
@@ -968,6 +1019,9 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
         'objects_verified': verification['objects_checked'],
         'object_bytes_verified': verification['object_bytes_checked'],
         'registry_keys_checked': verification['registry_keys_checked'],
+        'history_complete': verification['history_complete'],
+        'history_missing_keys': verification['history_missing_keys'],
+        'history_alias_keys': verification['history_alias_keys'],
         'round_trip_objects_checked': checked,
         'temporary_bucket_removed': True,
     }

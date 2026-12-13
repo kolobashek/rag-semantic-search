@@ -138,6 +138,22 @@ class S3StorageAdapter:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         self._client.download_file(self.bucket, storage_key, str(target_path))
 
+    def download_snapshot_object(self, storage_key: str, target_path: Path) -> str:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        response = self._client.get_object(Bucket=self.bucket, Key=storage_key)
+        body = response['Body']
+        try:
+            with target_path.open('xb') as handle:
+                for block in iter(lambda: body.read(1024 * 1024), b''):
+                    handle.write(block)
+                    digest.update(block)
+                if handle.tell() != int(response['ContentLength']):
+                    raise IOError('Incomplete S3 backup object')
+        finally:
+            body.close()
+        return digest.hexdigest()
+
     def exists(self, storage_key: str) -> bool:
         try:
             self._client.head_object(Bucket=self.bucket, Key=storage_key)

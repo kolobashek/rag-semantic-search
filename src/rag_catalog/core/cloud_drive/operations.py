@@ -19,21 +19,30 @@ from .storage import resolve_storage_adapter
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 
 
-def _provider_backup_freshness(backup_dir: Path, max_age_hours: float) -> Dict[str, Any]:
+def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict) -> Dict[str, Any]:
     candidates = sorted(
         [path.parent for path in backup_dir.glob("*/manifest.json") if path.is_file()],
         key=lambda path: (path / "manifest.json").stat().st_mtime,
         reverse=True,
     ) if backup_dir.exists() else []
-    provider_snapshots: list[tuple[Path, Dict[str, Any]]] = []
     for candidate in candidates:
+        if '.partial-' in candidate.name:
+            continue
         try:
-            manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+            raw = (candidate / "manifest.json").read_bytes()
+            manifest = json.loads(raw)
         except (OSError, ValueError):
             continue
-        if manifest.get("kind") == "rag-catalog-s3-provider-backup":
-            provider_snapshots.append((candidate, manifest))
-    if not provider_snapshots:
+        if not isinstance(manifest, dict) or manifest.get("kind") != "rag-catalog-s3-provider-backup":
+            continue
+        if cfg.get('cloud_drive_bucket') and manifest.get('bucket') != cfg['cloud_drive_bucket']:
+            continue
+        if cfg.get('cloud_drive_s3_endpoint') and manifest.get('endpoint') != cfg['cloud_drive_s3_endpoint']:
+            continue
+        latest = candidate
+        manifest_hash = hashlib.sha256(raw).hexdigest()
+        break
+    else:
         return {
             "status": "missing",
             "ok": False,
@@ -41,33 +50,41 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float) -> Dict[s
             "max_age_hours": max_age_hours,
             "provider": "s3",
         }
-    latest, manifest = provider_snapshots[0]
     created_at = str(manifest.get("created_at") or "")
     try:
         created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
         now = datetime.now(created.tzinfo) if created.tzinfo else datetime.now()
-        age_hours = max(0.0, (now - created).total_seconds() / 3600.0)
+        age_hours = (now - created).total_seconds() / 3600.0
     except ValueError:
         age_hours = max_age_hours + 1.0
     objects = list(manifest.get("objects") or [])
     state_files = list(manifest.get("state_files") or [])
+    required = {'cloud_drive_db'}
+    if cfg.get('users_db_path') or cfg.get('user_db_path'):
+        required.add('users_db')
+    if cfg.get('work_shifts_db_path') or (Path(cfg.get('qdrant_db_path') or '.') / 'work_shifts.db').is_file():
+        required.add('work_shifts_db')
     complete = (
         int(manifest.get("version") or 0) >= 1
         and int(manifest.get("object_count") or 0) == len(objects)
-        and any(str(entry.get("name") or "") == "cloud_drive_db" for entry in state_files)
+        and required.issubset({entry.get('name') for entry in state_files})
     )
-    manifest_hash = hashlib.sha256((latest / "manifest.json").read_bytes()).hexdigest()
+    history_complete = False
     drill_ok = False
     drill_completed_at = ""
     try:
         artifact = json.loads((latest / "restore-drill.json").read_text(encoding="utf-8"))
-        drill_ok = bool(artifact.get("ok")) and str(artifact.get("manifest_sha256") or "") == manifest_hash
+        drill_ok = (artifact.get("ok") is True and artifact.get("manifest_sha256") == manifest_hash
+                    and artifact.get('objects_verified') == len(objects)
+                    and (not objects or (artifact.get('round_trip_objects_checked') or 0) > 0))
+        history_complete = drill_ok and artifact.get('history_complete') is True
         drill_completed_at = str(artifact.get("completed_at") or "") if drill_ok else ""
     except (OSError, ValueError):
         pass
-    fresh = age_hours <= max_age_hours
-    ok = complete and fresh and drill_ok
-    status = "healthy" if ok else ("invalid" if not complete else ("stale" if not fresh else "unverified"))
+    fresh = 0 <= age_hours <= max_age_hours
+    ok = complete and fresh and drill_ok and history_complete
+    status = ('invalid' if not complete else 'stale' if not fresh else 'unverified' if not drill_ok
+              else 'history_incomplete' if not history_complete else 'healthy')
     return {
         "status": status,
         "ok": ok,
@@ -78,6 +95,7 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float) -> Dict[s
         "max_age_hours": max_age_hours,
         "manifest_ok": True,
         "complete": complete,
+        "history_complete": history_complete,
         "restore_drill_ok": drill_ok,
         "restore_drill_completed_at": drill_completed_at,
         "provider": "s3",
@@ -90,7 +108,7 @@ def cloud_drive_backup_freshness(cfg: Dict[str, Any]) -> Dict[str, Any]:
     backup_dir = Path(str(cfg.get("cloud_drive_backup_dir") or PROJECT_ROOT / "runtime" / "backups")).expanduser()
     max_age_hours = max(1.0, float(cfg.get("cloud_drive_backup_max_age_hours") or 24.0))
     if str(cfg.get("cloud_drive_storage") or "local").strip().lower() == "s3":
-        return _provider_backup_freshness(backup_dir, max_age_hours)
+        return _provider_backup_freshness(backup_dir, max_age_hours, cfg)
     candidates = sorted(backup_dir.glob("*.zip"), key=lambda item: item.stat().st_mtime, reverse=True) if backup_dir.exists() else []
     if not candidates:
         return {

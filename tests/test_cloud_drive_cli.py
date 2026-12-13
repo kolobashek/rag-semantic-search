@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import sqlite3
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from rag_catalog.cli import cloud_drive
 from rag_catalog.core.cloud_drive.operations import cloud_drive_backup_freshness
@@ -167,6 +172,33 @@ def test_cloud_drive_cli_fresh_install_preflight_accepts_empty_target(tmp_path: 
     assert not Path(config['cloud_drive_db_path']).exists()
 
 
+def test_snapshot_download_checks_stream_length(tmp_path):
+    storage = object.__new__(cloud_drive.S3StorageAdapter)
+    storage.bucket = 'demo'
+    storage._client = SimpleNamespace(get_object=lambda **_: {'ContentLength': 3, 'Body': io.BytesIO(b'abc')})
+    assert storage.download_snapshot_object('key', tmp_path / 'good') == hashlib.sha256(b'abc').hexdigest()
+    storage._client = SimpleNamespace(get_object=lambda **_: {'ContentLength': 4, 'Body': io.BytesIO(b'abc')})
+    with pytest.raises(IOError, match='Incomplete'):
+        storage.download_snapshot_object('key', tmp_path / 'short')
+
+
+def test_snapshot_distinguishes_live_corruption_aliases_and_absent_versions(tmp_path):
+    registry = tmp_path / 'registry.db'
+    with sqlite3.connect(registry) as db:
+        db.execute('CREATE TABLE cloud_files(storage_key, checksum, size_bytes, deleted_at)')
+        db.execute('CREATE TABLE cloud_file_versions(storage_key, checksum, size_bytes)')
+        db.execute("INSERT INTO cloud_files VALUES('a','abc',3,'')")
+        db.execute("INSERT INTO cloud_files VALUES('old','abc',3,'2026')")
+        db.execute("INSERT INTO cloud_file_versions VALUES('lost','xyz',4)")
+    db.close()
+    obj = dict(storage_key='a', sha256='abc', size_bytes=3)
+    assert cloud_drive._check_registry_objects(registry, [obj]) == dict(
+        registry_keys_checked=1, history_missing_keys=1, history_alias_keys=1, history_complete=False
+    )
+    with pytest.raises(SystemExit, match='mismatched'):
+        cloud_drive._check_registry_objects(registry, [{**obj, 'sha256': 'wrong'}])
+
+
 def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: Path, monkeypatch) -> None:
     state_dir = tmp_path / 'state'
     db_path = state_dir / 'cloud_drive.db'
@@ -228,8 +260,13 @@ def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: P
         lambda cfg: FakeS3Storage(str(cfg.get('cloud_drive_bucket') or '')),
     )
     snapshot = tmp_path / 'provider-snapshot'
+    with sqlite3.connect(state_dir / 'work_shifts.db') as shifts:
+        shifts.execute('CREATE TABLE shifts(id INTEGER PRIMARY KEY)')
+    shifts.close()
 
     assert cloud_drive.main(['provider-backup', '--output-dir', str(snapshot), '--workers', '2']) == 0
+    assert (snapshot / 'state/work_shifts_db.db').is_file()
+    assert cloud_drive.main(['preflight', '--backup-dir', str(tmp_path)]) == 2
     assert cloud_drive.main(['provider-verify', str(snapshot)]) == 0
     assert (snapshot / 'provider-verify.json').is_file()
     monkeypatch.setattr(
@@ -249,6 +286,12 @@ def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: P
     freshness = cloud_drive_backup_freshness({**config, 'cloud_drive_backup_dir': str(tmp_path)})
     assert freshness['status'] == 'healthy'
     assert freshness['provider'] == 's3'
+    assert cloud_drive.main(['preflight', '--backup-dir', str(tmp_path), '--min-free-gb', '0']) == 0
+    artifact['history_complete'] = False
+    (snapshot / 'restore-drill.json').write_text(json.dumps(artifact), encoding='utf-8')
+    cfg = {**config, 'cloud_drive_backup_dir': str(tmp_path)}
+    assert cloud_drive_backup_freshness(cfg)['status'] == 'history_incomplete'
+    assert not cloud_drive_backup_freshness({**cfg, 'cloud_drive_bucket': 'other'})['ok']
 
 
 def test_cloud_drive_cli_provider_reconcile_repairs_keys_and_soft_deletes_stale_rows(
