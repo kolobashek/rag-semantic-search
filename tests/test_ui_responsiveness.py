@@ -194,7 +194,8 @@ def test_semantic_workspace_design_has_accessible_search_contract() -> None:
         assert token in css_source
 
     for token in (
-        "Нужный документ — в одном запросе",
+        "Поиск документов",
+        'aria-label="Область поиска"',
         "aria-label='Поиск по каталогу документов'",
         "aria-label='Открыть настройки'",
         "aria-label='Сменить цветовую тему'",

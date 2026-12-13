@@ -31,9 +31,18 @@ VIEWPORTS = ((480, 900), (900, 900), (1280, 900))
 
 
 def _free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
+    # Windows can reuse an ephemeral test port for an outbound connection
+    # while the browser waits for the restarted server.
+    for _ in range(32):
+        port = 20000 + secrets.randbelow(20000) if os.name == "nt" else 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, port))
+                sock.listen(1)
+            except OSError:
+                continue
+            return int(sock.getsockname()[1])
+    raise RuntimeError("Не удалось выбрать локальный порт для стенда.")
 
 
 def _browser_executable(explicit: str = "") -> str:
@@ -335,7 +344,7 @@ def _run_browser_smoke(
             page.get_by_label("Логин или email", exact=True).fill(username)
             page.get_by_label("Пароль", exact=True).fill(password)
             page.get_by_role("button", name="Войти", exact=True).click()
-            page.get_by_text("ВНУТРЕННИЙ ПОИСК КОМПАНИИ", exact=True).wait_for(state="visible")
+            page.get_by_text("Поиск документов", exact=True).wait_for(state="visible")
             page.get_by_role("button", name="Смены", exact=True).wait_for(state="visible")
             _record_check(checks, "authenticated_login", started)
 
@@ -344,10 +353,11 @@ def _run_browser_smoke(
             new_shift = page.get_by_role("button", name="Новая смена", exact=True)
             new_shift.click()
             dialog = page.get_by_role("dialog")
-            for label, value in (("Организация", "Smoke organization"), ("Техника / госномер", "Smoke truck"), ("Объект", "Smoke site")):
-                field = dialog.get_by_label(label, exact=True)
-                field.fill(value)
-                field.press("Enter")
+            references = (("Организация в путевом листе", "Smoke organization"),
+                          ("Техника / госномер", "Smoke truck"), ("Объект", "Smoke site"))
+            for label, value in (("Сотрудник", "pilot-colleague"), *references):
+                dialog.get_by_label(label, exact=True).click()
+                page.get_by_role("option", name=value, exact=True).click()
             dialog.get_by_label("Номер путевого листа", exact=True).fill("SMOKE-001")
             dialog.get_by_label("Отработано без перерывов, ч", exact=True).fill("8.5")
             dialog.get_by_role("button", name="Сохранить", exact=True).click()
@@ -377,11 +387,21 @@ def _run_browser_smoke(
             page.screenshot(path=str(artifact_dir / "shift-editor-480.png"), full_page=True)
             page.get_by_role("dialog").get_by_role("button", name="Сохранить", exact=True).click()
             page.get_by_role("dialog").wait_for(state="hidden")
+            page.get_by_text("Смена сохранена", exact=True).last.wait_for()
             page.set_viewport_size({"width": 1280, "height": 900})
+            page.get_by_role("row").filter(has_text="Smoke truck").locator('[aria-checked="false"]').wait_for()
             page.get_by_role("row").filter(has_text="Smoke truck").get_by_role("checkbox").click()
+            page.get_by_role("row").filter(has_text="Smoke truck").locator('[aria-checked="true"]').wait_for()
             page.get_by_role("button", name="История изменений", exact=True).click()
             page.get_by_role("dialog").get_by_text("История смены №1", exact=True).wait_for()
             page.get_by_role("dialog").get_by_role("button", name="Закрыть", exact=True).click()
+            page.get_by_role("button", name="Фото и сканы", exact=True).click()
+            attachments = page.get_by_role("dialog")
+            attachments.locator('input[type="file"]').set_input_files({
+                "name": "scan.png", "mimeType": "image/png", "buffer": (artifact_dir / "shift-editor-480.png").read_bytes(),
+            })
+            attachments.get_by_role("button", name="scan.png", exact=True).wait_for()
+            attachments.get_by_role("button", name="Закрыть", exact=True).click()
             with page.expect_download() as download:
                 page.get_by_role("button", name="Выгрузить CSV", exact=True).click()
             downloaded = download.value
@@ -419,7 +439,7 @@ def _run_browser_smoke(
                         role_page.get_by_text("Смен: 0", exact=False).wait_for()
                         role_page.get_by_role("button", name="Новая смена", exact=True).click()
                         editor = role_page.get_by_role("dialog")
-                        for label, value in (("Организация", "Smoke organization"), ("Техника / госномер", "Smoke truck"), ("Объект", "Smoke site")):
+                        for label, value in references:
                             editor.get_by_label(label, exact=True).click()
                             role_page.get_by_role("option", name=value, exact=True).click()
                         editor.get_by_label("Отработано без перерывов, ч", exact=True).fill("7")
@@ -430,8 +450,9 @@ def _run_browser_smoke(
                     else:
                         role_page.get_by_role("button", name="Управление", exact=True).click()
                         role_page.get_by_role("tab", name="Сотрудники", exact=True).click()
-                        role_page.get_by_role("button", name="Добавить водителя", exact=True).click()
+                        role_page.get_by_role("button", name="Добавить сотрудника", exact=True).click()
                         editor = role_page.get_by_role("dialog").last
+                        editor.get_by_text("Создать учётную запись для входа", exact=True).click()
                         editor.get_by_label("Логин", exact=True).fill("created-by-dispatcher")
                         editor.get_by_label("ФИО", exact=True).fill("Smoke Driver")
                         editor.get_by_label("Временный пароль", exact=True).fill(password)
@@ -459,6 +480,43 @@ def _run_browser_smoke(
                 if user_page.get_by_role("button", name="Подтвердить", exact=True).count():
                     raise RuntimeError("Regular user sees approval action")
                 _record_check(checks, "shift_user_ui_isolation", started)
+
+                started = time.perf_counter()
+                user_page.goto(f"{base_url}/explorer", wait_until="domcontentloaded")
+                user_page.get_by_text("Доступно мне", exact=True).wait_for()
+                share = user_page.get_by_role("button", name="pilot-smoke-user", exact=True)
+                share.first.wait_for()
+                if user_page.locator("button[data-rag-open]").filter(has_text="Документы").count():
+                    raise RuntimeError("Unrelated folder visible at explorer root")
+                share.first.click()
+                personal = user_page.locator("button[data-rag-open]").filter(has_text="Личный документ.txt")
+                personal.first.wait_for()
+                user_page.wait_for_url("**/explorer?path=**&kind=folder")
+                if user_page.locator("[data-rag-delete], [data-rag-cut]").count():
+                    raise RuntimeError("Viewer offered write actions")
+                user_page.go_back()
+                share.first.wait_for()
+                user_page.go_forward()
+                personal.first.wait_for()
+                user_page.set_viewport_size({"width": 390, "height": 844})
+                user_page.reload(wait_until="domcontentloaded")
+                personal.first.wait_for()
+                user_page.screenshot(path=str(artifact_dir / "viewer-390.png"), full_page=True)
+                user_page.goto(f"{base_url}/settings#settings-users", wait_until="domcontentloaded")
+                user_page.get_by_label("Имя", exact=True).wait_for()
+                if _layout_probe(user_page)["horizontal_overflow"]:
+                    raise RuntimeError("Settings spill beyond the mobile viewport")
+                user_page.screenshot(path=str(artifact_dir / "settings-390.png"), full_page=True)
+                user_page.locator(".rag-mobile-settings").click()
+                user_page.get_by_role("option", name="Профиль", exact=True).wait_for()
+                if user_page.get_by_role("option", name="Пользователи", exact=True).count():
+                    raise RuntimeError("Viewer offered admin sections on mobile")
+                if user_page.get_by_text("Админ-панель пользователей", exact=True).count():
+                    raise RuntimeError("Viewer can open admin settings by URL")
+                _record_check(checks, "viewer_nested_folder_navigation", started)
+            except Exception:
+                user_page.screenshot(path=str(artifact_dir / "viewer-failure.png"), full_page=True)
+                raise
             finally:
                 user_context.close()
             page.goto(f"{base_url}/search", wait_until="domcontentloaded")
@@ -606,6 +664,22 @@ def main(argv: list[str] | None = None) -> int:
     contour = output / "contour"
     output.mkdir(parents=True, exist_ok=True)
     contour_state = _prepare_contour(contour, qdrant_url=str(args.qdrant_url or ""))
+    from rag_catalog.core.work_shifts import WorkShiftJournal
+
+    config = contour_state["config"]
+    token = contour_state["admin_token"]
+    auth = UserAuthDB(config["users_db_path"])
+    if not auth.admin_create_user(username="pilot-colleague", display_name="pilot-colleague",
+                                  password=secrets.token_urlsafe(24), roles=["driver"], must_change_password=False):
+        raise RuntimeError("Cannot initialize isolated shift employee")
+    journal = WorkShiftJournal(Path(config["work_shifts_db_path"]), auth)
+    journal.save_reference(token, "organization", "Smoke organization")
+    journal.save_reference(token, "workplace", "Smoke site")
+    journal.save_reference(token, "equipment", "Smoke truck", equipment_category="truck",
+                           licence_kind="road", licence_mark="C")
+    for driver in ("pilot-colleague", "pilot-driver"):
+        journal.set_categories(token, "default", driver, ["truck"],
+                               licences={"road": {"marks": ["C"], "since": "2020-01-01", "until": "2090-01-01"}})
     config_path = Path(contour_state["config_path"])
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -615,6 +689,9 @@ def main(argv: list[str] | None = None) -> int:
         {
             "RAG_CONFIG_PATH": str(config_path),
             "RAG_DISABLE_DEFAULT_ADMIN": "1",
+            "RAG_UI_SESSION_HTTPS_ONLY": "0",
+            "NICEGUI_STORAGE_PATH": str(contour / "nicegui"),
+            "HF_HUB_OFFLINE": "1",
             "PYTHONUNBUFFERED": "1",
         }
     )
@@ -640,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                 stderr=subprocess.STDOUT,
                 creationflags=creationflags,
             )
-            startup_ms = _wait_http(f"{base_url}/search")
+            startup_ms = _wait_http(f"{base_url}/api/ping", timeout_sec=90)
             report = _run_browser_smoke(
                 base_url=base_url,
                 username=contour_state["username"],

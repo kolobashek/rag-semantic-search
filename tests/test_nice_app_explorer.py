@@ -7,6 +7,8 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import HTTPException
@@ -115,6 +117,27 @@ class _AuthDB:
 
     def get_show_system_files_for_admin(self) -> bool:
         return self.show_system
+
+
+def test_explorer_folder_route_round_trips_special_characters():
+    assert explorer_view.cloud_folder_route("") == "/explorer"
+    path = "Сканы/А & Б #1?+"
+    route = urlsplit(explorer_view.cloud_folder_route(path))
+    assert route.path == "/explorer"
+    assert not route.fragment
+    assert parse_qs(route.query) == {"path": [path], "kind": ["folder"]}
+
+
+@pytest.mark.parametrize("size,expected", [
+    (0, "small"), (1024**2 - 1, "small"), (1024**2, "medium"), (10 * 1024**2, "large"),
+])
+def test_explorer_file_filters_are_combined(size, expected):
+    node = SimpleNamespace(name="Тест.PDF", source_mtime=100, size_bytes=size)
+    matches = explorer_view._file_matches_filters
+    assert matches(node, "", 0, "all")
+    assert [band for band in ("small", "medium", "large") if matches(node, ".pdf", 100, band)] == [expected]
+    assert not matches(node, ".xlsx", 0, expected)
+    assert not matches(node, ".pdf", 101, expected)
 
 
 def test_ensure_searcher_reuses_shared_cache(monkeypatch) -> None:
@@ -2343,7 +2366,7 @@ def test_sync_client_version_advertises_files_on_demand_channel() -> None:
 def test_explorer_exposes_files_on_demand_windows_client() -> None:
     source = inspect.getsource(explorer_view.render_explorer_screen)
 
-    assert '"Приложение"' in source
+    assert '"Диск для Windows"' in source
     assert "on_click=cloud_files_install_dialog.open" in source
     assert "on_click=cloud_files_install_dialog.close" in source
     assert "new_tab=False" in source

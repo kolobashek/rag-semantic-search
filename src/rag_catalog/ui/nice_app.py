@@ -424,7 +424,7 @@ def _search_empty_hints(
 ) -> List[str]:
     hints: List[str] = []
     if content_only or title_only:
-        hints.append("Снимите фильтр «Только содержимое» или «Только название»")
+        hints.append("Выберите «Везде» для поиска по названиям и тексту")
     if file_type and file_type != "Все":
         hints.append(f"Попробуйте сбросить фильтр типа файла «{file_type}»")
     if len(query.split()) > 4:
@@ -674,7 +674,9 @@ def _build_page(
         if restore:
             restore_screen_state(state, screen)
         if push_history:
-            ui.run_javascript(f"window.ragPushScreen({json.dumps(APP_SCREEN_ROUTES[screen])})")
+            route = (_explorer_view.cloud_folder_route(state.explorer_cd_path)
+                     if screen == "explorer" else APP_SCREEN_ROUTES[screen])
+            ui.run_javascript(f"window.ragPushScreen({json.dumps(route)})")
         _log_app_event(state, "navigation", "open_screen", details={"screen": screen})
         render()
 
@@ -723,6 +725,10 @@ def _build_page(
         mark_screen_dirty("explorer")
         state.explorer_selected_paths = []
         state.explorer_filter = ""
+        if push_history:
+            state.explorer_ext = "Все"
+            state.explorer_days = 0
+            state.explorer_size_band = "all"
         set_screen("explorer", restore=False, push_history=push_history)
 
     def restore_browser_route(event: Any) -> None:
@@ -730,8 +736,8 @@ def _build_page(
         screen = next((key for key, route in APP_SCREEN_ROUTES.items() if route == args.get("route")), None)
         if not screen:
             return
-        if screen == "explorer" and args.get("path") and can_open_screen(state.current_user, screen):
-            path = str(args["path"]).strip().replace("\\", "/").strip("/")
+        if screen == "explorer" and can_open_screen(state.current_user, screen):
+            path = str(args.get("path") or "").strip().replace("\\", "/").strip("/")
             state.explorer_share_path = path if args.get("share") is True else ""
             go_cloud_explorer_path(path, is_folder=args.get("kind") == "folder", push_history=False)
         else:
@@ -1648,74 +1654,22 @@ def _build_page(
                     max=200,
                     step=10,
                 ).props("dense outlined").classes("w-28")
-                content_only_input = ui.checkbox(
-                    "Только содержимое",
-                    value=initial["content_only"],
-                ).classes("min-w-44")
-                title_only_input = ui.checkbox(
-                    "Только названия",
-                    value=initial["title_only"],
-                ).classes("min-w-40")
-                action_row = ui.row().classes("rag-dirty-actions")
-                action_row.set_visibility(False)
-                dirty_ready = [False]
 
-            def current_values() -> Dict[str, Any]:
-                return {
-                    "file_type": str(file_type_input.value or "Все"),
-                    "limit": int(limit_input.value or 50),
-                    "content_only": bool(content_only_input.value),
-                    "title_only": bool(title_only_input.value),
-                }
+                mode = ui.toggle(
+                    {"all": "Везде", "title": "Названия", "content": "Текст"},
+                    value="content" if initial["content_only"] else "title" if initial["title_only"] else "all",
+                ).props('dense no-caps unelevated aria-label="Область поиска"')
 
-            def refresh_dirty() -> None:
-                if dirty_ready[0]:
-                    action_row.set_visibility(current_values() != initial)
+            def apply_filters(_) -> None:
+                selected_type = file_type_input.value
+                state.file_type = None if selected_type == "Все" else selected_type
+                state.limit = max(1, min(200, int(limit_input.value if limit_input.value is not None else 50)))
+                state.content_only = mode.value == "content"
+                state.title_only = mode.value == "title"
 
-            def sync_toggle(source: str, value: bool) -> None:
-                if source == "content" and value and bool(title_only_input.value):
-                    title_only_input.set_value(False)
-                if source == "title" and value and bool(content_only_input.value):
-                    content_only_input.set_value(False)
-                refresh_dirty()
-
-            def reset_changes() -> None:
-                file_type_input.set_value(initial["file_type"])
-                limit_input.set_value(initial["limit"])
-                content_only_input.set_value(initial["content_only"])
-                title_only_input.set_value(initial["title_only"])
-                action_row.set_visibility(False)
-
-            def apply_changes() -> None:
-                values = current_values()
-                state.file_type = None if values["file_type"] == "Все" else values["file_type"]
-                state.limit = values["limit"]
-                state.content_only = values["content_only"]
-                state.title_only = values["title_only"]
-                initial.update(values)
-                action_row.set_visibility(False)
-                _log_app_event(
-                    state,
-                    "search",
-                    "save_filters",
-                    details={
-                        "file_type": state.file_type or "Все",
-                        "limit": state.limit,
-                        "content_only": state.content_only,
-                        "title_only": state.title_only,
-                    },
-                )
-                ui.notify("Параметры поиска применены.", type="positive")
-
-            file_type_input.on_value_change(lambda _: refresh_dirty())
-            limit_input.on_value_change(lambda _: refresh_dirty())
-            content_only_input.on_value_change(lambda e: sync_toggle("content", bool(e.value)))
-            title_only_input.on_value_change(lambda e: sync_toggle("title", bool(e.value)))
-            dirty_ready[0] = True
-            with action_row:
-                with ui.row().classes("rag-dirty-actions-inner"):
-                    ui.button("Отменить", icon="close", on_click=reset_changes).props("flat dense")
-                    ui.button("Применить", icon="done", on_click=apply_changes).props("unelevated dense")
+            file_type_input.on_value_change(apply_filters)
+            limit_input.on_value_change(apply_filters)
+            mode.on_value_change(apply_filters)
 
     def _render_preview_body(candidate: Path, viewer_url: str, ext: str) -> None:
         if ext == ".pdf":
@@ -2471,15 +2425,7 @@ def _build_page(
 
     def render_search_screen() -> None:
         if not state.searched_query:
-            with ui.column().classes("rag-search-intro w-full items-center gap-2"):
-                with ui.row().classes("rag-search-eyebrow items-center gap-2"):
-                    ui.element("span").classes("rag-ticker-dot")
-                    ui.label("Семантический поиск по рабочим документам")
-                ui.label("Нужный документ — в одном запросе").classes("rag-search-title")
-                ui.label(
-                    "Ищите по названию, содержимому, реквизитам или смыслу — "
-                    "каталог поймёт формулировку и покажет самые точные совпадения."
-                ).classes("rag-search-lead")
+            ui.label("Поиск документов").classes("text-2xl font-semibold w-full max-w-5xl mx-auto")
         render_search_header()
         if state.search_error:
             ui.label(state.search_error).classes("text-red-700 rag-card p-4")
@@ -3037,10 +2983,9 @@ def _build_page(
                     )
                     ui.html(
                         "<h1 style=\"font-family:'Manrope',system-ui,sans-serif;font-weight:800;"
-                        "font-size:clamp(48px,5.5vw,84px);letter-spacing:-0.04em;line-height:0.92;"
+                        "font-size:48px;letter-spacing:0;line-height:1.1;"
                         "margin:0;color:#fff\">"
-                        "Найдём всё,<br>"
-                        "<span style=\"color:#8aabff\">за секунду.</span>"
+                        "RAG Cloud"
                         "</h1>"
                     )
 
@@ -3063,20 +3008,14 @@ def _build_page(
                     "display:flex;justify-content:space-between;font-family:var(--rag-font-mono);"
                     "font-size:10px;color:rgba(255,255,255,.28);text-transform:uppercase;letter-spacing:0.08em"
                 ):
-                    ui.label(f"{APP_VERSION_LABEL} · production")
-                    ui.label("internal use only")
+                    ui.label(APP_VERSION_LABEL)
 
             # ── RIGHT: form panel ───────────────────────────────────────────
             with ui.element("div").classes("rag-login-form-panel"):
                 # Top bar
                 with ui.element("div").style("display:flex;justify-content:space-between;align-items:center;margin-bottom:auto"):
                     with ui.element("div").style("display:flex;align-items:center;gap:8px"):
-                        ui.label("прод. среда").style(
-                            "font-family:var(--rag-font-mono);font-size:11px;padding:2px 8px;"
-                            "border:1px solid var(--rag-border);border-radius:4px;color:var(--rag-muted)"
-                        )
-                        ui.label("·").style("color:var(--rag-muted)")
-                        ui.label("rag-search.local").style("font-family:var(--rag-font-mono);font-size:12px;color:var(--rag-muted)")
+                        ui.label("Корпоративный кабинет").classes("rag-meta")
 
                 # Session-expired warning
                 if state.session_expired:

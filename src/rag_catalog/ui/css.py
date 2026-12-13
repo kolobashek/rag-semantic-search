@@ -611,7 +611,7 @@ def _install_css(initial_theme: str = "light") -> None:
           overflow-y: auto;
           overscroll-behavior: contain;
         }
-        .rag-explorer-mobile-only { display: none !important; }
+        .rag-explorer-mobile-only, .rag-mobile-settings { display: none !important; }
         .rag-explorer-commandbar {
           gap: 4px !important;
           padding: 2px 8px 2px;
@@ -1493,11 +1493,14 @@ def _install_css(initial_theme: str = "light") -> None:
           .rag-explorer-commandbar { padding: 6px 0 0; }
           .rag-explorer-topline,
           .rag-explorer-actionline { gap: 6px; }
-          .rag-explorer-topline,
-          .rag-explorer-actionline {
-            flex-wrap: nowrap;
-            overflow: hidden;
-          }
+          .rag-explorer-topline { flex-wrap: nowrap; overflow: hidden; }
+          .rag-explorer-actionline { flex-wrap: wrap; overflow: visible; }
+          .rag-explorer-actionline .q-btn { min-width: 34px; }
+          .rag-desktop-settings { display: none !important; }
+          .rag-settings-layout { flex-direction: column !important; align-items: stretch !important; }
+          .rag-settings-layout > .rag-settings-content { width: 100%; max-width: 100%; flex: none !important; }
+          .rag-settings-content .rag-card { min-width: 0; overflow-wrap: anywhere; }
+          .rag-mobile-settings { display: flex !important; margin-bottom: 12px; flex: none; }
           .rag-explorer-pathbar {
             order: 0;
             flex: 1 1 auto;
@@ -1910,7 +1913,7 @@ def _install_css(initial_theme: str = "light") -> None:
         .rag-file-table-header,
         .rag-file-table-row {
           display: grid;
-          grid-template-columns: 40px minmax(220px,1fr) 120px 88px 84px 74px 88px;
+          grid-template-columns: 40px minmax(140px,1fr) 120px 88px 98px 118px;
           align-items: center;
           gap: 7px;
           width: 100%;
@@ -2018,17 +2021,13 @@ def _install_css(initial_theme: str = "light") -> None:
         @media (max-width: 760px) {
           .rag-file-table-header,
           .rag-file-table-row {
-            grid-template-columns: 40px minmax(0,1fr) 104px;
+            grid-template-columns: 32px minmax(0,1fr) 72px 36px;
             min-width: 0;
           }
           .rag-file-table-header > :nth-child(3),
           .rag-file-table-header > :nth-child(5),
-          .rag-file-table-header > :nth-child(6),
-          .rag-file-table-header > :nth-child(7),
           .rag-file-table-row > :nth-child(3),
-          .rag-file-table-row > :nth-child(5),
-          .rag-file-table-row > :nth-child(6),
-          .rag-file-table-row > :nth-child(7) {
+          .rag-file-table-row > :nth-child(5) {
             display: none !important;
           }
           .rag-file-table-header {
@@ -2046,11 +2045,14 @@ def _install_css(initial_theme: str = "light") -> None:
             white-space: nowrap;
             font-size: 12px;
           }
-          .rag-cd-mobile-badge {
-            display: inline-flex !important;
-            max-width: 100%;
-            justify-content: center;
-            white-space: nowrap;
+          .rag-cd-mobile-badge { display: none !important; }
+          .rag-file-table-name .block {
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
+            line-height: 1.25;
+            white-space: normal;
+            overflow-wrap: anywhere;
           }
         }
 

@@ -279,10 +279,10 @@
         });
       }
       addButton(m, 'Копировать', () => item.querySelector('[data-rag-copy]')?.click());
-      addButton(m, 'Вырезать', () => item.querySelector('[data-rag-cut]')?.click());
-      addButton(m, 'Удалить', () => item.querySelector('[data-rag-delete]')?.click());
+      if (item.querySelector('[data-rag-cut]')) addButton(m, 'Вырезать', () => item.querySelector('[data-rag-cut]').click());
+      if (item.querySelector('[data-rag-delete]')) addButton(m, 'Удалить', () => item.querySelector('[data-rag-delete]').click());
       addButton(m, 'Поделиться', () => item.querySelector('[data-rag-share]')?.click());
-      addButton(m, 'Архивировать', () => item.querySelector('[data-rag-archive]')?.click());
+      if (item.querySelector('[data-rag-archive]')) addButton(m, 'Архивировать', () => item.querySelector('[data-rag-archive]').click());
       if (item.dataset.ragHidden === 'true') {
         addButton(m, 'Показать в интерфейсе', () => item.querySelector('[data-rag-unhide]')?.click());
       } else {

@@ -63,6 +63,8 @@ class PageState:
     explorer_path: Optional[str] = None
     explorer_filter: str = ""
     explorer_ext: str = "Все"
+    explorer_days: int = 0
+    explorer_size_band: str = "all"
     explorer_sort: str = "По имени"
     explorer_desc: bool = False
     explorer_view: str = "Таблица"
@@ -133,6 +135,8 @@ def capture_screen_state(state: PageState, screen: Optional[str] = None) -> Dict
             "explorer_path": state.explorer_path,
             "explorer_filter": state.explorer_filter,
             "explorer_ext": state.explorer_ext,
+            "explorer_days": state.explorer_days,
+            "explorer_size_band": state.explorer_size_band,
             "explorer_sort": state.explorer_sort,
             "explorer_desc": state.explorer_desc,
             "explorer_view": state.explorer_view,
@@ -183,6 +187,8 @@ def restore_screen_state(state: PageState, screen: Optional[str] = None) -> bool
         state.explorer_path = snapshot.get("explorer_path") or None
         state.explorer_filter = str(snapshot.get("explorer_filter") or "")
         state.explorer_ext = str(snapshot.get("explorer_ext") or "Все")
+        state.explorer_days = int(snapshot.get("explorer_days") or 0)
+        state.explorer_size_band = str(snapshot.get("explorer_size_band") or "all")
         state.explorer_sort = str(snapshot.get("explorer_sort") or "По имени")
         state.explorer_desc = bool(snapshot.get("explorer_desc"))
         state.explorer_view = str(snapshot.get("explorer_view") or "Таблица")

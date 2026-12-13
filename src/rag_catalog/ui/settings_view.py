@@ -1352,11 +1352,12 @@ def render_settings_screen(
                     jobs_health = dict(components.get("jobs") or {})
                     workers_health = dict(components.get("workers") or {})
                     backup_labels = {
-                        "healthy": "backup проверен",
-                        "unverified": "backup не проверен восстановлением",
-                        "stale": "backup устарел",
-                        "invalid": "backup неполный или повреждён",
-                        "missing": "backup отсутствует",
+                        "healthy": "копия проверена",
+                        "unverified": "нет проверки восстановления",
+                        "stale": "копия устарела",
+                        "history_incomplete": "не все предыдущие версии подтверждены",
+                        "invalid": "копия неполная или повреждена",
+                        "missing": "резервной копии нет",
                     }
                     storage_label = "storage доступен" if storage.get("ok") else "storage недоступен"
                     operational_health_label.set_text(
@@ -1365,7 +1366,7 @@ def render_settings_screen(
                         f"jobs {int(jobs_health.get('pending') or 0)} / lag {int(jobs_health.get('oldest_pending_age_sec') or 0)}с; "
                         f"indexer {dict(workers_health.get('indexer') or {}).get('status', 'unknown')}; "
                         f"bot {dict(workers_health.get('telegram_bot') or {}).get('status', 'unknown')}; "
-                        f"{backup_labels.get(str(backup.get('status')), 'backup неизвестен')}."
+                        f"{backup_labels.get(str(backup.get('status')), 'копия не проверена')}."
                     )
                     operational_health_label.classes(
                         replace="text-caption text-positive" if health.get("pilot_ready") else "text-caption text-warning"
@@ -1812,11 +1813,8 @@ def render_settings_screen(
         cd_enabled = bool(state.cfg.get("cloud_drive_enabled"))
 
         with ui.column().classes("rag-card w-full p-4 gap-3"):
-            ui.label("Sync клиент").classes("text-xl font-semibold")
-            ui.label(
-                "Управление desktop sync-клиентами: отслеживание подключённых устройств, "
-                "настройка пар папок и политики разрешения конфликтов."
-            ).classes("rag-meta")
+            ui.label("Устройства и пары папок").classes("text-xl font-semibold")
+            ui.link("Перейти в «Файлы» для установки диска Windows", target="/explorer", new_tab=False)
 
             if not cd_enabled:
                 with ui.element("div").classes("cd-empty-state w-full py-6"):
@@ -1834,7 +1832,7 @@ def render_settings_screen(
 
             # ── Client download ──────────────────────────────────────────
             with ui.dialog() as _install_dlg, ui.card().classes("p-5 gap-4 w-full max-w-lg"):
-                ui.label("Установка sync-клиента").classes("text-base font-semibold")
+                ui.label("Клиент пар папок без виртуального диска").classes("text-base font-semibold")
                 ui.label(
                     "Скачайте скрипт на компьютер пользователя, установите зависимости "
                     "и запустите с параметрами сервера и токена."
@@ -1844,14 +1842,8 @@ def render_settings_screen(
                 ui.label("Шаг 1 — скачать").classes("font-semibold text-sm")
                 with ui.row().classes("gap-3 items-center flex-wrap"):
                     _dl_msi_link = ui.link("Windows MSI", target="#", new_tab=True).classes("rag-path text-sm")
-                    ui.label("·").classes("rag-meta")
                     _dl_win_link = ui.link("Windows EXE (установщик)", target="#", new_tab=True).classes("rag-path text-sm")
-                    ui.label("·").classes("rag-meta")
                     _dl_py_link = ui.link("Python .py", target="#", new_tab=True).classes("rag-meta text-sm")
-                ui.label(
-                    "MSI: тихая установка, поддержка групповых политик. "
-                    "EXE: мастер настройки. Python: Linux/macOS."
-                ).classes("rag-meta text-xs")
 
                 ui.label("Шаг 2 — только для Python-скрипта: зависимости").classes("font-semibold text-sm mt-1")
                 with ui.row().classes("w-full gap-1 items-center"):
@@ -1885,6 +1877,9 @@ def render_settings_screen(
                 except Exception:
                     origin = "http://localhost:8080"
                 _base = f"{origin}/api/cloud-drive/sync/client-download"
+                packaging = Path(__file__).resolve().parents[3] / "packaging" / "dist"
+                _dl_msi_link.set_visibility((packaging / "RAGSyncClient.msi").is_file())
+                _dl_win_link.set_visibility((packaging / "rag_sync_client.exe").is_file())
                 _dl_msi_link.target = f"{_base}?format=msi"
                 _dl_win_link.target = f"{_base}?format=exe"
                 _dl_py_link.target = f"{_base}?format=py"
@@ -1895,7 +1890,7 @@ def render_settings_screen(
 
             with ui.row().classes("w-full justify-end"):
                 ui.button(
-                    "Скачать клиент", icon="download", on_click=open_install_dialog
+                    "Скачать клиент пар папок", icon="download", on_click=open_install_dialog
                 ).props("outline dense").classes("text-indigo-400")
 
             ui.separator()
@@ -2322,7 +2317,11 @@ def render_settings_screen(
         return
 
     user = state.current_user
-    is_admin = str(user.get("role") or "user") == "admin"
+    def platform_admin(actor):
+        return bool(actor and actor.get("is_platform_admin") and "admin" in user_roles(actor)
+                    and not actor.get("must_change_password") and actor.get("status") == "active")
+
+    is_admin = platform_admin(user)
 
     # ── Реестр секций: (key, icon, label, keywords) ─────────────────
     user_sections: List[tuple] = [
@@ -2335,7 +2334,7 @@ def render_settings_screen(
     admin_sections: List[tuple] = [
         ("paths",         "storage",        "Пути и Qdrant",          ["каталог", "база", "url", "коллекция"]),
         ("cloud_drive",   "cloud",          "Инфраструктура Cloud",   ["cloud", "registry", "bootstrap", "storage", "s3"]),
-        ("cloud_sync",    "sync_alt",       "Sync клиент",            ["sync", "синхронизация", "клиент", "desktop", "папка"]),
+        ("cloud_sync",    "sync_alt",       "Устройства и папки",     ["sync", "синхронизация", "клиент", "desktop", "папка"]),
         ("llm",           "smart_toy",      "Нейросеть",              ["ollama", "модель", "ai", "llm", "rag"]),
         ("aliases",       "travel_explore", "Синонимы поиска",        ["группы", "расширение", "запросы"]),
         ("indexing",      "build",          "Индексация",             ["индекс", "статус", "прогресс"]),
@@ -2349,6 +2348,9 @@ def render_settings_screen(
         "telegram_bot": "Административная конфигурация бота, чаты, токен и системные настройки.",
     }
 
+    if not is_admin:
+        admin_sections = []
+    admin_keys = {s[0] for s in admin_sections}
     hidden_section_keys = {"explorer"}
     visible_section_keys = {s[0] for s in user_sections + admin_sections}
     all_section_keys = visible_section_keys | hidden_section_keys
@@ -2358,10 +2360,14 @@ def render_settings_screen(
     q_ref  = [""]
 
     # ── IDE-лейаут ───────────────────────────────────────────────────
-    with ui.row().classes("w-full gap-0 items-start"):
+    with ui.row().classes("rag-settings-layout w-full gap-0 items-start"):
 
         # Левая боковая панель
-        with ui.column().classes("flex-none gap-1").style(
+        mobile_items = {key: label for key, _, label, _ in user_sections + admin_sections}
+        mobile_section = ui.select(mobile_items, value=active[0] if active[0] in mobile_items else None,
+                                   label="Раздел настроек").props("dense outlined").classes("rag-mobile-settings w-full")
+        mobile_section.on_value_change(lambda e: navigate(e.value) if e.value and e.value != active[0] else None)
+        with ui.column().classes("rag-desktop-settings flex-none gap-1").style(
             "width:220px; min-width:220px; border-right:1px solid #e5e7eb; padding-right:12px; margin-right:16px"
         ):
             ui.label("Настройки").classes("text-xl font-semibold mb-2")
@@ -2376,7 +2382,7 @@ def render_settings_screen(
             nav_col = ui.column().classes("w-full gap-0")
 
         # Правая область контента
-        content_col = ui.column().classes("flex-1 gap-3 min-w-0")
+        content_col = ui.column().classes("rag-settings-content flex-1 gap-3 min-w-0")
 
     # ── Навигация ────────────────────────────────────────────────────
     def _visible(entry: tuple) -> bool:
@@ -2417,6 +2423,11 @@ def render_settings_screen(
         content_col.clear()
         with content_col:
             sec = active[0]
+            if sec not in all_section_keys:
+                return
+            if sec in admin_keys and not platform_admin(auth_db.get_user_by_session(state.auth_token)):
+                ui.label("Доступ к разделу закрыт.").classes("text-negative")
+                return
 
             if sec == "profile":
                 with ui.column().classes("rag-card w-full p-4 gap-3"):
@@ -2653,7 +2664,10 @@ def render_settings_screen(
                 render_admin_telegram_chats(auth_db)
 
     def navigate(key: str) -> None:
+        if key not in all_section_keys:
+            return
         active[0] = key
+        mobile_section.set_value(key if key in mobile_items else None)
         state.settings_section = key
         ui.run_javascript(
             f"history.replaceState(null,'',location.pathname+location.search+'#settings-{key}')"

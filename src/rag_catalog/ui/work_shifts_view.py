@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from datetime import date
@@ -11,7 +12,7 @@ from pathlib import Path
 from nicegui import run, ui
 
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_shifts
-from rag_catalog.core.shift_attachments import ShiftAttachments
+from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
 from rag_catalog.core.work_shifts import STATUS_LABELS, WorkShiftJournal
 
@@ -451,9 +452,10 @@ def render_work_shifts(state: PageState) -> None:
             store = await run.io_bound(ShiftAttachments, journal)
             items = await call(store.list, row["id"])
             with ui.dialog() as dialog, ui.card().classes("w-full max-w-xl"):
-                ui.label(f"Путевые листы · смена №{row['id']}").classes("text-lg font-semibold")
-                if not items:
-                    ui.label("К этой смене ещё не приложили путевой лист.")
+                ui.label(f"Вложения · смена №{row['id']}").classes("text-lg font-semibold")
+                empty = ui.label("Вложений пока нет")
+                empty.set_visibility(not items)
+                files = ui.column().classes("w-full gap-1")
 
                 def download_action(item):
                     async def download():
@@ -464,8 +466,40 @@ def render_work_shifts(state: PageState) -> None:
                             error(exc)
                     return download
 
-                for item in items:
-                    ui.button(item["filename"], icon="download", on_click=download_action(item)).props("flat no-caps")
+                def render_files():
+                    files.clear()
+                    empty.set_visibility(not items)
+                    with files:
+                        for item in items:
+                            ui.button(item["filename"], icon="download", on_click=download_action(item)).props("flat no-caps")
+
+                async def upload(event):
+                    try:
+                        file = event.file
+                        name = safe_filename(file.name)
+                        signatures = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n",
+                                      ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
+                        signature = signatures.get(Path(name).suffix.lower())
+                        if signature is None or not 0 < file.size() <= MAX_FILE_BYTES:
+                            raise ValueError("Выберите непустой PDF, JPEG или PNG до 16 МиБ.")
+                        data = await file.read()
+                        if not data.startswith(signature):
+                            raise ValueError("Содержимое файла не соответствует формату.")
+                        digest = hashlib.sha256(data).hexdigest()
+                        event_id = f"web:{row['id']}:{digest}"
+                        await call(store.add, row["id"], event_id, name, data)
+                        items[:] = await call(store.list, row["id"])
+                        if not files.is_deleted:
+                            render_files()
+                            ui.notify("Файл прикреплён к смене", type="positive")
+                    except Exception as exc:
+                        error(exc)
+
+                render_files()
+                ui.upload(label="Приложить скан или фото", on_upload=upload, auto_upload=True,
+                          max_file_size=MAX_FILE_BYTES,
+                          on_rejected=lambda: ui.notify("Выберите PDF, JPEG или PNG до 16 МиБ.", type="warning")
+                          ).props('accept=".jpg,.jpeg,.png,.pdf" flat bordered').classes("w-full")
                 ui.button("Закрыть", on_click=dialog.close).props("flat")
             dialog.open()
         except Exception as exc:
@@ -533,13 +567,16 @@ def render_work_shifts(state: PageState) -> None:
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
                                            on_click=lambda: show_waybill_library(journal, call, managed_orgs, error)).props("flat")
                 library_button.disable()
-                ui.button(icon="download", on_click=export).props('flat aria-label="Выгрузить CSV"').tooltip("Выгрузить CSV")
+                export_button = ui.button(icon="download", on_click=export).props('flat aria-label="Выгрузить CSV"').tooltip("Выгрузить CSV")
+                export_button.disable()
                 if admin:
                     registers_button = ui.button("Реестры путевых листов", icon="summarize",
                                                  on_click=lambda: show_waybill_registers(journal, call, managed_orgs, error))
                     registers_button.disable()
-                    ui.button("Управление", icon="manage_accounts", on_click=lambda: show_shift_administration(state, journal))
-                    ui.button("Табель",icon="calendar_month", on_click=lambda: show_month_sheet(journal,call,error))
+                    manage_button = ui.button("Управление", icon="manage_accounts", on_click=lambda: show_shift_administration(state, journal))
+                    sheet_button = ui.button("Табель",icon="calendar_month", on_click=lambda: show_month_sheet(journal,call,error))
+                    manage_button.disable()
+                    sheet_button.disable()
                 if financial:
                     payroll_button = ui.button("Расчёт за месяц", icon="payments",
                                                on_click=lambda: open_payroll(journal, call, error))
@@ -570,7 +607,7 @@ def render_work_shifts(state: PageState) -> None:
                 action_buttons["approved"] = ui.button("Подтвердить", icon="check", on_click=lambda: change("approved")).props("flat")
                 action_buttons["draft"] = ui.button("В черновик", icon="undo", on_click=lambda: change("draft")).props("flat")
             action_buttons["history"] = ui.button(icon="history", on_click=history).props('flat aria-label="История изменений"').tooltip("История изменений")
-            action_buttons["attachments"] = ui.button("Путевые листы", icon="attach_file", on_click=attachments).props("flat")
+            action_buttons["attachments"] = ui.button("Фото и сканы", icon="attach_file", on_click=attachments).props("flat")
             action_buttons["waybill"] = ui.button("Оформить путевой лист", icon="description", on_click=issue_waybill).props("flat")
             action_buttons["print"] = ui.button(icon="print",on_click=print_card).props('flat aria-label="Версия для печати"').tooltip("Скачать карточку для печати")
             if admin:
@@ -592,8 +629,11 @@ def render_work_shifts(state: PageState) -> None:
             users = await call(journal.users)
             managed_orgs = await call(journal.organizations, manage=True)
             library_button.enable()
+            export_button.enable()
             if admin:
                 registers_button.set_enabled(bool(managed_orgs))
+                manage_button.set_enabled(bool(managed_orgs))
+                sheet_button.set_enabled(bool(managed_orgs))
             employee_filter.set_options({"": "Все сотрудники", **users})
             new_button.enable()
             await refresh()
