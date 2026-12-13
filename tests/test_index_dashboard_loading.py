@@ -115,7 +115,7 @@ def test_dashboard_stats_only_need_existing_entries(tmp_path):
         assert db.execute("SELECT name FROM sqlite_master").fetchall() == [("state_entries",)]
 
 
-@pytest.mark.parametrize("outcome", ["loaded", "navigation", "error"])
+@pytest.mark.parametrize("outcome", ["loaded", "external", "navigation", "error"])
 def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
     state = PageState({}, screen="index", current_user={"role": "admin"})
     started, release, finished = (threading.Event() for _ in range(3))
@@ -126,7 +126,10 @@ def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
             assert release.wait(5)
             if outcome == "error":
                 raise ValueError("test error")
-            return dict(stats={"total": 0}, telemetry={}, settings={}, schedules=[], daily=[], gpu=False, db=None)
+            telemetry = {}
+            if outcome == "external":
+                telemetry["external"] = ("Внешняя очередь: обработка", "Отчёт отдельной очереди")
+            return dict(stats={"total": 0}, telemetry=telemetry, settings={}, schedules=[], daily=[], gpu=False, db=None)
         finally:
             finished.set()
 
@@ -147,10 +150,14 @@ def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
             finally:
                 release.set()
             assert await asyncio.to_thread(finished.wait, 3)
-            if outcome == "loaded":
+            if outcome in ("loaded", "external"):
                 await user.should_see("Автозапуск по расписанию выключен")
                 await user.should_see("Pipeline индексации")
                 await user.should_not_see("Загружаю статистику индекса")
+                if outcome == "external":
+                    await user.should_see("Отчёт отдельной очереди")
+                    await user.should_see("Внешняя очередь: обработка")
+                    await user.should_not_see("Нет активных задач")
             elif outcome == "error":
                 await user.should_see("Повторить")
             else:

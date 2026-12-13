@@ -21,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 from nicegui import run, ui
 
 from rag_catalog.core.extractors.ocr_rapid import gpu_ocr_available as _gpu_ocr_available
+from rag_catalog.core.index_handoff import external_index_status
 
 from .helpers import (
     _CADENCE_LABELS,
@@ -148,6 +149,12 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     return " · ".join(parts)
 
 
+def _dashboard_progress(cfg: dict) -> dict:
+    progress = dict(_read_index_telemetry(cfg, include_inventory=False))
+    progress["external"] = external_index_status(cfg, PROJECT_ROOT / "runtime" / "index-handoff.json")
+    return progress
+
+
 def _load_dashboard(state: PageState) -> Dict[str, Any]:
     db = _get_telemetry(state)
     schedules = db.list_index_schedules()
@@ -158,7 +165,7 @@ def _load_dashboard(state: PageState) -> Dict[str, Any]:
         nightly = "Состояние ночного прохода недоступно."
     return {
         "stats": _read_index_stats(state.cfg),
-        "telemetry": _read_index_telemetry(state.cfg, include_inventory=False),
+        "telemetry": _dashboard_progress(state.cfg),
         "settings": db.get_index_settings(),
         "schedules": schedules,
         "nightly": nightly,
@@ -229,12 +236,15 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         ]
         if telemetry.get("active_ocr"):
             active_stage_names.append("OCR")
-        active_label = "Запущено: " + ", ".join(active_stage_names) if active_stage_names else "Нет активных задач"
+        external_chip, external_summary = telemetry.get("external", ("", ""))
+        active_label = "Запущено: " + ", ".join(active_stage_names) if active_stage_names else external_chip or "Нет активных задач"
         header_active_chip = ui.label(active_label).classes("rag-chip")
         schedule_chip = ui.label().classes("rag-chip")
         ui.space()
     if snapshot.get("nightly"):
         ui.label(snapshot["nightly"]).props("role=status").classes("text-sm")
+    external_note = ui.label(external_summary).props("role=status").classes("text-sm")
+    external_note.set_visibility(bool(external_summary))
 
     # ── Метрики ──────────────────────────────────────────────────────
     format_tooltip = "\n".join(
@@ -764,7 +774,11 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 ]
             if fresh.get("active_ocr"):
                 active_names.append("OCR")
-            chip_text = "Запущено: " + ", ".join(active_names) if active_names else "Нет активных задач"
+            # Keep external workers out of local Stop controls and fast polling.
+            chip, note = fresh.get("external", ("", ""))
+            external_note.set_text(note)
+            external_note.set_visibility(bool(note))
+            chip_text = "Запущено: " + ", ".join(active_names) if active_names else chip or "Нет активных задач"
             active_chip.set_text(chip_text)
             header_active_chip.set_text(chip_text)
             by_stage = dict(stats.get("by_stage") or {})
@@ -808,7 +822,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 return
             refreshing = True
             try:
-                fresh = await run.io_bound(_read_index_telemetry, state.cfg, include_inventory=False)
+                fresh = await run.io_bound(_dashboard_progress, state.cfg)
                 if not current():
                     return
                 if not automatic or ((active or fresh.get("active_runs")) and monotonic() - last_stats >= 60):
