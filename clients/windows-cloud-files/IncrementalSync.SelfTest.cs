@@ -40,6 +40,21 @@ internal sealed partial class CloudFilesProvider
             await using CloudFilesProvider provider = new(config, store, api);
             provider._aclRevision = "acl";
             provider._cursor = "before";
+            provider._hasSnapshot = true;
+            provider._scanWaiting = true;
+            await provider.RefreshFullSnapshotAsync(CancellationToken.None, periodic: true);
+            CheckRemoval(handler.Requests == 0 && provider._cursor == "before"
+                && provider._lastFullSnapshot == DateTimeOffset.MinValue,
+                "scan wake-up must not publish a partial snapshot");
+            provider._scanWaiting = false;
+            CheckRemoval(ChangedParentFolders(["Scans/a.pdf", "scans/B.pdf", "other"]).SequenceEqual(["Scans"]),
+                "notify the changed parent exactly once");
+            DeltaHandler checkpoint = new() { FailSecondPage = false };
+            using (CloudDriveApi read = new(config.Server, "test", checkpoint))
+            {
+                var result = await read.TryGetVisibleSnapshotAsync(CancellationToken.None, () => checkpoint.Requests > 0);
+                CheckRemoval(result is null && checkpoint.Requests == 1, "scan did not interrupt a paged read");
+            }
             provider._state.ManagedPaths.Add("new-folder");
             provider._state.ManagedVersions["new-folder"] = "folder";
             // Missing unrelated placeholder: a full reconciliation would try native creation.

@@ -52,6 +52,8 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
     private string _cursor = "";
     private string _aclRevision = "";
     private DateTimeOffset _lastFullSnapshot = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastScanYield = DateTimeOffset.MinValue;
+    private volatile bool _scanWaiting;
     private DateTimeOffset _lastLocalRecovery = DateTimeOffset.MinValue;
     private DateTimeOffset _nextCacheCheck = DateTimeOffset.MinValue;
     private int _cacheCheckRequested = 1;
@@ -334,8 +336,16 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                 var wake = await _api.WaitForScanAsync(since, cancellationToken);
                 if (wake.Refresh)
                 {
-                    await _refreshLock.WaitAsync(cancellationToken);
-                    try { await ApplyIncrementalChangesAsync(cancellationToken); }
+                    Stopwatch timer = Stopwatch.StartNew();
+                    _scanWaiting = true;
+                    try { await _refreshLock.WaitAsync(cancellationToken); }
+                    finally { _scanWaiting = false; }
+                    long waitMs = timer.ElapsedMilliseconds;
+                    try
+                    {
+                        await ApplyIncrementalChangesAsync(cancellationToken);
+                        AppLog.Info($"Scan wake-up: wait_ms={waitMs}, apply_ms={timer.ElapsedMilliseconds - waitMs}.");
+                    }
                     finally { _refreshLock.Release(); }
                 }
                 since = wake.Cursor;
@@ -377,9 +387,10 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         try
         {
             _status.SetState(ClientRunState.Syncing, "Проверка изменений…");
-            if (DateTimeOffset.UtcNow - _lastFullSnapshot >= TimeSpan.FromMinutes(30))
+            if (DateTimeOffset.UtcNow - _lastFullSnapshot >= TimeSpan.FromMinutes(30)
+                && DateTimeOffset.UtcNow - _lastScanYield >= TimeSpan.FromSeconds(45))
             {
-                await RefreshFullSnapshotAsync(cancellationToken);
+                await RefreshFullSnapshotAsync(cancellationToken, periodic: true);
             }
             else
             {
@@ -761,11 +772,20 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         }
     }
 
-    private async Task RefreshFullSnapshotAsync(CancellationToken cancellationToken)
+    private async Task RefreshFullSnapshotAsync(CancellationToken cancellationToken, bool periodic = false)
     {
         Stopwatch timer = Stopwatch.StartNew();
         AppLog.Info("Refreshing visible cloud namespace and access permissions.");
-        VisibleSnapshot snapshot = await _api.GetVisibleSnapshotAsync(cancellationToken);
+        // Never interrupt initial sync or an ACL rebuild. Bound postponements under sustained load.
+        bool canYield = periodic && _hasSnapshot && DateTimeOffset.UtcNow - _lastScanYield >= TimeSpan.FromMinutes(5);
+        VisibleSnapshot? snapshot = await _api.TryGetVisibleSnapshotAsync(
+            cancellationToken, canYield ? () => _scanWaiting : null);
+        if (snapshot is null)
+        {
+            _lastScanYield = DateTimeOffset.UtcNow;
+            AppLog.Info("Periodic snapshot postponed for scan wake-up; existing cursor retained.");
+            return;
+        }
         long fetchMs = timer.ElapsedMilliseconds;
         AppLog.Info($"Received {snapshot.Nodes.Count} visible objects in {fetchMs} ms; reconciling local placeholders.");
         lock (_nodesSync)
@@ -782,6 +802,15 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         ReconcileNamespace(cancellationToken);
         _pendingRemoteChanges.Clear();
         long placeholdersMs = timer.ElapsedMilliseconds - fetchMs;
+        if (canYield && _scanWaiting)
+        {
+            _lastScanYield = _lastFullSnapshot = DateTimeOffset.UtcNow;
+            _localScanIncomplete = true;
+            _lastLocalRecovery = DateTimeOffset.MinValue;
+            _status.SetInventory(GetObjectCount(), _lastFullSnapshot);
+            AppLog.Info("Snapshot applied; local recovery deferred to next poll for scan wake-up.");
+            return;
+        }
         AppLog.Info($"Placeholder pass: created={_createdPlaceholders}, preserved={_preservedPlaceholders}, deferred={_deferredPlaceholders}.");
         await RecoverLocalChangesAsync(cancellationToken);
         _lastFullSnapshot = DateTimeOffset.UtcNow;
@@ -931,7 +960,16 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         _store.SaveState(_state);
         CloudFilePinning.RefreshShell(_root);
+        if (changedPaths is not null)
+        {
+            foreach (string parent in ChangedParentFolders(changedPaths))
+                CloudFilePinning.RefreshShell(CloudPath.LocalPath(_root, parent));
+        }
     }
+
+    private static IEnumerable<string> ChangedParentFolders(IEnumerable<string> paths) =>
+        paths.Select(CloudPath.Parent).Where(parent => parent.Length > 0)
+             .Distinct(StringComparer.OrdinalIgnoreCase).Take(64);
 
     private void StartLocalChangeTracking()
     {

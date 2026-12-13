@@ -199,7 +199,11 @@ internal sealed class CloudDriveApi : IDisposable
         return wake is { Cursor: > 0 } ? wake : throw new InvalidDataException("Invalid scan wake-up.");
     }
 
-    public async Task<VisibleSnapshot> GetVisibleSnapshotAsync(CancellationToken cancellationToken)
+    public async Task<VisibleSnapshot> GetVisibleSnapshotAsync(CancellationToken cancellationToken) =>
+        (await TryGetVisibleSnapshotAsync(cancellationToken, null))!;
+
+    internal async Task<VisibleSnapshot?> TryGetVisibleSnapshotAsync(
+        CancellationToken cancellationToken, Func<bool>? yieldToScan)
     {
         Stopwatch timer = Stopwatch.StartNew();
         Dictionary<string, CloudNode> nodes = new(StringComparer.OrdinalIgnoreCase);
@@ -207,6 +211,8 @@ internal sealed class CloudDriveApi : IDisposable
         string aclRevision = "";
         for (int pageNumber = 0; pageNumber < 10_000; pageNumber++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (yieldToScan?.Invoke() == true) return null;
             string path = "api/cloud-drive/changes?limit=5000&since=" + Uri.EscapeDataString(cursor);
             ChangePage page = await NetworkRecovery.ExecuteAsync(async () =>
             {
@@ -214,6 +220,7 @@ internal sealed class CloudDriveApi : IDisposable
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 return await ReadChangePageAsync(path, timeout.Token);
             }, cancellationToken, (error, wait) => RetryingRead?.Invoke(error, wait), maxAttempts: 3);
+            if (yieldToScan?.Invoke() == true) return null;
             if (aclRevision.Length == 0)
             {
                 aclRevision = page.AclRevision;
