@@ -1796,16 +1796,38 @@ class CloudDriveRegistryDB:
                 return True
             return False
 
-        def path_matches(resource_id: str, node_path: str) -> bool:
-            clean_resource = self._normalize_path(resource_id)
-            if clean_resource in {"", "*"}:
-                return True
-            return node_path == clean_resource or node_path.startswith(f"{clean_resource}/")
+        # Index grants for this snapshot only. A 5,000-node sync page should
+        # not scan every role and file grant once per node.
+        granted_files: set[str] = set()
+        granted_folders: set[str] = set()
+        granted_paths: set[str] = set()
+        for row in permission_rows:
+            if self._access_rank(row["access_level"]) < required_rank or not subject_matches(row):
+                continue
+            kind = str(row["resource_type"] or "").lower()
+            resource = str(row["resource_id"] or "").strip()
+            if kind == "global":
+                return {node: True for node in clean_nodes}
+            if kind == "path":
+                path = self._normalize_path(resource)
+                if path in {"", "*"}:
+                    return {node: True for node in clean_nodes}
+                granted_paths.add(path)
+            elif kind == "folder":
+                granted_folders.add(resource)
+            elif kind == "file":
+                granted_files.add(resource)
+        granted_paths.update(path for path, fid in folder_ids_by_path.items() if fid in granted_folders)
+        if "" in granted_paths:
+            return {node: True for node in clean_nodes}
 
-        applicable_rows = [
-            row for row in permission_rows
-            if self._access_rank(str(row["access_level"] or "")) >= required_rank and subject_matches(row)
-        ]
+        def below_grant(path: str) -> bool:
+            while path:
+                if path in granted_paths:
+                    return True
+                path = path.rpartition("/")[0]
+            return False
+
         decisions: Dict[tuple[str, str], bool] = {}
         for node in clean_nodes:
             clean_path, clean_file_id = node
@@ -1820,39 +1842,14 @@ class CloudDriveRegistryDB:
                 decisions[node] = True
                 continue
 
-            file_ids = {clean_file_id} if clean_file_id else set()
-            if file_row is not None:
-                file_ids.add(str(file_row["id"]))
-            folder_ids = set()
-            prefix = ""
-            root_id = folder_ids_by_path.get(prefix)
-            if root_id is not None:
-                folder_ids.add(root_id)
-            for segment in effective_path.split("/"):
-                if not segment:
-                    continue
-                prefix = f"{prefix}/{segment}" if prefix else segment
-                folder_id = folder_ids_by_path.get(prefix)
-                if folder_id is not None:
-                    folder_ids.add(folder_id)
-            if file_row is not None and str(file_row["folder_id"] or ""):
-                folder_ids.add(str(file_row["folder_id"]))
-
-            allowed = False
-            for row in applicable_rows:
-                resource_type = str(row["resource_type"] or "").lower()
-                resource_id = str(row["resource_id"] or "").strip()
-                if resource_type == "global":
-                    allowed = True
-                elif resource_type == "path" and path_matches(resource_id, effective_path):
-                    allowed = True
-                elif resource_type == "folder" and resource_id in folder_ids:
-                    allowed = True
-                elif resource_type == "file" and resource_id in file_ids:
-                    allowed = True
-                if allowed:
-                    break
-            decisions[node] = allowed
+            decisions[node] = (
+                below_grant(effective_path)
+                or bool(clean_file_id and clean_file_id in granted_files)
+                or (file_row is not None and (
+                    str(file_row["id"]) in granted_files
+                    or (bool(file_row["folder_id"]) and str(file_row["folder_id"]) in granted_folders)
+                ))
+            )
         return decisions
 
     def list_changes(self, *, since: str = '', limit: int = 500) -> List[Dict[str, Any]]:

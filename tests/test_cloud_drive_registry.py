@@ -563,6 +563,40 @@ def test_batch_acl_avoids_duplicate_file_and_missing_folder_reads(tmp_path: Path
     assert not registry.user_access_map(username='alice', role='user', nodes=[node])[node]
 
 
+def test_batch_acl_mixed_grants_do_not_leak_across_levels_or_requests(tmp_path: Path) -> None:
+    registry = CloudDriveRegistryDB(str(tmp_path / 'registry.db'))
+    root = registry.ensure_root_folder(root_name='Root', source_path='')
+    folder = registry.upsert_folder(path='Other', name='Other', parent_id=root.id, depth=1)
+    item = registry.upsert_file(folder_id=folder.id, path='Other/report.txt', name='report.txt',
+                                storage_key='report', mime_type='text/plain', size_bytes=1)
+    registry.grant_permission(subject_type='user', subject_id='reader', resource_type='file',
+                              resource_id=item.id, access_level='viewer')
+    grant = registry.grant_permission(subject_type='group', subject_id='staff', resource_type='path',
+                                      resource_id='A/B', access_level='editor')
+    registry.grant_permission(subject_type='role', subject_id='excluded', resource_type='global',
+                              resource_id='*', access_level='owner')
+    nodes = [('A/B', ''), ('A/B/C/file', ''), ('A/BB', ''), ('a/b', ''), ('Other', ''),
+             (item.path, ''), ('', item.id)]
+
+    def check(user, groups, level):
+        results = registry.user_access_map(username=user, groups=groups, role='user',
+                                           nodes=nodes, required_level=level)
+        return {node for node, allowed in results.items() if allowed}
+
+    assert check('reader', ['staff'], 'viewer') == set(nodes[:2] + nodes[-2:])
+    assert check('reader', ['staff'], 'editor') == set(nodes[:2])
+    assert check('reader', [], 'viewer') == set(nodes[-2:])
+    assert not check('other', [], 'viewer')
+    registry.revoke_permission(grant['id'])
+    assert not check('reader', ['staff'], 'editor')
+    for kind, resource in [('folder', root.id), ('path', '*'), ('global', '*')]:
+        shared = registry.grant_permission(subject_type='*', subject_id='*', resource_type=kind,
+                                           resource_id=resource, access_level='viewer')
+        assert check('other', [], 'viewer') == set(nodes)
+        assert not check('other', [], 'editor')
+        registry.revoke_permission(shared['id'])
+
+
 def test_batch_acl_queries_use_covering_indexes(tmp_path: Path) -> None:
     registry = CloudDriveRegistryDB(str(tmp_path / 'registry.db'))
     with registry._connect() as conn:
