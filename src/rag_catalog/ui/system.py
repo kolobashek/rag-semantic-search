@@ -10,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import IO, Any, Dict, List, Optional
 
 import psutil
 
@@ -521,6 +521,35 @@ def _recreate_applies(stage: str, recreate: Any) -> bool:
     return bool(recreate) and str(stage or "all").strip().lower() in _RECREATE_STAGES
 
 
+def _spawn_index_worker(args: List[str], env: Dict[str, str], log_fh: IO[str]) -> subprocess.Popen:
+    """Keep the worker in the scheduler's job if Windows forbids breaking away."""
+    flags = _windows_detached_creationflags()
+    breakaway = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0))
+    while True:
+        try:
+            return subprocess.Popen(
+                args,
+                cwd=str(PROJECT_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                creationflags=flags,
+            )
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror == 5 and flags & breakaway:
+                flags &= ~breakaway
+                log_fh.write("WinError 5 with CREATE_BREAKAWAY_FROM_JOB. Retrying inside the Windows job.\n")
+                log_fh.flush()
+                continue
+            # Command, environment and exception text may contain private paths or URLs.
+            code = f"WinError {winerror}" if winerror is not None else f"errno {exc.errno}"
+            log_fh.write(f"Worker launch failed ({code}).\n")
+            log_fh.flush()
+            raise
+
+
 def _launch_indexer(
     cfg: Dict[str, Any],
     *,
@@ -589,15 +618,7 @@ def _launch_indexer(
         args += ["--ocr-engine", _ocr_eng]
     log_fh = _open_log(PROJECT_ROOT / "logs" / "indexer.log", f"INDEXER  stage={stage}")
     try:
-        proc = subprocess.Popen(
-            args,
-            cwd=str(PROJECT_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fh,
-            creationflags=_windows_detached_creationflags(),
-        )
+        proc = _spawn_index_worker(args, env, log_fh)
         _write_runtime_marker("index", pid=proc.pid, stage=stage)
     finally:
         log_fh.close()
@@ -638,15 +659,7 @@ def _launch_ocr(cfg: Dict[str, Any], *, min_text_len: int = 50, workers: Optiona
         args += ["--ocr-engine", "rapidocr"]
     log_fh = _open_log(PROJECT_ROOT / "logs" / "ocr.log", "OCR")
     try:
-        proc = subprocess.Popen(
-            args,
-            cwd=str(PROJECT_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fh,
-            creationflags=_windows_detached_creationflags(),
-        )
+        proc = _spawn_index_worker(args, env, log_fh)
         _write_runtime_marker("ocr", pid=proc.pid)
     finally:
         log_fh.close()
