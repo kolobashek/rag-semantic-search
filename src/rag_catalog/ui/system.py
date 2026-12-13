@@ -871,12 +871,16 @@ def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) ->
                     force_ocr=bool(cfg_settings.get("ocr_enabled")),
                     ocr_engine=str(cfg_settings.get("ocr_engine") or "tesseract"),
                 )
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
+            message = str(exc)
+            if isinstance(exc, OSError):
+                code = getattr(exc, 'winerror', None)
+                message = f"WinError {code}" if code else f"OS error {exc.errno}"
             _log_scheduler_event(
                 tdb,
                 "session_fallback_blocked" if interactive_fallback else "launch_blocked",
                 ok=False,
-                details={"id": sched_id, "stage": stage, "error": str(exc)},
+                details={"id": sched_id, "stage": stage, "error": message},
             )
             continue
         tdb.touch_index_schedule(id=sched_id)

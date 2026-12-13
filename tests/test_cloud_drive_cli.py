@@ -172,6 +172,17 @@ def test_cloud_drive_cli_fresh_install_preflight_accepts_empty_target(tmp_path: 
     assert not Path(config['cloud_drive_db_path']).exists()
 
 
+@pytest.mark.parametrize('lock_name', ['.nightly-worker.lock', 'rag_telemetry.db.scheduler.lock'])
+def test_snapshot_defers_during_index(tmp_path, lock_name):
+    from filelock import FileLock
+
+    with FileLock(tmp_path / lock_name):
+        with pytest.raises(SystemExit, match='отложено'):
+            cloud_drive._snapshot_provider_state({'qdrant_db_path': str(tmp_path)}, 'telemetry_db',
+                                                 tmp_path / 'rag_telemetry.db', tmp_path / 'snapshot.db')
+    assert not (tmp_path / 'snapshot.db').exists()
+
+
 def test_snapshot_download_checks_stream_length(tmp_path):
     storage = object.__new__(cloud_drive.S3StorageAdapter)
     storage.bucket = 'demo'

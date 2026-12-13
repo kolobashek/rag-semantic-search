@@ -78,6 +78,28 @@ def test_busy_nightly_worker_never_runs_second_copy(tmp_path, monkeypatch):
         index_rag.main()
 
 
+def test_fallback_os_failure_is_recorded_without_paths_and_retries(tmp_path, monkeypatch):
+    db = TelemetryDB(str(tmp_path / "telemetry.db"))
+    db.save_index_schedule(stage=nightly_index.STAGE)
+    cfg = {"telemetry_db_path": str(db.db_path), "catalog_path": str(tmp_path)}
+    slot = db.list_index_schedules()[0]
+    system._log_scheduler_event(db, "launch_blocked", ok=False, details={
+        "id": slot["id"], "stage": nightly_index.STAGE, "error": nightly_index.SOURCE_UNAVAILABLE})
+    monkeypatch.setattr(system, "_schedules_due", lambda rows: rows)
+    monkeypatch.setattr(nightly_index, "check_resources", lambda *_: None)
+    failure = PermissionError(13, "private path")
+    failure.winerror = 5
+    launch = Mock(side_effect=[failure, 123])
+    monkeypatch.setattr(system, "_launch_indexer", launch)
+    system._dispatch_schedules(cfg, True)
+    event = db.fetch_dicts("SELECT action,details_json FROM app_events ORDER BY id DESC LIMIT 1")[0]
+    assert event['action'] == 'session_fallback_blocked'
+    assert 'WinError 5' in event['details_json'] and 'private path' not in event['details_json']
+    assert not db.list_index_schedules()[0]['last_run_at']
+    system._dispatch_schedules(cfg, True)
+    assert db.list_index_schedules()[0]['last_run_at']
+
+
 def test_session_fallback_requires_recent_source_failure_for_this_schedule(tmp_path, monkeypatch):
     db = TelemetryDB(str(tmp_path / "telemetry.db"))
     db.save_index_schedule(stage=nightly_index.STAGE)

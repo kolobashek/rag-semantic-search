@@ -57,13 +57,87 @@ from .system import (
 )
 
 
+def _nightly_summary(db, schedules: list[dict]) -> str:
+    slots = [s for s in schedules if s.get("enabled") and s.get("stage") == "nightly_quick"]
+    if not slots:
+        return ""
+    ids = {s["id"] for s in slots}
+    times = ", ".join(sorted({str(s.get("time") or "") for s in slots}))
+
+    def local(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%d.%m %H:%M")
+
+    # Each query uses (feature, action, ts); never scan the full application event log.
+    events = []
+    for action in ("launched", "launch_blocked", "session_fallback_blocked"):
+        for row in db.fetch_dicts(
+            "SELECT ts,details_json FROM app_events WHERE feature='scheduler' AND action=? "
+            "ORDER BY ts DESC LIMIT 8", [action],
+        ):
+            try:
+                details = json.loads(row["details_json"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(details, dict) and details.get("id") in ids and details.get("stage") == "nightly_quick":
+                events.append((row["ts"], action, details))
+                break
+    # Older workers replaced the stage with "ok". Match those by launch time and
+    # PID together, never by the time of day or an unrelated small manual pass.
+    nightly_runs = """
+        FROM index_runs r WHERE (r.note LIKE 'stage=nightly_quick%' OR
+            (r.note='ok' AND EXISTS (
+              SELECT 1 FROM app_events e WHERE e.feature='scheduler' AND e.action='launched'
+              AND e.ts BETWEEN strftime('%Y-%m-%dT%H:%M:%S', r.ts_started, '-5 minutes') AND r.ts_started
+              AND json_valid(e.details_json) AND json_extract(e.details_json,'$.stage')='nightly_quick'
+              AND json_extract(e.details_json,'$.pid')=r.worker_pid
+            )))
+    """
+    latest = db.fetch_dicts("SELECT ts_started,ts_finished,status,note " + nightly_runs +
+                           " ORDER BY ts_started DESC LIMIT 1")
+    success = db.fetch_dicts("SELECT ts_finished " + nightly_runs +
+                            " AND status='completed' AND ts_finished<>'' ORDER BY ts_finished DESC LIMIT 1")
+    parts = [f"Ночной проход: {times}"]
+    if events:
+        ts, action, details = max(events, key=lambda event: event[0])
+        if action == "launched":
+            parts.append(f"запуск планировщиком {local(ts)}")
+        else:
+            error = str(details.get("error") or "")
+            reason = "причина в журнале"
+            if error == "Исходный каталог недоступен":
+                reason = "источник недоступен"
+            elif error.startswith("Недостаточно RAM"):
+                reason = "не хватает памяти"
+            elif error.startswith("WinError ") and error[9:].isdigit():
+                reason = error
+            prefix = "резервный запуск" if action == "session_fallback_blocked" else "запуск"
+            parts.append(f"{prefix} {local(ts)} заблокирован: {reason}")
+    else:
+        parts.append("нет подтверждения запуска по расписанию")
+    if latest and latest[0]["status"] != "completed":
+        run = latest[0]
+        status = "ошибка" if run["status"] == "failed" else "завершение не подтверждено"
+        if "database is locked" in str(run.get("note") or "").lower():
+            status = "база занята"
+        parts.append(f"проход {local(run['ts_started'])}: {status}")
+    parts.append(f"последний успех {local(success[0]['ts_finished'])}" if success else "успешных проходов нет")
+    return " · ".join(parts)
+
+
 def _load_dashboard(state: PageState) -> Dict[str, Any]:
     db = _get_telemetry(state)
+    schedules = db.list_index_schedules()
+    try:
+        nightly = _nightly_summary(db, schedules)
+    except Exception:
+        _log.warning("Nightly schedule summary unavailable", exc_info=True)
+        nightly = "Состояние ночного прохода недоступно."
     return {
         "stats": _read_index_stats(state.cfg),
         "telemetry": _read_index_telemetry(state.cfg, include_inventory=False),
         "settings": db.get_index_settings(),
-        "schedules": db.list_index_schedules(),
+        "schedules": schedules,
+        "nightly": nightly,
         "daily": db.get_daily_index_stats(days=90),
         "gpu": _gpu_ocr_available(),
         "db": db,
@@ -135,7 +209,8 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         header_active_chip = ui.label(active_label).classes("rag-chip")
         schedule_chip = ui.label().classes("rag-chip")
         ui.space()
-    ui.label("Этапы, OCR, расписание и параметры индексирования.").classes("rag-meta")
+    if snapshot.get("nightly"):
+        ui.label(snapshot["nightly"]).props("role=status").classes("text-sm")
 
     # ── Метрики ──────────────────────────────────────────────────────
     format_tooltip = "\n".join(
@@ -154,9 +229,9 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             ui.label(value).classes("text-xl font-semibold")
 
     with ui.row().classes("w-full gap-3"):
-        render_metric("Файлов в state", f"{stats['total']:,}".replace(",", " "), "description", format_tooltip)
+        render_metric("Записей в индексе", f"{stats['total']:,}".replace(",", " "), "description", format_tooltip)
         render_metric("Размер файлов", _format_bytes(stats.get("total_size_bytes")), "storage")
-        render_metric("State обновлен", str(stats.get("last_modified") or "не найден"), "schedule")
+        render_metric("База изменена", str(stats.get("last_modified") or "нет данных"), "schedule")
         overall = telemetry.get("overall") or {}
         render_metric("Средняя длительность", _format_duration_seconds(overall.get("avg_duration_sec")), "timer")
 

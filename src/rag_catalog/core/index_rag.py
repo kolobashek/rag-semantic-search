@@ -2564,7 +2564,7 @@ def _run_parsed(cfg, args, parser) -> None:
             deleted_files=indexer._run_deleted_files,
             error_files=run_totals["error_files"],
             points_added=run_totals["points_added"],
-            note="ok",
+            note=f"stage={stage} | ok" if nightly else "ok",
         )
     except (KeyboardInterrupt, IndexerCancelled) as exc:
         indexer.telemetry.finish_index_run(

@@ -11,7 +11,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -588,6 +588,23 @@ def _safe_object_relative_path(storage_key: str) -> Path:
     return relative
 
 
+def _snapshot_provider_state(cfg: dict, name: str, source: Path, target: Path) -> None:
+    from filelock import FileLock, Timeout
+
+    # The telemetry DB may use rollback journaling: a consistent read can stall
+    # progress commits. Coordinate with both the dispatcher and direct night jobs.
+    base = Path(cfg.get('qdrant_db_path') or source.parent)
+    telemetry = Path(cfg.get('telemetry_db_path') or base / 'rag_telemetry.db')
+    with ExitStack() as stack:
+        if name in {'telemetry_db', 'index_state_db'}:
+            try:
+                for lock_path in (str(telemetry) + '.scheduler.lock', base / '.nightly-worker.lock'):
+                    stack.enter_context(FileLock(str(lock_path), timeout=0))
+            except Timeout as exc:
+                raise SystemExit('Резервирование отложено: занят планировщик или ночной индексатор.') from exc
+        _snapshot_sqlite(source, target)
+
+
 def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     storage = resolve_storage_adapter(cfg)
     if not isinstance(storage, S3StorageAdapter):
@@ -622,7 +639,7 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
             snapshot_error = ''
             for attempt in range(3):
                 try:
-                    _snapshot_sqlite(source, target)
+                    _snapshot_provider_state(cfg, name, source, target)
                     snapshot_error = ''
                     break
                 except sqlite3.Error as exc:
