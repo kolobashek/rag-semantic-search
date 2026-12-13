@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import tarfile
 import threading
@@ -377,6 +378,52 @@ def test_stage_runner_uses_configured_write_batch(tmp_path: Path) -> None:
     idx.index_directory(stage="metadata")
 
     assert idx.qdrant.points_count == 300
+    assert idx.qdrant.upsert_calls == 1
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY_SNAPSHOT])
+def test_temporary_progress_lock_does_not_prevent_next_update(code: int) -> None:
+    recorded = []
+
+    def update_stage(processed_files):
+        if processed_files == 25:
+            exc = sqlite3.OperationalError("locked")
+            exc.sqlite_errorcode = code
+            raise exc
+        recorded.append(processed_files)
+
+    telemetry = SimpleNamespace(update_stage=update_stage)
+    for n in (25, 50):
+        stage_runner._publish_progress(telemetry, stage_runner.logging.getLogger(__name__), processed_files=n)
+    assert recorded == [50]
+
+
+def test_other_sqlite_errors_propagate_from_progress() -> None:
+    def update_stage():
+        raise sqlite3.OperationalError("no such table")
+
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        stage_runner._publish_progress(SimpleNamespace(update_stage=update_stage), stage_runner.logging.getLogger(__name__))
+
+
+def test_encoder_batch_is_independent_of_write_batch(tmp_path: Path) -> None:
+    for i in range(19):
+        (tmp_path / f"part-{i}.txt").write_text("metadata", encoding="utf-8")
+    idx = _make_indexer(tmp_path, extracted_text="")
+    idx.batch_size = 128
+    idx.encode_batch_size = 8
+    calls = []
+    encode = idx.embedder.encode
+
+    def record(texts, **kwargs):
+        calls.append((len(texts), kwargs["batch_size"]))
+        return encode(texts, **kwargs)
+
+    idx.embedder.encode = record
+    idx.index_directory(stage="metadata")
+
+    assert calls == [(8, 8), (8, 8), (3, 8)]
+    assert idx.qdrant.points_count == 19
     assert idx.qdrant.upsert_calls == 1
 
 
@@ -1206,6 +1253,7 @@ def test_only_paths_never_opens_or_cleans_unrelated_archive(tmp_path, monkeypatc
     def forbidden(*args, **kwargs):
         raise AssertionError("unrelated archive must not be opened")
     monkeypatch.setattr(stage_runner, "ZipFile", forbidden)
+    monkeypatch.setattr(idx.state_db, "entries_snapshot", forbidden)
     idx.index_directory(stage="large")
     assert idx.state_db.get_entry(str(kept))["status"] == "ok"
 

@@ -487,6 +487,7 @@ class RAGIndexer:
         heartbeat_path: str = "",
         index_embedded_media: bool = True,
         cleanup_skip_failed_ratio: float = DEFAULT_CLEANUP_SKIP_FAILED_RATIO,
+        encode_batch_size: int = 64,
     ) -> None:
         # current_stage выставляется при каждом запуске index_directory(stage=...)
         # и определяет поведение skip-логики и экстракции содержимого.
@@ -509,6 +510,7 @@ class RAGIndexer:
         self.fulltext_enabled = bool(fulltext_enabled)
         self.chunk_group_size = max(1, int(chunk_group_size or 4))
         self.batch_size = batch_size
+        self.encode_batch_size = max(1, min(64, int(encode_batch_size or 64)))
         self.recreate = recreate_collection
         self.skip_ocr = skip_ocr
         # OCR картинок и вложенных документов внутри docx/xlsx/pptx (index_embedded_media).
@@ -2413,6 +2415,7 @@ def _run_parsed(cfg, args, parser) -> None:
         chunk_overlap=cfg["chunk_overlap"],
         chunk_group_size=int(cfg.get("chunk_group_size", 4) or 4),
         batch_size=cfg["batch_size"],
+        encode_batch_size=cfg.get("index_encode_batch_size", 64),
         recreate_collection=args.recreate,
         skip_ocr=args.no_ocr,
         max_chunks_per_file=args.max_chunks,

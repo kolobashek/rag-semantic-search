@@ -56,7 +56,8 @@ def test_hourly_schedule_runs_once_per_hour_after_minute_zero() -> None:
     assert [item["id"] for item in due] == ["hourly"]
 
 
-def test_scheduler_prioritizes_full_index_over_hourly_metadata(monkeypatch) -> None:
+def test_scheduler_prioritizes_full_index_over_hourly_metadata(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(system, "_telemetry_db_path", lambda _cfg: tmp_path / "test.db")
     schedules = [
         {
             "id": "hourly-metadata",
@@ -103,7 +104,8 @@ def test_scheduler_prioritizes_full_index_over_hourly_metadata(monkeypatch) -> N
     assert events[2][2]["covered_by"] == "all"
 
 
-def test_scheduler_logs_blocked_launch(monkeypatch) -> None:
+def test_scheduler_logs_blocked_launch(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(system, "_telemetry_db_path", lambda _cfg: tmp_path / "test.db")
     schedules = [{"id": "daily-small", "stage": "small", "created_at": "2026-05-14T03:00:00+00:00"}]
     events: list[tuple[str, bool, dict]] = []
 

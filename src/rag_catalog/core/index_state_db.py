@@ -309,7 +309,7 @@ class IndexStateDB:
         with self._lock:
             with self._connect() as conn:
                 self._prepare_connection(conn)
-                rows = conn.execute("SELECT * FROM state_entries").fetchall()
+                rows = conn.execute("SELECT * FROM state_entries")
                 return {str(row["full_path"]): dict(row) for row in rows}
 
     def get_failed_path(self, full_path: str) -> Optional[Dict[str, Any]]:

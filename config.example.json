@@ -14,6 +14,7 @@
   "index_min_chunk_chars": 120,
   "chunk_group_size": 4,
   "batch_size": 1000,
+  "index_encode_batch_size": 64,
   "index_read_workers": 0,
   "index_embedding_backend": "",
   "index_embedding_onnx_provider": "",

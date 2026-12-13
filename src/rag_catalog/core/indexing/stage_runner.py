@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -320,6 +321,16 @@ def _task_matches_only_paths(item: Dict[str, Any], allowed: set[str]) -> bool:
     return bool(_task_only_path_keys(item) & allowed)
 
 
+def _publish_progress(telemetry: Any, logger: logging.Logger, **values: Any) -> None:
+    """A later counter update can replace a missed intermediate snapshot."""
+    try:
+        telemetry.update_stage(**values)
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        logger.warning("SQLite занята, промежуточный прогресс будет записан при следующем обновлении.")
+
+
 class IndexStageRunner:
     """Runs one index stage while delegating indexer-specific operations to RAGIndexer.
 
@@ -387,11 +398,10 @@ class IndexStageRunner:
         indexer = self._indexer
         indexer.current_stage = stage
 
-        # ONNX Runtime резервирует arena под максимальный inference batch и не
-        # всегда возвращает её ОС. Batch 256 занимал почти 10 ГБ на 32-ГБ хосте;
-        # 64 сохраняет векторизацию пакетами без вытеснения web/bot из памяти.
-        ENCODE_BATCH = 64
-        WRITE_BATCH = max(ENCODE_BATCH, min(2048, int(getattr(indexer, "batch_size", 1000) or 1000)))
+        # ONNX can retain the largest inference allocation until the process exits.
+        # Limit the encoder independently of how often we flush to Qdrant.
+        ENCODE_BATCH = getattr(indexer, "encode_batch_size", 64)
+        WRITE_BATCH = max(64, min(2048, int(getattr(indexer, "batch_size", 1000) or 1000)))
 
         # Семафор ограничивает число одновременно «зависших» daemon-потоков.
         # При массовых SMB-таймаутах без ограничения они накапливаются до OOM.
@@ -735,11 +745,17 @@ class IndexStageRunner:
             key=lambda item: float(item.get("sort_mtime") or 0.0),
             reverse=True,
         )
-        state_snapshot = (
-            indexer.state_db.entries_snapshot()
-            if hasattr(indexer, "state_db") and hasattr(indexer.state_db, "entries_snapshot")
-            else {}
-        )
+        state_db = getattr(indexer, "state_db", None)
+        if only_paths and len(scope_files) <= 128 and hasattr(state_db, "get_entry"):
+            # A small OCR retry should not materialize the entire catalog in RAM.
+            state_snapshot = {}
+            for item in scope_files:
+                key = str(item["state_key"])
+                entry = state_db.get_entry(key)
+                if entry is not None:
+                    state_snapshot[key] = entry
+        else:
+            state_snapshot = state_db.entries_snapshot() if hasattr(state_db, "entries_snapshot") else {}
 
         stage_stats: Dict[str, int] = {
             "total_files": len(scope_files),
@@ -831,8 +847,26 @@ class IndexStageRunner:
 
         last_telemetry_push = time.monotonic()
         telemetry_push_interval_sec = 1.0
-        telemetry_push_every_n = 25
         heartbeat_every_n = 25
+
+        def _maybe_publish_progress() -> None:
+            nonlocal last_telemetry_push
+            if not indexer.run_id or time.monotonic() - last_telemetry_push < telemetry_push_interval_sec:
+                return
+            _publish_progress(
+                indexer.telemetry,
+                self._logger,
+                run_id=indexer.run_id,
+                stage=stage,
+                processed_files=stage_stats["processed_files"],
+                added_files=stage_stats["added_files"],
+                updated_files=stage_stats["updated_files"],
+                skipped_files=stage_stats["skipped_files"],
+                error_files=stage_stats["error_files"],
+                points_added=stage_stats["points_added"],
+            )
+            last_telemetry_push = time.monotonic()
+
         heartbeat_path = str(getattr(indexer, "heartbeat_path", "") or "")
 
         def _write_stage_heartbeat(status: str = HEARTBEAT_RUNNING) -> None:
@@ -1443,21 +1477,7 @@ class IndexStageRunner:
                     stage_stats["skipped_files"] += 1
                     stage_stats["processed_files"] += 1
                     _maybe_heartbeat()
-                    if indexer.run_id and (
-                        stage_stats["processed_files"] % telemetry_push_every_n == 0
-                        or (time.monotonic() - last_telemetry_push) >= telemetry_push_interval_sec
-                    ):
-                        indexer.telemetry.update_stage(
-                            run_id=indexer.run_id,
-                            stage=stage,
-                            processed_files=stage_stats["processed_files"],
-                            added_files=stage_stats["added_files"],
-                            updated_files=stage_stats["updated_files"],
-                            skipped_files=stage_stats["skipped_files"],
-                            error_files=stage_stats["error_files"],
-                            points_added=stage_stats["points_added"],
-                        )
-                        last_telemetry_push = time.monotonic()
+                    _maybe_publish_progress()
                     indexer._check_indexer_control(stage=stage, stage_stats=stage_stats)
                     continue
 
@@ -1694,21 +1714,7 @@ class IndexStageRunner:
                 if len(pending_texts) >= WRITE_BATCH:
                     flush()
 
-                if indexer.run_id and (
-                    stage_stats["processed_files"] % telemetry_push_every_n == 0
-                    or (time.monotonic() - last_telemetry_push) >= telemetry_push_interval_sec
-                ):
-                    indexer.telemetry.update_stage(
-                        run_id=indexer.run_id,
-                        stage=stage,
-                        processed_files=stage_stats["processed_files"],
-                        added_files=stage_stats["added_files"],
-                        updated_files=stage_stats["updated_files"],
-                        skipped_files=stage_stats["skipped_files"],
-                        error_files=stage_stats["error_files"],
-                        points_added=stage_stats["points_added"],
-                    )
-                    last_telemetry_push = time.monotonic()
+                _maybe_publish_progress()
 
         flush()  # финальный батч (остаток)
 
