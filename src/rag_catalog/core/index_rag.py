@@ -2400,9 +2400,11 @@ def _run_parsed(cfg, args, parser) -> None:
         only_paths_path = Path(str(args.only_paths_file))
         only_paths = {
             line.strip()
-            for line in only_paths_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in only_paths_path.read_text(encoding="utf-8-sig").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         }
+        if not only_paths:
+            parser.error("--only-paths-file не содержит путей. Индексация отменена.")
         logger.info("Ограничение индексации по файлу %s: %d путей", only_paths_path, len(only_paths))
 
     indexer = RAGIndexer(

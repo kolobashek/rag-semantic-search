@@ -1258,6 +1258,72 @@ def test_only_paths_never_opens_or_cleans_unrelated_archive(tmp_path, monkeypatc
     assert idx.state_db.get_entry(str(kept))["status"] == "ok"
 
 
+def test_empty_selection_fails_closed_before_indexer_creation(tmp_path, monkeypatch):
+    from rag_catalog.core import index_rag
+
+    selected = tmp_path / "paths.txt"
+    selected.write_text("   # comment\n\n", encoding="utf-8-sig")
+    monkeypatch.setattr(sys, "argv", ["index_rag", "--only-paths-file", str(selected), "--skip-config-check"])
+    monkeypatch.setattr(index_rag, "RAGIndexer", lambda **_: pytest.fail("unexpected full scan"))
+    monkeypatch.setattr(index_rag, "load_config", lambda: {
+        "catalog_path": str(tmp_path), "qdrant_db_path": str(tmp_path),
+        "collection_name": "test", "embedding_model": "local", "vector_size": 384,
+        "chunk_size": 500, "chunk_overlap": 100, "batch_size": 8,
+    })
+    with pytest.raises(SystemExit) as exc:
+        index_rag.main()
+    assert exc.value.code == 2
+
+
+def test_small_only_paths_skips_tree_scan_and_keeps_inventory_filters(tmp_path, monkeypatch):
+    folder = tmp_path / "Документы"
+    folder.mkdir()
+    files = [folder / name for name in ("Keep.txt", "~$temp.txt", "skip.txt", "file.unsupported")]
+    for path in files:
+        path.write_text("selected document", encoding="utf-8")
+    idx = _make_indexer(tmp_path, "")
+    idx.only_paths = {path.as_posix() for path in files} | {str(files[0])}
+    idx._is_excluded_path = lambda path: path.name == "skip.txt"
+    monkeypatch.setattr(Path, "rglob", lambda *_: pytest.fail("unexpected catalog scan"))
+    stats = idx.index_directory(stage="large")
+    assert stats["total_files"] == 1
+    assert set(idx.state_db.entries) == {str(files[0])}
+
+
+def test_direct_inventory_falls_back_for_ambiguous_or_large_selections(tmp_path, monkeypatch):
+    kept = tmp_path / "kept.txt"
+    kept.touch()
+    archive = tmp_path / "archive.zip"
+    archive.touch()
+    direct = stage_runner._direct_inventory_paths
+    assert direct(tmp_path, set()) is None
+    assert direct(tmp_path, {str(kept), str(tmp_path / "missing.txt")}) is None
+    assert direct(tmp_path, {str(archive)}) is None
+    assert direct(tmp_path, {f"{archive}::member.txt"}) is None
+    assert direct(tmp_path, {"kept.txt"}) is None
+    assert direct(tmp_path, {str(tmp_path.parent / "other.txt")}) is None
+    assert direct(tmp_path, {str(tmp_path / ".." / tmp_path.name / kept.name)}) is None
+    monkeypatch.setattr(Path, "resolve", lambda path, **_: path)
+    batch = {str(tmp_path / f"{number}.txt") for number in range(128)}
+    assert len(direct(tmp_path, batch)) == 128
+    assert direct(tmp_path, batch | {str(kept)}) is None
+    monkeypatch.setattr(Path, "resolve", lambda path, **_: tmp_path.parent / "target.txt" if path == kept else path)
+    assert direct(tmp_path, {str(kept)}) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
+def test_direct_inventory_rejects_windows_aliases_before_file_access(tmp_path, monkeypatch):
+    def resolve(path, **_):
+        assert path == tmp_path
+        return path
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    for name in ("file.txt:ads", "NUL.txt", "name.txt.", "dir /x.txt", "wild*.txt"):
+        assert stage_runner._direct_inventory_paths(tmp_path, {str(tmp_path / name)}) is None
+    for root in (Path(r"\\server\share"), Path(r"\\?\C:\catalog"), Path(r"C:catalog")):
+        assert stage_runner._direct_inventory_paths(root, {str(root / "file.txt")}) is None
+
+
 def test_metadata_stage_skips_phantom_cleanup_when_only_paths_active(tmp_path: Path) -> None:
     """--only-paths-file усекает inventory: cleanup стёр бы весь остальной индекс."""
     kept = tmp_path / "kept.txt"

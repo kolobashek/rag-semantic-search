@@ -44,6 +44,7 @@ EMPTY_RETRY_DELAY_SEC = 86_400
 EMPTY_RETRY_MAX_DELAY_SEC = 7 * 86_400
 # Если не прочитана большая доля inventory — cleanup «фантомов» слишком опасен.
 FAILED_INVENTORY_CLEANUP_SKIP_RATIO = 0.10
+_SMALL_SELECTION_LIMIT = 128
 # Столько батчей подряд не удалось записать в Qdrant (после всех ретраев) —
 # Qdrant недоступен, продолжать прогон бессмысленно: файлы уже помечены error.
 QDRANT_CONSECUTIVE_FLUSH_FAILURES_ABORT = 3
@@ -302,6 +303,45 @@ def _normalize_only_path_key(value: Any) -> str:
     return str(value or "").strip().replace("/", "\\").lower()
 
 
+def _unsafe_windows_part(part: str) -> bool:
+    if hasattr(os.path, "isreserved"):  # Python 3.13+
+        return os.path.isreserved(part)
+    return (
+        part.endswith((" ", "."))
+        or any(ord(char) < 32 or char in '<>"|?*' for char in part)
+        or Path(part).is_reserved()
+    )
+
+
+def _direct_inventory_paths(catalog: Path, requested: set[str]) -> list[Path] | None:
+    """Use exact catalog paths only. Fall back to the normal inventory for the whole batch on ambiguity."""
+    if not requested or len(requested) > _SMALL_SELECTION_LIMIT or not catalog.is_absolute():
+        return None
+    if os.name == "nt" and (len(catalog.drive) != 2 or not catalog.drive[0].isalpha()):
+        return None  # UNC and device namespaces
+    paths: set[Path] = set()
+    try:
+        root = catalog.resolve(strict=True)
+        for raw in requested:
+            path = Path(raw)
+            rel = path.relative_to(catalog)
+            if (
+                not rel.parts or ".." in rel.parts or ":" in str(rel)
+                or str(path) != str(raw).replace("/", os.sep)
+                or any(_archive_type_for_path(part) for part in rel.parts)
+                or (os.name == "nt" and any(_unsafe_windows_part(part) for part in rel.parts))
+            ):
+                return None
+            # Keep the spelling used by rglob for state keys. Reject links, junctions and aliases.
+            path = catalog / rel
+            if str(path.resolve(strict=True)) != str(root / rel):
+                return None
+            paths.add(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return sorted(paths)
+
+
 def _task_only_path_keys(item: Dict[str, Any]) -> set[str]:
     return {
         _normalize_only_path_key(key)
@@ -414,9 +454,13 @@ class IndexStageRunner:
             stage, indexer.read_workers, indexer.catalog_path,
         )
 
+        requested = getattr(indexer, "only_paths", None) or set()
+        only_paths = {_normalize_only_path_key(path) for path in requested if str(path or "").strip()}
+        direct = _direct_inventory_paths(indexer.catalog_path, requested)
+        candidates = direct if direct is not None else indexer.catalog_path.rglob("*")
         all_files = [
             f
-            for f in indexer.catalog_path.rglob("*")
+            for f in candidates
             if f.is_file()
             and f.suffix.lower() in self._supported_extensions
             and not f.name.startswith("~$")  # пропускать временные файлы Office
@@ -644,11 +688,6 @@ class IndexStageRunner:
                 return []
             return tasks
 
-        only_paths = {
-            _normalize_only_path_key(path)
-            for path in (getattr(indexer, "only_paths", None) or set())
-            if str(path or "").strip()
-        }
         all_tasks: List[Dict[str, Any]] = []
         for filepath in all_files:
             if only_paths:
@@ -746,7 +785,7 @@ class IndexStageRunner:
             reverse=True,
         )
         state_db = getattr(indexer, "state_db", None)
-        if only_paths and len(scope_files) <= 128 and hasattr(state_db, "get_entry"):
+        if only_paths and len(scope_files) <= _SMALL_SELECTION_LIMIT and hasattr(state_db, "get_entry"):
             # A small OCR retry should not materialize the entire catalog in RAM.
             state_snapshot = {}
             for item in scope_files:
