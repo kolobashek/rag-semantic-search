@@ -503,7 +503,12 @@ python cloud_drive.py provider-reconcile runtime/backups/s3-provider-latest
 python cloud_drive.py provider-reconcile runtime/backups/s3-provider-latest --apply
 python cloud_drive.py provider-verify runtime/backups/s3-provider-latest
 python cloud_drive.py provider-restore-drill runtime/backups/s3-provider-latest --sample-size 25
+python -m rag_catalog.cli.cloud_drive provider-cycle --workers 1 --reserve-gib 100
 ```
+
+Для повторной копии MinIO задайте в `cloud_drive_backup_dir` абсолютный путь к закрытому каталогу вне синхронизации. `provider-cycle` создаёт новый комплект, проверяет SHA-256 всех объектов, целостность SQLite и ссылки реестра, затем пробует восстановить выборку в отдельном временном бакете. Это один запуск, а не установка расписания. Не совмещайте его с ночной индексацией. Код 2 означает, что проверка готовности не пройдена: проверьте `missing_state`, `history_missing_keys` и `history_alias_keys`. Не запускайте `provider-reconcile --apply` автоматически.
+
+Базы копируются заново, включая смены с вложениями и, при наличии, журналы общих папок и диагностики. Это отдельные снимки SQLite, не единая транзакция между базами и MinIO. При восстановлении проверьте отложенные операции SMB и команды клиентам до включения обмена. Неизменившиеся объекты с адресом SHA-256 из проверенного комплекта того же источника могут быть жёсткими ссылками. Не редактируйте копии на месте. Автоматической очистки нет. Нужна также независимая копия вне сервера и проверка полного восстановления на отдельной машине.
 
 Для local storage backup использует online SQLite snapshot, включает object files и SHA-256 manifest, а секреты в `config.snapshot.json` заменяет на `[REDACTED]`. Успешный `restore-drill` создаёт рядом с архивом проверяемый artifact, который учитывается в admin storage health. Для S3/MinIO `provider-backup` сохраняет согласованные SQLite snapshots и полный набор объектов с SHA-256. `provider-reconcile` сначала в dry-run режиме находит старые registry keys и исчезнувшие source-файлы; `--apply` перепривязывает только объекты с совпавшим content SHA-256 и мягко удаляет только записи при доступном source drive. `provider-verify` проверяет все хеши и сохраняет artifact, привязанный к manifest SHA-256. После этого `provider-restore-drill` делает content round-trip выборки через временный bucket и удаляет его, не перечитывая весь snapshot повторно.
 

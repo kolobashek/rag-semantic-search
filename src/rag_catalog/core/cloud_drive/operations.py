@@ -60,14 +60,20 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict
     objects = list(manifest.get("objects") or [])
     state_files = list(manifest.get("state_files") or [])
     required = {'cloud_drive_db'}
+    registry = Path(cfg.get('cloud_drive_db_path') or Path(cfg.get('qdrant_db_path') or '.') / 'cloud_drive.db')
+    if cfg.get('cloud_drive_shared_folders') or Path(str(registry) + '.shared.sqlite3').is_file():
+        required.add('shared_db')
+    if Path(str(registry) + '.diagnostics.sqlite3').is_file():
+        required.add('diagnostics_db')
     if cfg.get('users_db_path') or cfg.get('user_db_path'):
         required.add('users_db')
     if cfg.get('work_shifts_db_path') or (Path(cfg.get('qdrant_db_path') or '.') / 'work_shifts.db').is_file():
         required.add('work_shifts_db')
+    missing_state = required.difference(entry.get('name') for entry in state_files)
     complete = (
         int(manifest.get("version") or 0) >= 1
         and int(manifest.get("object_count") or 0) == len(objects)
-        and required.issubset({entry.get('name') for entry in state_files})
+        and not missing_state
     )
     history_complete = False
     drill_ok = False
@@ -95,6 +101,7 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict
         "max_age_hours": max_age_hours,
         "manifest_ok": True,
         "complete": complete,
+        "missing_state": sorted(missing_state),
         "history_complete": history_complete,
         "restore_drill_ok": drill_ok,
         "restore_drill_completed_at": drill_completed_at,

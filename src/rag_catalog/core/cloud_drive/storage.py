@@ -162,13 +162,16 @@ class S3StorageAdapter:
             return False
 
     def list_keys(self) -> set[str]:
-        result: set[str] = set()
+        return set(self.snapshot_sizes())
+
+    def snapshot_sizes(self) -> dict[str, int]:
+        result: dict[str, int] = {}
         paginator = self._client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=self.bucket):
             for obj in page.get("Contents", []):
                 key = str(obj.get("Key") or "")
                 if key and not key.startswith("."):
-                    result.add(key)
+                    result[key] = int(obj.get("Size", 0))
         return result
 
     def move(self, old_storage_key: str, new_storage_key: str) -> None:

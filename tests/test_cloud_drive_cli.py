@@ -256,8 +256,9 @@ def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: P
             self.buckets[self.bucket].pop(key, None)
 
         def ensure_container(self) -> dict:
+            created = self.bucket not in self.buckets
             self.buckets.setdefault(self.bucket, {})
-            return {'ok': True}
+            return {'ok': True, 'created': created}
 
         def delete_bucket(self, *, Bucket: str) -> None:
             assert not self.buckets.get(Bucket)
@@ -274,9 +275,16 @@ def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: P
     with sqlite3.connect(state_dir / 'work_shifts.db') as shifts:
         shifts.execute('CREATE TABLE shifts(id INTEGER PRIMARY KEY)')
     shifts.close()
+    for suffix in ('.shared.sqlite3', '.diagnostics.sqlite3'):
+        conn = sqlite3.connect(str(db_path) + suffix)
+        conn.execute("CREATE TABLE state(id INTEGER PRIMARY KEY)")
+        conn.close()
+    config['cloud_drive_shared_folders'] = [{'path': 'Shared'}]
 
     assert cloud_drive.main(['provider-backup', '--output-dir', str(snapshot), '--workers', '2']) == 0
     assert (snapshot / 'state/work_shifts_db.db').is_file()
+    assert (snapshot / 'state/shared_db.sqlite3').is_file()
+    assert (snapshot / 'state/diagnostics_db.sqlite3').is_file()
     assert cloud_drive.main(['preflight', '--backup-dir', str(tmp_path)]) == 2
     assert cloud_drive.main(['provider-verify', str(snapshot)]) == 0
     assert (snapshot / 'provider-verify.json').is_file()
@@ -303,6 +311,76 @@ def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: P
     cfg = {**config, 'cloud_drive_backup_dir': str(tmp_path)}
     assert cloud_drive_backup_freshness(cfg)['status'] == 'history_incomplete'
     assert not cloud_drive_backup_freshness({**cfg, 'cloud_drive_bucket': 'other'})['ok']
+
+
+def test_provider_cycle_reuses_only_verified_content_and_keeps_source(tmp_path, monkeypatch):
+    registry = CloudDriveRegistryDB(str(tmp_path / 'registry.db'))
+    registry.ensure_root_folder(root_name='root')
+    cfg = dict(cloud_drive_db_path=str(tmp_path / 'registry.db'), cloud_drive_storage='s3',
+               cloud_drive_bucket='source', cloud_drive_s3_endpoint='http://local.invalid',
+               cloud_drive_backup_dir=str(tmp_path), qdrant_db_path=str(tmp_path))
+    payload = b'unchanged'
+    checksum = hashlib.sha256(payload).hexdigest()
+    key = cloud_drive.CloudDriveService._immutable_storage_key(checksum=checksum, filename='test.txt')
+    buckets = {'source': {key: payload, 'mutable': b'old'}}
+    downloads = []
+
+    class Storage:
+        def __init__(self, cfg):
+            self.bucket = cfg['cloud_drive_bucket']
+            self._client = self
+
+        def snapshot_sizes(self):
+            return {k: len(v) for k, v in buckets[self.bucket].items()}
+
+        def list_keys(self):
+            return set(buckets[self.bucket])
+
+        def download_file(self, k, target):
+            if self.bucket == 'source':
+                downloads.append(k)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(buckets[self.bucket][k])
+
+        def ensure_container(self):
+            assert self.bucket not in buckets
+            buckets[self.bucket] = {}
+            return {'created': True}
+
+        def put_file(self, source, k):
+            buckets[self.bucket][k] = source.read_bytes()
+
+        def delete(self, k):
+            assert self.bucket != 'source'
+            del buckets[self.bucket][k]
+
+        def delete_bucket(self, *, Bucket):
+            assert not buckets[Bucket]
+            del buckets[Bucket]
+
+    monkeypatch.setattr(cloud_drive, 'load_config', lambda: cfg)
+    monkeypatch.setattr(cloud_drive, 'S3StorageAdapter', Storage)
+    monkeypatch.setattr(cloud_drive, 'resolve_storage_adapter', Storage)
+    monkeypatch.setattr(cloud_drive.shutil, 'disk_usage', lambda path: SimpleNamespace(free=2 * 1024**3))
+    with pytest.raises(SystemExit, match='недостаточно места'):
+        cloud_drive.main(['provider-cycle'])
+    assert not downloads
+    initial = tmp_path / 's3-provider-0000'
+    cloud_drive.main(['provider-backup', '--output-dir', str(initial)])
+    assert not cloud_drive._verified_base(cfg, tmp_path)
+    cloud_drive.main(['provider-verify', str(initial)])
+    cloud_drive.main(['provider-restore-drill', str(initial)])
+    assert not cloud_drive._verified_base({**cfg, 'cloud_drive_bucket': 'other'}, tmp_path)
+    downloads.clear()
+    buckets['source']['mutable'] = b'new'
+    assert cloud_drive.main(['provider-cycle', '--reserve-gib', '1']) == 0
+    latest = Path(cloud_drive_backup_freshness(cfg)['latest_path'])
+    assert latest != initial
+    assert downloads == ['mutable']
+    assert (latest / 'objects' / key).samefile(initial / 'objects' / key)
+    assert (initial / 'objects/mutable').read_bytes() == b'old'
+    assert (latest / 'objects/mutable').read_bytes() == b'new'
+    assert set(buckets) == {'source'}
 
 
 def test_cloud_drive_cli_provider_reconcile_repairs_keys_and_soft_deletes_stale_rows(

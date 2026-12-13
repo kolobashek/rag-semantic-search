@@ -86,6 +86,10 @@ def _build_parser() -> argparse.ArgumentParser:
     provider_backup_cmd = sub.add_parser('provider-backup', help='Create a full S3/MinIO object and SQLite snapshot')
     provider_backup_cmd.add_argument('--output-dir', default='', help='Snapshot directory')
     provider_backup_cmd.add_argument('--workers', type=int, default=8, help='Parallel object downloads')
+    cycle = sub.add_parser('provider-cycle', help='Create, verify and sample-restore a new snapshot without pruning')
+    cycle.add_argument('--workers', type=int, default=1)
+    cycle.add_argument('--reserve-gib', type=int, default=100, help='Minimum free disk space to preserve')
+    cycle.add_argument('--sample-size', type=int, default=25)
     provider_verify_cmd = sub.add_parser('provider-verify', help='Verify a provider snapshot and all object hashes')
     provider_verify_cmd.add_argument('snapshot', help='Provider snapshot directory')
     provider_verify_cmd.add_argument('--workers', type=int, default=8, help='Parallel hash workers')
@@ -229,8 +233,11 @@ def _import_source_run(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
 def _configured_state_files(cfg: Dict[str, Any]) -> Dict[str, Path]:
     base = Path(str(cfg.get('qdrant_db_path') or '.')).resolve()
     shifts = cfg.get('work_shifts_db_path')
+    registry = Path(str(cfg.get('cloud_drive_db_path') or base / 'cloud_drive.db')).resolve()
     candidates = {
-        'cloud_drive_db': Path(str(cfg.get('cloud_drive_db_path') or base / 'cloud_drive.db')).resolve(),
+        'cloud_drive_db': registry,
+        'shared_db': Path(str(registry) + '.shared.sqlite3'),
+        'diagnostics_db': Path(str(registry) + '.diagnostics.sqlite3'),
         'users_db': Path(str(cfg.get('users_db_path') or cfg.get('user_db_path') or base / 'rag_users.db')).resolve(),
         'telemetry_db': Path(str(cfg.get('telemetry_db_path') or base / 'rag_telemetry.db')).resolve(),
         'index_state_db': (base / 'index_state.db').resolve(),
@@ -605,7 +612,67 @@ def _snapshot_provider_state(cfg: dict, name: str, source: Path, target: Path) -
         _snapshot_sqlite(source, target)
 
 
-def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
+def _verified_base(cfg: dict, directory: Path) -> dict[str, tuple[Path, int, str]]:
+    """Reuse only content-addressed objects from a matching, previously tested snapshot."""
+    for candidate in sorted(directory.glob('s3-provider-*'), reverse=True):
+        if not candidate.is_dir() or candidate.resolve().parent != directory or '.partial-' in candidate.name:
+            continue
+        try:
+            proof = json.loads((candidate / 'restore-drill.json').read_text(encoding='utf-8'))
+            if not isinstance(proof, dict) or proof.get('ok') is not True or not proof.get('round_trip_objects_checked'):
+                continue
+            raw = (candidate / 'manifest.json').read_bytes()
+            if hashlib.sha256(raw).hexdigest() != proof.get('manifest_sha256'):
+                continue
+            manifest = json.loads(raw)
+            if (manifest['kind'] != 'rag-catalog-s3-provider-backup'
+                    or manifest['bucket'] != cfg.get('cloud_drive_bucket')
+                    or manifest['endpoint'] != cfg.get('cloud_drive_s3_endpoint')
+                    or proof.get('objects_verified') != len(manifest['objects'])):
+                continue
+            reusable = {}
+            for entry in manifest['objects']:
+                key, checksum = entry['storage_key'], entry['sha256']
+                if len(checksum) != 64 or not all(c in '0123456789abcdef' for c in checksum):
+                    continue
+                relative = _safe_object_relative_path(key)
+                if key != CloudDriveService._immutable_storage_key(checksum=checksum, filename=relative.name):
+                    continue
+                reusable[key] = (candidate / 'objects' / relative, int(entry['size_bytes']), checksum)
+            return reusable
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            continue
+    return {}
+
+
+def _provider_cycle(cfg: dict, args: argparse.Namespace) -> int:
+    from filelock import FileLock, Timeout
+
+    root = str(cfg.get('cloud_drive_backup_dir') or '').strip()
+    if not root or not Path(root).is_absolute() or not Path(root).is_dir():
+        raise SystemExit('Нужен существующий защищённый каталог cloud_drive_backup_dir с абсолютным путём.')
+    directory = Path(root).resolve()
+    if args.reserve_gib < 1:
+        raise SystemExit('Резерв свободного места должен быть положительным.')
+    try:
+        with FileLock(str(directory / '.provider-cycle.lock'), timeout=0):
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+            snapshot = directory / f's3-provider-{stamp}'
+            options = argparse.Namespace(output_dir=str(snapshot), snapshot=str(snapshot),
+                                         workers=max(1, args.workers), sample_size=args.sample_size)
+            _provider_backup(cfg, options, reuse=_verified_base(cfg, directory), reserve=args.reserve_gib * 1024**3)
+            _provider_verify(options)
+            _provider_restore_drill(cfg, options)
+            health = cloud_drive_backup_freshness(cfg)
+            if health.get('latest_path') != str(snapshot) or not health.get('ok'):
+                print('Проверка готовности: ' + str(health.get('status')), file=sys.stderr)
+                return 2
+            return 0
+    except Timeout as exc:
+        raise SystemExit('Уже выполняется цикл резервирования.') from exc
+
+
+def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse=None, reserve: int = 0) -> int:
     storage = resolve_storage_adapter(cfg)
     if not isinstance(storage, S3StorageAdapter):
         raise SystemExit('provider-backup предназначен для S3/MinIO storage.')
@@ -623,9 +690,21 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
     state_files = _configured_state_files(cfg)
     if 'cloud_drive_db' not in state_files:
         raise SystemExit('Provider backup: не найден реестр облака.')
+    if cfg.get('cloud_drive_shared_folders') and 'shared_db' not in state_files:
+        raise SystemExit('Provider backup: не найден журнал общих папок.')
     for key in ('users_db', 'work_shifts_db'):
         if cfg.get(key + '_path') and key not in state_files:
             raise SystemExit(f'Provider backup: не найдена настроенная база {key}.')
+    reusable = reuse or {}
+    sizes = None
+    if reserve:
+        sizes = storage.snapshot_sizes()
+        if not sizes:
+            raise SystemExit('Пустой список объектов: резервирование отменено.')
+        required = sum(path.stat().st_size for path in state_files.values()) + len(sizes) * 8192
+        required += sum(size for key, size in sizes.items() if key not in reusable or reusable[key][1] != size)
+        if shutil.disk_usage(output.parent).free < reserve + required:
+            raise SystemExit('Резервирование отложено: недостаточно места с учётом резерва.')
     started_at = datetime.now().astimezone().isoformat(timespec='seconds')
 
     with tempfile.TemporaryDirectory(prefix=f'{output.name}.partial-', dir=output.parent) as temp_value:
@@ -665,12 +744,22 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
             entry['original_path'] = str(source)
             state_entries.append(entry)
 
-        keys = sorted(storage.list_keys())
+        keys = sorted(sizes if sizes is not None else storage.list_keys())
 
         def download_object(storage_key: str) -> Dict[str, Any]:
             relative = _safe_object_relative_path(storage_key)
             target = object_dir / relative
+            previous = reusable.get(storage_key)
+            if previous and sizes is not None and previous[1] == sizes[storage_key]:
+                source, size, checksum = previous
+                if source.is_file() and source.resolve().is_relative_to(output.parent) and source.stat().st_size == size:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.hardlink_to(source)
+                    return {'storage_key': storage_key, 'relative_path': relative.as_posix(),
+                            'size_bytes': size, 'sha256': checksum, 'linked': True}
             # A single streaming GET avoids a HEAD and transfer manager per small object.
+            if reserve and shutil.disk_usage(output.parent).free < reserve + sizes[storage_key]:
+                raise RuntimeError('Недостаточно места для нового объекта.')
             if hasattr(storage, 'download_snapshot_object'):
                 checksum = storage.download_snapshot_object(storage_key, target)
             else:
@@ -711,6 +800,7 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace) -> int:
             'skipped_state_files': skipped_state_files,
             'objects': object_entries,
             'object_count': len(object_entries),
+            'linked_count': sum(bool(item.get('linked')) for item in object_entries),
             'total_object_bytes': sum(int(entry['size_bytes']) for entry in object_entries),
         }
         (snapshot / 'config.snapshot.json').write_text(
@@ -780,7 +870,7 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
             raise SystemExit(f'Provider state file отсутствует или имеет неверный размер: {target}')
         if _sha256_file(target) != str(entry.get('sha256') or ''):
             raise SystemExit(f'Provider state SHA-256 не совпадает: {target}')
-        with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
             integrity = str(conn.execute('PRAGMA integrity_check').fetchone()[0])
         if integrity.lower() != 'ok':
             raise SystemExit(f'Provider state SQLite integrity failed: {target}: {integrity}')
@@ -811,7 +901,8 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
     checked_bytes = 0
     worker_count = max(1, min(int(workers or 8), 32))
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix='provider-verify') as executor:
-        for storage_key, size_bytes in executor.map(verify_object, object_entries):
+        batches = (object_entries[i:i + 500] for i in range(0, len(object_entries), 500))
+        for storage_key, size_bytes in (result for batch in batches for result in executor.map(verify_object, batch)):
             checked_objects += 1
             checked_bytes += size_bytes
             if checked_objects % 2000 == 0 or checked_objects == len(object_entries):
@@ -1010,8 +1101,12 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
     storage = resolve_storage_adapter(drill_cfg)
     if not isinstance(storage, S3StorageAdapter):
         raise SystemExit('provider-restore-drill предназначен для S3/MinIO storage.')
-    storage.ensure_container()
+    if storage.bucket != drill_bucket or storage.bucket == base_bucket:
+        raise SystemExit('Для проверки требуется отдельное хранилище.')
+    if storage.ensure_container().get('created') is not True:
+        raise SystemExit('Не удалось создать отдельное хранилище для проверки.')
     checked = 0
+    written = []
     try:
         with tempfile.TemporaryDirectory(prefix='rag-provider-drill-') as temp_value:
             temp_dir = Path(temp_value)
@@ -1019,14 +1114,15 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
                 storage_key = str(entry.get('storage_key') or '')
                 source = snapshot / 'objects' / _safe_object_relative_path(storage_key)
                 storage.put_file(source, storage_key)
+                written.append(storage_key)
                 restored = temp_dir / _safe_object_relative_path(storage_key)
                 storage.download_file(storage_key, restored)
                 if _sha256_file(restored) != str(entry.get('sha256') or ''):
                     raise RuntimeError(f'Restore round-trip SHA-256 не совпадает: {storage_key}')
                 checked += 1
     finally:
-        for entry in sample:
-            storage.delete(str(entry.get('storage_key') or ''))
+        for storage_key in written:
+            storage.delete(storage_key)
         storage._client.delete_bucket(Bucket=drill_bucket)
     artifact = {
         'ok': True,
@@ -1084,6 +1180,8 @@ def main(argv: list[str] | None = None) -> int:
         return _preflight_cloud(cfg, args)
     if args.command == 'provider-backup':
         return _provider_backup(cfg, args)
+    if args.command == 'provider-cycle':
+        return _provider_cycle(cfg, args)
     if args.command == 'provider-verify':
         return _provider_verify(args)
     if args.command == 'provider-reconcile':
