@@ -2227,6 +2227,56 @@ def test_view_file_enforces_registry_acl_for_catalog_sources(monkeypatch, tmp_pa
     assert denied.value.status_code == 403
 
 
+def test_nested_share_discoverable_without_parent_or_foreign_trash(tmp_path):
+    from scripts.pilot_ui_smoke import _prepare_contour
+
+    demo = _prepare_contour(tmp_path, qdrant_url='')
+    cfg, service = demo['config'], demo['cloud_drive_service']
+    user = {'username': 'pilot-smoke-user', 'role': 'user'}
+    own = 'Users/pilot-smoke-user'
+    assert [row['path'] for row in ui_helpers._cd_direct_shares(cfg, user, service)] == [own]
+    assert ui_helpers._cd_direct_shares(cfg, {**user, 'username': 'other'}, service) == []
+    assert ui_helpers._cd_list_children(service, '', cfg=cfg, user=user, folders_only=True) == ([], [])
+    personal = own + '/Личный документ.txt'
+    service.delete_node(personal)
+    service.delete_node('Договор поставки.txt')
+    for settings in (cfg, {}):
+        visible = ui_helpers._cd_visible_trash(settings, user, service, limit=1)
+        assert [row['path'] for row in visible] == [personal]
+        assert not ui_helpers._cd_registry_acl_filter(settings, user, visible, service=service, required_level='editor')
+    service.grant_path_permission(subject_type='user', subject_id=user['username'],
+                                  path='Users', access_level='viewer')
+    assert not ui_helpers._cd_direct_shares({}, user, service)
+    assert ui_helpers._cd_direct_shares(cfg, user, service)
+
+
+def test_browser_upload_modern_event_checks_access_again_before_commit(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from types import SimpleNamespace
+    from rag_catalog.ui import explorer_view
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    async def save(target):
+        target.write_bytes(b'new')
+
+    monkeypatch.setattr(explorer_view.run, 'io_bound', inline)
+    writes = []
+    service = SimpleNamespace(registry=SimpleNamespace(get_file_by_path=lambda _: None),
+                              upload_file=lambda **kw: writes.append(Path(kw['source_path']).read_bytes()))
+    event = SimpleNamespace(file=SimpleNamespace(name='sample.txt', save=save))
+    for permissions in ([False], [True, False]):
+        with pytest.raises(PermissionError):
+            asyncio.run(explorer_view._store_explorer_upload(event, 'own', service, lambda *_: permissions.pop(0), 5))
+    with pytest.raises(ValueError):
+        asyncio.run(explorer_view._store_explorer_upload(event, 'own', service, lambda *_: True, 2))
+    assert not writes
+    assert asyncio.run(explorer_view._store_explorer_upload(event, 'own', service, lambda *_: True, 5)) == 'sample.txt'
+    assert writes == [b'new']
+
+
 def test_registry_acl_helper_fails_closed_on_registry_error() -> None:
     class BrokenService:
         def user_can_access(self, **_kwargs):

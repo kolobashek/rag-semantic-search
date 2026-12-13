@@ -1598,7 +1598,7 @@ class CloudDriveService:
             }
         raise RuntimeError(f'Удалённый узел не найден: {path}')
 
-    def list_trash(self, *, limit: int = 200) -> dict:
+    def list_trash(self, *, limit: int | None = 200) -> dict:
         items = self.registry.list_deleted_nodes(limit=limit)
         if self.shared_folders:
             items = [item for item in items if not self.shared_folders.is_expired(

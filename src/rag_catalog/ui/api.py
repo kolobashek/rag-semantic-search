@@ -46,7 +46,7 @@ from rag_catalog.integrations.max_webhook import register_max_webhook
 from . import helpers as _helpers
 from .account_activation import register_activation_routes
 from .cloud_download import storage_download_response
-from .helpers import _cd_registry_acl_allows, _cd_registry_acl_filter, _resolve_catalog_file
+from .helpers import _cd_registry_acl_allows, _cd_registry_acl_filter, _cd_visible_trash, _cloud_drive_max_upload_bytes, _resolve_catalog_file
 from .loop_health import register_loop_watchdog
 from .state import _users_db_path
 from .system import _read_cloud_bootstrap_status, _recover_cloud_drive_jobs, _safe_int, _telemetry_db_path
@@ -55,14 +55,6 @@ from .telegram_login import register_telegram_login_route
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 register_loop_watchdog(app)
 _RFC2047_FILENAME_PATTERN = re.compile(r"=\?[^?\s]+\?[bBqQ]\?[^?]*\?=")
-
-
-def _cloud_drive_max_upload_bytes(cfg: Dict[str, Any]) -> int:
-    try:
-        max_mb = int(cfg.get("cloud_drive_max_upload_mb") or 512)
-    except (TypeError, ValueError):
-        max_mb = 512
-    return max(1, min(max_mb, 102_400)) * 1024 * 1024
 
 
 def _write_bounded_upload(file: UploadFile, target: Any, *, max_bytes: int) -> int:
@@ -2693,12 +2685,7 @@ def api_cloud_drive_trash(limit: int = 200, authorization: AuthHeader = "") -> D
     cfg = load_config()
     user = _require_cloud_drive_api_user(cfg, authorization=authorization)
     service = CloudDriveService.from_config(cfg)
-    result = service.list_trash(limit=limit)
-    items = [
-        item
-        for item in result.get("items", [])
-        if _cloud_drive_path_allowed(cfg, user, str(item.get("path") or ""), service=service)
-    ]
+    items = _cd_visible_trash(cfg, user, service, limit=limit)
     payload = {"items": items, "count": len(items)}
     _audit_cloud_drive_api_event(cfg, user, "trash", details={"count": len(items)})
     return payload

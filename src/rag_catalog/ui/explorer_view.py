@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import json
+import tempfile
 import time
 import zipfile
 from datetime import datetime
@@ -28,6 +29,11 @@ from .helpers import (
     _cd_file_size,
     _cd_get_service,
     _cd_list_children,
+    _cd_direct_shares,
+    _cd_registry_acl_allows,
+    _cd_registry_acl_filter,
+    _cd_visible_trash,
+    _cloud_drive_max_upload_bytes,
     _file_badge_html,
     _file_icon_svg,
     _file_rows,
@@ -51,6 +57,35 @@ from .state import (
 _EXPLORER_PAGE_SIZE = 40
 _TREE_CHILD_LIMIT = 24
 _CLOUD_FILES_DOWNLOAD_URL = "/api/cloud-drive/sync/client-download?format=cloud-files-exe&v=0.6.18"
+
+
+async def _store_explorer_upload(event, parent, service, can_edit, max_bytes):
+    upload = getattr(event, 'file', None) or event
+    name = str(getattr(upload, 'name', '') or '').strip()
+    if not name or name in {'.', '..'} or any(c in name for c in '/\\:\x00'):
+        raise ValueError('Недопустимое имя файла.')
+    target = f'{parent}/{name}' if parent else name
+
+    def authorize():
+        existing = service.registry.get_file_by_path(target)
+        if not can_edit(target if existing else parent, 'editor'):
+            raise PermissionError('Нет прав на загрузку в эту папку.')
+
+    authorize()
+    with tempfile.TemporaryDirectory(prefix='rag-web-upload-') as folder:
+        local = Path(folder) / ('upload' + Path(name).suffix)
+        if hasattr(upload, 'save'):
+            await upload.save(local)
+        else:
+            import shutil
+            with local.open('wb') as stream:
+                await run.io_bound(shutil.copyfileobj, upload.content, stream)
+        if local.stat().st_size > max_bytes:
+            raise ValueError('Превышен допустимый размер файла.')
+        authorize()
+        await run.io_bound(service.upload_file, parent_path=parent, filename=name,
+                           source_path=str(local), mime_type=str(getattr(upload, 'content_type', '') or ''))
+    return name
 
 
 def _cloud_drive_internal_share_links(
@@ -285,21 +320,18 @@ def render_explorer_screen(
 
         try:
             fresh_user = _get_auth_db(page_state).get_user(username=_username(page_state))
-            if fresh_user is not None:
-                page_state.current_user = fresh_user
+            if not fresh_user or fresh_user.get("status") != "active":
+                ui.label("Доступ к кабинету изменён. Войдите заново.").classes("text-negative")
+                return
+            page_state.current_user = fresh_user
         except Exception:
-            if page_state.current_user is not None:
-                page_state.current_user["group_ids"] = []
-                page_state.current_user["groups"] = []
+            ui.label("Не удалось проверить доступ. Повторите загрузку.").classes("text-negative")
+            ui.button("Повторить", icon="refresh", on_click=render_fn)
+            return
 
         def _cd_can(path: str, level: str = "viewer") -> bool:
-            return svc.user_can_access(
-                username=_username(page_state),
-                role=str((page_state.current_user or {}).get("role") or ""),
-                groups=[str(group_id) for group_id in ((page_state.current_user or {}).get("group_ids") or [])],
-                path=path,
-                required_level=level,
-            )
+            return _cd_registry_acl_allows(page_state.cfg, page_state.current_user, path,
+                                           service=svc, required_level=level)
 
         def _cd_open_folder(cd_path: str) -> None:
             page_state.explorer_cd_path = cd_path
@@ -322,7 +354,8 @@ def render_explorer_screen(
                     open_paths = set(page_state.explorer_tree_open) | ancestor_paths | {root_folder.path}
 
                     def _dialog_node(folder: CloudDriveFolder, depth: int) -> None:
-                        children = svc.registry.list_child_folders(folder.id)
+                        children, _ = _cd_list_children(svc, folder.path, cfg=page_state.cfg,
+                                                       user=page_state.current_user, folders_only=True)
                         is_current = folder.path == cd_path or (not cd_path and folder.is_root)
                         label = "Корень" if folder.is_root else folder.name
                         with ui.row().classes("rag-tree-row" + (" active" if is_current else "")).style(f"padding-left:{depth * 12}px"):
@@ -389,43 +422,24 @@ def render_explorer_screen(
             """File-picker dialog that uploads files to the current Cloud Drive folder."""
             with ui.dialog() as dlg, ui.card().classes("p-4 gap-3 w-96"):
                 ui.label("Загрузить файлы").classes("text-lg font-semibold")
-                parent_label = page_state.explorer_cd_path or "/"
-                ui.label(f"В папку: {parent_label}").classes("rag-path text-xs")
-                upload_results: list[dict] = []
+                parent = page_state.explorer_cd_path or ""
+                ui.label(f"В папку: {parent or '/'}").classes("rag-path text-xs")
+                max_bytes = _cloud_drive_max_upload_bytes(page_state.cfg)
 
                 async def _handle_upload(e: Any) -> None:
-                    if not _cd_can(page_state.explorer_cd_path or "", "editor"):
-                        ui.notify("Нет прав на загрузку в эту папку.", type="negative")
-                        return
-                    filename = str(getattr(e, "name", "") or "").strip()
-                    content = getattr(e, "content", None)
-                    if not filename or content is None:
-                        return
-                    import tempfile  # noqa: PLC0415
-                    suffix = Path(filename).suffix
                     try:
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                            tmp.write(content.read())
-                            tmp_path = tmp.name
-                        await run.io_bound(
-                            svc.upload_file,
-                            parent_path=page_state.explorer_cd_path or "",
-                            filename=filename,
-                            source_path=tmp_path,
-                            mime_type="",
-                        )
-                        Path(tmp_path).unlink(missing_ok=True)
-                        upload_results.append({"name": filename, "ok": True})
-                        _log_app_event(
-                            page_state, "cd_explorer", "upload_file",
-                            details={"parent": page_state.explorer_cd_path, "name": filename},
-                        )
+                        filename = await _store_explorer_upload(e, parent, svc, _cd_can, max_bytes)
+                        _log_app_event(page_state, "cd_explorer", "upload_file",
+                                       details={"parent": parent, "name": filename})
                         ui.notify(f"Файл «{filename}» загружен.", type="positive")
-                    except Exception as exc:
-                        upload_results.append({"name": filename, "ok": False, "err": str(exc)})
-                        ui.notify(f"Ошибка загрузки «{filename}»: {exc}", type="negative")
+                    except (ValueError, PermissionError) as exc:
+                        ui.notify(str(exc), type="negative")
+                    except Exception:
+                        ui.notify("Файл не загружен. Проверьте соединение и повторите.", type="negative")
 
                 ui.upload(
+                    max_file_size=max_bytes,
+                    on_rejected=lambda: ui.notify("Превышен допустимый размер файла.", type="warning"),
                     multiple=True,
                     on_upload=_handle_upload,
                     auto_upload=True,
@@ -850,9 +864,11 @@ def render_explorer_screen(
             name = _cd_unique_name(dest_parent_path, preferred_name or folder.name, is_folder=True)
             created = svc.create_folder(parent_path=dest_parent_path, name=name)
             new_path = str(created.get("path") or "").strip("/")
-            for child_file in svc.registry.list_files_in_folder(folder.id):
+            folders, files = _cd_list_children(svc, folder.path, cfg=page_state.cfg,
+                                               user=page_state.current_user, raise_on_error=True)
+            for child_file in files:
                 _cd_copy_file_to_parent(child_file, new_path, preferred_name=child_file.name)
-            for child_folder in svc.registry.list_child_folders(folder.id):
+            for child_folder in folders:
                 _cd_copy_folder_to_parent(child_folder, new_path, preferred_name=child_folder.name)
             saved = svc.registry.get_folder_by_path(new_path)
             if saved is None:
@@ -888,6 +904,14 @@ def render_explorer_screen(
                 return
             dest = page_state.explorer_cd_path or ""
             mode = str(clipboard.get("mode") or "copy")
+            if not _cd_can(dest, "editor") or not all(
+                _cd_can(path, "editor" if mode == "cut" else "viewer") for path in paths
+            ):
+                ui.notify("Проверьте доступ к источнику и папке назначения.", type="negative")
+                return
+            if any(dest == path or dest.startswith(path + "/") for path in paths):
+                ui.notify("Нельзя вставить папку в саму себя.", type="warning")
+                return
             try:
                 if mode == "cut":
                     for source_path in paths:
@@ -1333,14 +1357,25 @@ def render_explorer_screen(
         _is_trash_view = cd_path == "__trash__"
         if _is_trash_view:
             cd_path = ""  # don't pass __trash__ to backend helpers
-        child_folders, child_files = _cd_list_children(
-            svc,
-            cd_path,
-            cfg=page_state.cfg,
-            user=page_state.current_user,
-        )
-        breadcrumbs = _cd_breadcrumb_chain(svc, cd_path)
-        root_folder = svc.registry.get_root_folder()
+        if cd_path and not _cd_can(cd_path):
+            ui.label("Папка недоступна для этой учётной записи.").classes("text-negative")
+            ui.button("В корень", icon="home", on_click=lambda: _cd_open_folder(""))
+            return
+        can_write = not _is_trash_view and _cd_can(cd_path, "editor")
+        try:
+            child_folders, child_files = _cd_list_children(
+                svc, cd_path, cfg=page_state.cfg, user=page_state.current_user, raise_on_error=True,
+            )
+            direct_shares = (_cd_direct_shares(page_state.cfg, page_state.current_user, svc)
+                             if not cd_path and not _is_trash_view else [])
+            breadcrumbs = [item for item in _cd_breadcrumb_chain(svc, cd_path)
+                           if item.is_root or item.path == cd_path or _cd_can(item.path)]
+            root_folder = svc.registry.get_root_folder()
+        except Exception:
+            ui.label("Не удалось загрузить список файлов.").classes("text-negative")
+            ui.button("Повторить", icon="refresh", on_click=render_fn)
+            ui.button("В корень", icon="home", on_click=lambda: _cd_open_folder(""))
+            return
 
         def _render_cd_header_breadcrumbs() -> None:
             if page_state.header_breadcrumbs is None:
@@ -1586,9 +1621,13 @@ def render_explorer_screen(
                     on_click=cloud_files_install_dialog.open,
                     color=None,
                 ).props("outline dense no-caps").tooltip("Скачать Облако для Windows")
-                ui.button("Загрузить", icon="upload", on_click=_cd_upload_dialog, color=None).props("outline dense no-caps")
-                ui.button("Создать", icon="add", on_click=_cd_create_picker_dialog, color=None).props("flat dense no-caps")
-                if dict(getattr(page_state, "explorer_clipboard", {}) or {}).get("scope") == "cd":
+                if can_write:
+                    ui.button("Загрузить", icon="upload", on_click=_cd_upload_dialog, color=None).props("outline dense no-caps")
+                    ui.button("Создать", icon="add", on_click=_cd_create_picker_dialog, color=None).props("flat dense no-caps")
+                elif not cd_path and not _is_trash_view:
+                    ui.button("Новая папка", icon="create_new_folder", on_click=lambda: _cd_create_dialog("folder"),
+                              color=None).props("flat dense no-caps")
+                if can_write and dict(getattr(page_state, "explorer_clipboard", {}) or {}).get("scope") == "cd":
                     ui.button("Вставить", icon="content_paste", on_click=_cd_paste_clipboard, color=None).props("outline dense no-caps")
                 ui.separator().props("vertical")
                 ui.button(f"тип: {page_state.explorer_ext.lower()}", color=None).props("flat dense no-caps").classes("rag-filter-top-action")
@@ -1754,12 +1793,6 @@ def render_explorer_screen(
             ).classes("rag-meta text-xs font-medium")
             current_folder_size_labels.append(current_size_label)
             ui.separator()
-            ui.label("Действия").classes("font-semibold text-sm")
-            ui.button("Создать", icon="add", on_click=_cd_create_picker_dialog, color=None).props("flat dense no-caps align=left").classes("w-full")
-            ui.button(
-                "Загрузить файлы", icon="upload_file",
-                on_click=_cd_upload_dialog, color=None,
-            ).props("flat dense no-caps align=left").classes("w-full")
             if cd_path:
                 ui.button(
                     "Найти в этой папке", icon="search",
@@ -1792,10 +1825,12 @@ def render_explorer_screen(
                     ui.button("В корень", icon="arrow_back", on_click=lambda: _cd_open_folder("")).props("flat dense no-caps")
                     ui.button(icon="refresh", on_click=render_fn, color=None).props("flat round dense").tooltip("Обновить")
                 try:
-                    trash_result = svc.list_trash(limit=250)
-                    trash_items = list(trash_result.get("items") or [])
-                except Exception as exc:
-                    ui.label(f"Не удалось прочитать корзину: {exc}").classes("text-negative rag-card p-3")
+                    trash_items = _cd_visible_trash(page_state.cfg, page_state.current_user, svc, limit=250)
+                    editable = _cd_registry_acl_filter(page_state.cfg, page_state.current_user, trash_items,
+                                                       service=svc, required_level="editor")
+                    restorable = {item['path'] for item in editable}
+                except Exception:
+                    ui.label("Не удалось прочитать корзину.").classes("text-negative rag-card p-3")
                     return
                 if not trash_items:
                     with ui.column().classes("w-full items-center justify-center py-12 gap-3"):
@@ -1822,13 +1857,35 @@ def render_explorer_screen(
                                 ui.label(f"Удалено: {deleted_at[:19].replace('T', ' ') if deleted_at else 'неизвестно'}").classes("rag-meta text-xs")
                             if not is_folder:
                                 ui.label(_cd_file_size(int(item.get("size_bytes") or 0))).classes("rag-meta text-xs")
-                            ui.button(
-                                "Восстановить",
-                                icon="restore_from_trash",
-                                on_click=lambda p=path: _cd_restore_node(p),
-                                color=None,
-                            ).props("outline dense no-caps")
+                            if path in restorable:
+                                ui.button(
+                                    "Восстановить",
+                                    icon="restore_from_trash",
+                                    on_click=lambda p=path: _cd_restore_node(p),
+                                    color=None,
+                                ).props("outline dense no-caps")
                 return
+
+            if direct_shares:
+                ui.label("Доступно мне").classes("font-semibold")
+
+                def open_share(item):
+                    if not _cd_can(item['path']):
+                        ui.notify("Доступ изменился. Обновите список.", type="warning")
+                    elif item['node_type'] == 'folder':
+                        _cd_open_folder(item['path'])
+                    else:
+                        node = svc.registry.get_file_by_path(item['path'])
+                        if node and node.id == item['id']:
+                            _cd_open_file(node)
+                        else:
+                            ui.notify("Файл перемещён. Обновите список.", type="warning")
+
+                with ui.row().classes("w-full gap-1"):
+                    for share in direct_shares:
+                        icon = "folder_shared" if share["node_type"] == "folder" else "description"
+                        ui.button(share["name"], icon=icon, on_click=lambda item=share: open_share(item),
+                                  color=None).props("outline dense no-caps")
 
             # Entry stats bar
             stats_classes = "rag-cd-entry-stats w-full items-center gap-2 px-1"
@@ -1849,12 +1906,10 @@ def render_explorer_screen(
             elif not child_folders and not child_files:
                 with ui.element("div").classes("cd-empty-state w-full"):
                     ui.icon("folder_open", size="32px").classes("opacity-20")
-                    ui.label("Папка пуста или элементы не соответствуют фильтру.").classes("text-center")
-                    ui.button(
-                        "Загрузить файлы", icon="upload_file",
-                        on_click=_cd_upload_dialog,
-                        color=None,
-                    ).props("outline dense").classes("mt-2")
+                    message = "По фильтру ничего не найдено." if name_q or ext_q else "Папка пуста."
+                    if direct_shares:
+                        message = "Других элементов в корне нет."
+                    ui.label(message).classes("text-center")
             else:
                 # ── Список view ────────────────────────────────────────────
                 if page_state.explorer_view == "Список":
@@ -2136,40 +2191,6 @@ def render_explorer_screen(
                             color=None,
                         ).props("flat dense no-caps").classes("rag-explorer-load-more")
                         ui.label(f"Показано {visible_entry_count} из {total_entries}").classes("rag-meta text-xs")
-
-                # ── Drop zone ─────────────────────────────────────────────────
-                with ui.element("div").classes("w-full mt-3"):
-                    async def _handle_drop_upload(e: "Any") -> None:
-                        filename = str(getattr(e, "name", "") or "").strip()
-                        content = getattr(e, "content", None)
-                        if not filename or content is None:
-                            return
-                        import tempfile as _tempfile
-                        _suffix = Path(filename).suffix
-                        with _tempfile.NamedTemporaryFile(delete=False, suffix=_suffix) as _tmp:
-                            _tmp.write(content.read())
-                            _tmp_path = _tmp.name
-                        try:
-                            await run.io_bound(
-                                svc.upload_file,
-                                parent_path=page_state.explorer_cd_path or "",
-                                filename=filename,
-                                source_path=_tmp_path,
-                                mime_type="",
-                            )
-                            ui.notify(f"Загружен: «{filename}»", type="positive")
-                            render_fn()
-                        except Exception as _exc:
-                            ui.notify(f"Ошибка загрузки «{filename}»: {_exc}", type="negative")
-                        finally:
-                            Path(_tmp_path).unlink(missing_ok=True)
-
-                    ui.upload(
-                        multiple=True,
-                        on_upload=_handle_drop_upload,
-                        auto_upload=True,
-                        label="Перетащите файлы сюда для загрузки",
-                    ).props("flat bordered").classes("w-full cd-drop-zone")
 
         badges.schedule(svc.registry.file_job_badges)
         if folder_size_ids and folder_sizes_need_refresh and not page_state.explorer_folder_size_loading:

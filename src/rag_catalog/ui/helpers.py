@@ -1159,6 +1159,7 @@ def _cd_list_children(
     cfg: Dict[str, Any] | None = None,
     user: Dict[str, Any] | None = None,
     folders_only: bool = False,
+    raise_on_error: bool = False,
 ) -> "tuple[list, list]":
     try:
         if cd_path:
@@ -1166,6 +1167,8 @@ def _cd_list_children(
         else:
             folder = service.registry.get_root_folder()
         if folder is None:
+            if raise_on_error:
+                raise FileNotFoundError('Папка не найдена')
             return [], []
         folders = service.registry.list_child_folders(folder.id)
         files = [] if folders_only else service.registry.list_files_in_folder(folder.id)
@@ -1212,6 +1215,8 @@ def _cd_list_children(
                 ]
         return folders, files
     except Exception:
+        if raise_on_error:
+            raise
         return [], []
 
 
@@ -1427,6 +1432,34 @@ def _cd_registry_acl_filter(
         return [item for item, node in zip(candidates, nodes) if decisions.get(node, False)]
     except Exception:
         return []
+
+
+def _cloud_drive_max_upload_bytes(cfg: Dict[str, Any]) -> int:
+    try:
+        max_mb = int(cfg.get("cloud_drive_max_upload_mb") or 512)
+    except (TypeError, ValueError):
+        max_mb = 512
+    return max(1, min(max_mb, 102_400)) * 1024 * 1024
+
+
+def _cd_visible_trash(cfg, user, service, *, limit=200):
+    rows = service.list_trash(limit=None)['items']
+    visible = _cd_registry_acl_filter(cfg, user, rows, service=service)
+    return visible[:max(1, min(int(limit or 200), 1000))]
+
+
+def _cd_direct_shares(cfg, user, service):
+    if not user or user.get('role') == 'admin':
+        return []
+    candidates = service.registry.nested_grant_candidates(
+        username=str(user.get('username') or ''), role=str(user.get('role') or ''),
+        groups=user.get('group_ids') or [],
+    )
+    allowed = _cd_registry_acl_filter(cfg, user, candidates, service=service)
+    parents = {item['path'].rsplit('/', 1)[0] for item in allowed}
+    visible = _cd_registry_acl_filter(cfg, user, [{'path': path} for path in parents], service=service)
+    reachable = {item['path'] for item in visible}
+    return [item for item in allowed if item['path'].rsplit('/', 1)[0] not in reachable]
 
 
 def _cd_registry_node_for_search_item(

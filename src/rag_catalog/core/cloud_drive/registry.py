@@ -1936,9 +1936,38 @@ class CloudDriveRegistryDB:
     def change_cursor(change: Dict[str, Any]) -> str:
         return _encode_change_cursor(change)
 
-    def list_deleted_nodes(self, *, limit: int = 200) -> List[Dict[str, Any]]:
+    def nested_grant_candidates(self, *, username: str, role: str, groups: Iterable[str]) -> list[dict]:
+        """Find shortcut candidates only. Caller must still check both ACL layers."""
+        subjects = {('user', username.lower()), ('role', role.lower()), ('user', '*'),
+                    ('role', '*'), ('*', '*'), *(('group', str(group).lower()) for group in groups)}
+        targets = {('folder', 'id'): set(), ('file', 'id'): set(),
+                   ('folder', 'path'): set(), ('file', 'path'): set()}
+        for rule in self.list_permissions():
+            if (rule['subject_type'].lower(), rule['subject_id'].lower()) not in subjects:
+                continue
+            kind = rule['resource_type']
+            if kind in ('file', 'folder'):
+                targets[kind, 'id'].add(rule['resource_id'])
+            elif kind == 'path':
+                for node_type in ('file', 'folder'):
+                    targets[node_type, 'path'].add(self._normalize_path(rule['resource_id']))
+        result = {}
+        with self._connect() as conn:
+            for (kind, column), values in targets.items():
+                keys = sorted(values)
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start + 500]
+                    markers = ','.join('?' for _ in batch)
+                    for row in conn.execute(
+                        f"SELECT id, path, name FROM cloud_{kind}s WHERE {column} IN ({markers}) "
+                        "AND deleted_at='' AND instr(path, '/')>0", batch,
+                    ):
+                        result[row['path']] = {**dict(row), 'node_type': kind}
+        return sorted(result.values(), key=lambda item: item['path'].casefold())
+
+    def list_deleted_nodes(self, *, limit: int | None = 200) -> List[Dict[str, Any]]:
         """Return soft-deleted files and folders ordered by deletion time."""
-        max_rows = max(1, min(int(limit or 200), 1000))
+        max_rows = None if limit is None else max(1, min(int(limit or 200), 1000))
         with self._connect() as conn:
             folder_rows = conn.execute(
                 """
