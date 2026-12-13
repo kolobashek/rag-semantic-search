@@ -21,6 +21,7 @@ from urllib.parse import quote
 from nicegui import events, run, ui
 
 from rag_catalog.core.cloud_drive import CloudDriveService
+from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION
 from .file_job_badges import FileJobBadges
 
 from .helpers import (
@@ -57,7 +58,7 @@ from .state import (
 
 _EXPLORER_PAGE_SIZE = 40
 _TREE_CHILD_LIMIT = 24
-_CLOUD_FILES_DOWNLOAD_URL = "/api/cloud-drive/sync/client-download?format=cloud-files-exe&v=0.6.18"
+_CLOUD_FILES_DOWNLOAD_URL = f"/api/cloud-drive/sync/client-download?format=cloud-files-exe&v={CLOUD_FILES_VERSION}"
 
 
 async def _store_explorer_upload(event, parent, service, can_edit, max_bytes):

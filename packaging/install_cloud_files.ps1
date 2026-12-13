@@ -1,6 +1,6 @@
 param(
     [string]$Server = "",
-    [string]$SourceExe = (Join-Path $PSScriptRoot "dist\RagCloudFiles.exe"),
+    [string]$SourceExe = "",
     [string]$RootPath = (Join-Path $env:USERPROFILE "RAG Cloud Drive"),
     [switch]$Uninstall,
     [switch]$NoStart
@@ -8,6 +8,16 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if (-not $SourceExe -and -not $Uninstall) {
+    $Project = Join-Path $PSScriptRoot "..\clients\windows-cloud-files\RagCloudFiles.csproj"
+    $Version = ([xml](Get-Content -LiteralPath $Project -Raw)).Project.PropertyGroup.Version
+    $SourceExe = Join-Path $PSScriptRoot "dist\cloud-files\$Version\RagCloudFiles.exe"
+    $Expected = ((Get-Content -LiteralPath "$SourceExe.sha256" -Raw) -split '\s+')[0]
+    if ($Expected -ne (Get-FileHash -LiteralPath $SourceExe -Algorithm SHA256).Hash) {
+        throw "Cloud Files checksum mismatch"
+    }
+}
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "RAG Cloud Files"
 $InstalledExe = Join-Path $InstallDir "RagCloudFiles.exe"

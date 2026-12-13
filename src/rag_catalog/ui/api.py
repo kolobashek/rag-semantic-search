@@ -32,6 +32,7 @@ from nicegui import app
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION as _CLOUD_FILES_VERSION
 from rag_catalog.core.client_diagnostics import MAX_LOG_BYTES, ClientDiagnosticsDB
 from rag_catalog.core.client_logs import MAX_EVENTS_PER_BATCH, ingest_client_events
 from rag_catalog.core.cloud_drive import CloudDriveService
@@ -571,7 +572,8 @@ def api_client_update_pending(client_id: str, app_version: str = '', authorizati
     cfg = load_config()
     _diagnostics_access(cfg, authorization, client_id, admin=False)
     row = ClientDiagnosticsDB.from_config(cfg).poll_update(client_id, app_version)
-    if response is not None and row.get('target_version') == _PILOT_VERSION and not row.get('completed_at'):
+    if (response is not None and _pilot_is_newer() and row.get('target_version') == _PILOT_VERSION
+            and not row.get('completed_at')):
         ticket = _PILOT_TICKETS.dumps([client_id, hashlib.sha256(authorization.encode()).hexdigest()])
         response.set_cookie(_PILOT_COOKIE, ticket, max_age=600, path='/api', secure=True,
                             httponly=True, samesite='strict')
@@ -641,14 +643,20 @@ def api_client_diagnostics_download(client_id: str, authorization: AuthHeader = 
 
 # Bump this whenever packaging/build.ps1 produces a new exe
 _SYNC_CLIENT_VERSION = "1.1.0"
-_CLOUD_FILES_VERSION = "0.6.18"
+_STABLE_DIRECTORY = Path(__file__).parents[3] / 'packaging' / 'dist' / 'cloud-files' / _CLOUD_FILES_VERSION
 _PILOT_VERSION = "0.6.22"
 _PILOT_DIRECTORY = Path(__file__).parents[3] / 'runtime' / 'client-pilots' / _PILOT_VERSION
 _PILOT_COOKIE = "rag_cloud_files_pilot"
 _PILOT_TICKETS = URLSafeTimedSerializer(secrets.token_bytes(32), salt='cloud-files-pilot')
 
 
+def _pilot_is_newer():
+    return tuple(map(int, _PILOT_VERSION.split('.'))) > tuple(map(int, _CLOUD_FILES_VERSION.split('.')))
+
+
 def _pilot_release(request, authorization):
+    if not _pilot_is_newer():
+        return None
     if request is None or not authorization or not (ticket := request.cookies.get(_PILOT_COOKIE)):
         return None
     try:
@@ -672,7 +680,8 @@ def _cloud_files_release_metadata(packaging: Path) -> Dict[str, Any]:
     checksum_file = packaging / "RagCloudFiles.exe.sha256"
     checksum = ""
     if executable.is_file() and checksum_file.is_file():
-        candidate = checksum_file.read_text(encoding="ascii").split(maxsplit=1)[0].strip().lower()
+        fields = checksum_file.read_text(encoding="ascii").split(maxsplit=1)
+        candidate = fields[0].lower() if fields else ""
         if len(candidate) == 64 and all(character in "0123456789abcdef" for character in candidate):
             checksum = candidate
     return {
@@ -708,7 +717,7 @@ def api_sync_client_version(request: Request = None, response: Response = None, 
     packaging = root / "packaging" / "dist"
     has_exe = (packaging / "rag_sync_client.exe").is_file()
     has_msi = (packaging / "RAGSyncClient.msi").is_file()
-    cloud_files_release = _cloud_files_release_metadata(packaging)
+    cloud_files_release = _cloud_files_release_metadata(_STABLE_DIRECTORY)
     pilot = _pilot_release(request, authorization)
     if pilot:
         cloud_files_release = pilot[1]
@@ -2069,10 +2078,12 @@ def api_cloud_drive_sync_client_download(
             (root / "rag_sync_client.py", "text/x-python", "rag_sync_client.py"),
         ]
     elif fmt == "cloud-files-exe":
-        release = _cloud_files_release_metadata(packaging)
+        release = _cloud_files_release_metadata(_STABLE_DIRECTORY)
+        if not release["available"]:
+            raise HTTPException(503, detail="Проверенный выпуск диска Windows пока недоступен.")
         candidates = [
             (
-                packaging / "RagCloudFiles.exe",
+                _STABLE_DIRECTORY / "RagCloudFiles.exe",
                 "application/octet-stream",
                 f"RagCloudFiles-{_CLOUD_FILES_VERSION}.exe",
             ),
