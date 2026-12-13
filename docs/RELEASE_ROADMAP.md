@@ -1,5 +1,8 @@
 # Release Roadmap
 
+Текущий этап: [переход всего офиса на RAG Cloud, декабрь 2026](OFFICE_ROLLOUT.md).
+Результаты майской проверки ниже относятся к прежней сборке.
+
 Цель: довести текущий RAG Catalog до стабильного внутреннего релиза, где поиск, Cloud Drive, индексация, безопасность и эксплуатация работают предсказуемо и проверяются автоматически.
 
 ## Release Gate
@@ -14,7 +17,7 @@
 - ops: launcher, Docker compose, CI, README и config examples воспроизводимо поднимают стек;
 - tests: CI green, focused smoke для launcher/docker/search/cloud/index проходит.
 
-### Current RC Status 2026-05-21
+### RC Status 2026-05-21
 
 Статус: ready for internal release tag.
 
