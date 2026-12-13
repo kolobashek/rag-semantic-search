@@ -109,26 +109,43 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
 
         WindowsBootstrap.RefreshContextMenu(_root);
 
+        await InitializeNamespaceAsync(cancellationToken);
+        await TryApplyCachePolicyAsync(cancellationToken);
+        ReportIncompleteNamespace();
+    }
+
+    private bool OnDemandOnly =>
+        !_config.KeepAllOffline && _config.OfflinePaths.Count == 0 &&
+        !_state.AppliedAllOffline && _state.AppliedOfflinePaths.Count == 0 &&
+        _state.AppliedOfflineVersions.Count == 0;
+
+    private async Task InitializeNamespaceAsync(CancellationToken cancellationToken)
+    {
+        // Pinning can hydrate files, so retain the pre-policy recovery whenever
+        // offline state exists. Otherwise scan once, with the watcher already armed.
+        bool singlePass = OnDemandOnly;
+        Stopwatch startup = Stopwatch.StartNew();
         await NetworkRecovery.ExecuteAsync(async () =>
         {
             _status.SetState(ClientRunState.Syncing, "Подготовка облачной папки…");
-            await RefreshFullSnapshotAsync(cancellationToken);
+            await RefreshFullSnapshotAsync(cancellationToken, deferToStartupWatcher: singlePass);
             return true;
         }, cancellationToken, (error, wait) => NetworkRecovery.Report(_status, error, wait));
-        await ApplyOfflinePolicyAsync(cancellationToken);
-        StartLocalChangeTracking();
+        if (!singlePass) await ApplyOfflinePolicyAsync(cancellationToken);
         await _refreshLock.WaitAsync(cancellationToken);
         try
         {
+            StartLocalChangeTracking();
+            long beforeRecovery = startup.ElapsedMilliseconds;
             await RecoverLocalChangesAsync(cancellationToken);
+            if (singlePass) _lastFullSnapshot = DateTimeOffset.UtcNow;
             _status.SetInventory(GetObjectCount(), DateTimeOffset.Now);
+            AppLog.Info($"Startup namespace: single_pass={singlePass}, watched_recovery_ms={startup.ElapsedMilliseconds - beforeRecovery}, total_ms={startup.ElapsedMilliseconds}.");
         }
         finally
         {
             _refreshLock.Release();
         }
-        await TryApplyCachePolicyAsync(cancellationToken);
-        ReportIncompleteNamespace();
     }
 
     public static void Unregister(string rootPath)
@@ -772,7 +789,8 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         }
     }
 
-    private async Task RefreshFullSnapshotAsync(CancellationToken cancellationToken, bool periodic = false)
+    private async Task RefreshFullSnapshotAsync(
+        CancellationToken cancellationToken, bool periodic = false, bool deferToStartupWatcher = false)
     {
         Stopwatch timer = Stopwatch.StartNew();
         AppLog.Info("Refreshing visible cloud namespace and access permissions.");
@@ -812,6 +830,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             return;
         }
         AppLog.Info($"Placeholder pass: created={_createdPlaceholders}, preserved={_preservedPlaceholders}, deferred={_deferredPlaceholders}.");
+        if (deferToStartupWatcher)
+        {
+            AppLog.Info($"Startup snapshot prepared: fetch_ms={fetchMs}, placeholders_ms={placeholdersMs}.");
+            return;
+        }
         await RecoverLocalChangesAsync(cancellationToken);
         _lastFullSnapshot = DateTimeOffset.UtcNow;
         AppLog.Info($"Namespace reconciled: {_state.ManagedPaths.Count} managed paths; fetch_ms={fetchMs}, placeholders_ms={placeholdersMs}, recovery_ms={timer.ElapsedMilliseconds - fetchMs - placeholdersMs}, total_ms={timer.ElapsedMilliseconds}.");

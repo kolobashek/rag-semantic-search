@@ -28,6 +28,7 @@ internal sealed partial class CloudFilesProvider
 
     internal static async Task TestIncrementalSyncAsync()
     {
+        await TestOnDemandStartupAsync();
         string fixture = Path.Combine(Path.GetTempPath(), "rag-delta-test-" + Guid.NewGuid().ToString("N"));
         string root = Path.Combine(fixture, "root");
         Directory.CreateDirectory(Path.Combine(root, "new-folder"));
@@ -75,6 +76,49 @@ internal sealed partial class CloudFilesProvider
                 "single remote change triggered a full local scan");
             CheckRemoval(store.LoadState().LocalFingerprints["unrelated.pdf"] == "known-fingerprint",
                 "delta lost unrelated state");
+        }
+        finally { Directory.Delete(fixture, recursive: true); }
+    }
+
+    private static async Task TestOnDemandStartupAsync()
+    {
+        string fixture = Path.Combine(Path.GetTempPath(), "rag-startup-test-" + Guid.NewGuid().ToString("N"));
+        string root = Path.Combine(fixture, "root");
+        Directory.CreateDirectory(root);
+        try
+        {
+            ConfigStore store = new(Path.Combine(fixture, "config", "config.json"));
+            ProviderConfig config = new() { RootPath = root, Server = "https://startup.invalid" };
+            DeltaHandler handler = new() { FailSecondPage = false };
+            using CloudDriveApi api = new(config.Server, "test", handler);
+            await using CloudFilesProvider provider = new(config, store, api);
+            CheckRemoval(provider.OnDemandOnly, "default drive should scan once");
+            config.KeepAllOffline = true;
+            CheckRemoval(!provider.OnDemandOnly, "pinning must retain early recovery");
+            config.KeepAllOffline = false;
+            config.OfflinePaths.Add("reports");
+            CheckRemoval(!provider.OnDemandOnly, "selective offline needs early recovery");
+            config.OfflinePaths.Clear();
+            provider._state.AppliedAllOffline = true;
+            CheckRemoval(!provider.OnDemandOnly, "unpinning must retain early recovery");
+            provider._state.AppliedAllOffline = false;
+            provider._state.AppliedOfflinePaths.Add("reports");
+            CheckRemoval(!provider.OnDemandOnly, "unpinning a folder needs early recovery");
+            provider._state.AppliedOfflinePaths.Clear();
+            provider._state.AppliedOfflineVersions["local"] = "old";
+            CheckRemoval(!provider.OnDemandOnly, "offline versions require policy cleanup");
+            provider._state.AppliedOfflineVersions.Clear();
+
+            await provider.RefreshFullSnapshotAsync(CancellationToken.None, deferToStartupWatcher: true);
+            CheckRemoval(provider._lastLocalRecovery == DateTimeOffset.MinValue
+                && provider._lastFullSnapshot == DateTimeOffset.MinValue, "premature recovery or success");
+            int before = handler.Requests;
+            await provider.InitializeNamespaceAsync(CancellationToken.None);
+            CheckRemoval(handler.Requests == before + 2 && provider._watcher?.EnableRaisingEvents == true
+                && provider._lastLocalRecovery > DateTimeOffset.MinValue
+                && provider._lastFullSnapshot >= provider._lastLocalRecovery, "startup watcher or recovery missing");
+            Interlocked.Increment(ref provider._localChangeOverflowVersion);
+            CheckRemoval(provider.NeedsLocalRecovery, "overflow must still trigger repair");
         }
         finally { Directory.Delete(fixture, recursive: true); }
     }
