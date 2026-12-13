@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import sys
 import tarfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -1313,15 +1315,78 @@ def test_direct_inventory_falls_back_for_ambiguous_or_large_selections(tmp_path,
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows path syntax")
 def test_direct_inventory_rejects_windows_aliases_before_file_access(tmp_path, monkeypatch):
-    def resolve(path, **_):
-        assert path == tmp_path
-        return path
-
-    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "resolve", lambda *_args, **_kwargs: pytest.fail("unexpected I/O"))
     for name in ("file.txt:ads", "NUL.txt", "name.txt.", "dir /x.txt", "wild*.txt"):
-        assert stage_runner._direct_inventory_paths(tmp_path, {str(tmp_path / name)}) is None
+        assert stage_runner._direct_inventory_paths(tmp_path, {str(tmp_path / name), str(tmp_path / "ok.txt")}) is None
     for root in (Path(r"\\server\share"), Path(r"\\?\C:\catalog"), Path(r"C:catalog")):
         assert stage_runner._direct_inventory_paths(root, {str(root / "file.txt")}) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows virtual drive")
+def test_virtual_drive_inventory_checks_exact_names_and_reparse_points(monkeypatch):
+    root = Path("X:/")
+    catalog = root / "Parent" / "Catalog"
+    folder = catalog / "Folder"
+    files = [folder / "A.txt", folder / "B.txt"]
+    requested = {str(path) for path in files}
+    scans = []
+    directory = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=16, st_reparse_tag=0)
+    regular = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=8224, st_reparse_tag=0)
+    children = {root: ["Parent"], catalog.parent: ["Catalog"], catalog: ["Folder"], folder: ["A.txt", "B.txt"]}
+    overrides = {}
+
+    def resolve(path, *, strict):
+        assert path == catalog and strict
+        error = OSError()
+        error.winerror = 1005
+        raise error
+
+    def scandir(parent):
+        scans.append(parent)
+        def entry(name):
+            def read_stat(*, follow_symlinks):
+                assert not follow_symlinks
+                return overrides.get(parent / name, regular if parent == folder else directory)
+            return SimpleNamespace(name=name, stat=read_stat)
+        return nullcontext([entry(name) for name in children[parent]])
+
+    def inventory():
+        scans.clear()
+        return stage_runner._direct_inventory_paths(catalog, requested)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", resolve)
+        patch.setattr(Path, "lstat", lambda path: overrides.get(path, directory))
+        patch.setattr(os, "scandir", scandir)
+        assert inventory() == files
+        assert scans == [root, catalog.parent, catalog, folder]
+        for path in (root, catalog.parent, catalog, folder, files[0]):
+            overrides[path] = SimpleNamespace(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            assert inventory() is None
+            assert path not in scans
+            overrides.clear()
+        overrides[files[1]] = SimpleNamespace(st_file_attributes=8224, st_reparse_tag=1)
+        assert inventory() is None
+        overrides.clear()
+        for names in (["A.txt"], ["a.txt", "B.txt"], ["A.txt", "B.txt", "a.txt"]):
+            children[folder] = names
+            assert inventory() is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows virtual drive")
+def test_virtual_drive_fallback_only_for_1005_at_catalog(monkeypatch):
+    catalog = Path("X:/Catalog")
+    file = catalog / "A.txt"
+    monkeypatch.setattr(stage_runner, "_verify_virtual_drive_paths", lambda _: pytest.fail("unexpected fallback"))
+    for failed_path, code in ((catalog, 5), (file, 1005)):
+        def resolve(path, *, strict):
+            if path == failed_path:
+                error = OSError()
+                error.winerror = code
+                raise error
+            return path
+        monkeypatch.setattr(Path, "resolve", resolve)
+        assert stage_runner._direct_inventory_paths(catalog, {str(file)}) is None
 
 
 def test_metadata_stage_skips_phantom_cleanup_when_only_paths_active(tmp_path: Path) -> None:

@@ -28,6 +28,7 @@ LEVEL_INFO = "info"
 EXTRA_KNOWN_KEYS: frozenset[str] = frozenset(
     {
         # индексатор
+        "index_encode_batch_size",
         "ocr_engine",
         "ocr_rapid_files_per_process",
         "ocr_rapid_input_mb_per_process",

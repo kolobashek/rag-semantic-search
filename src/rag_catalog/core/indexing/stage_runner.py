@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -308,9 +309,44 @@ def _unsafe_windows_part(part: str) -> bool:
         return os.path.isreserved(part)
     return (
         part.endswith((" ", "."))
-        or any(ord(char) < 32 or char in '<>"|?*' for char in part)
+        or any(ord(char) < 32 or char in '<>:"|?*' for char in part)
         or Path(part).is_reserved()
     )
+
+
+def _verify_virtual_drive_paths(paths: list[Path]) -> bool:
+    """Some virtual drives reject resolve() with ERROR_UNRECOGNIZED_VOLUME."""
+    def ordinary(info: os.stat_result, directory: bool) -> bool:
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or getattr(info, "st_reparse_tag", 0):
+            return False
+        return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+
+    # Keep only requested names, scanning each parent once, from the drive down.
+    wanted: dict[Path, dict[str, str]] = {}
+    for path in paths:
+        for child in (path, *path.parents):
+            if child.name:
+                names = wanted.setdefault(child.parent, {})
+                if names.setdefault(child.name.casefold(), child.name) != child.name:
+                    return False
+    if any(path in wanted for path in paths) or not ordinary(Path(paths[0].anchor).lstat(), True):
+        return False
+    for parent in sorted(wanted, key=lambda p: len(p.parts)):
+        names = wanted[parent]
+        found: set[str] = set()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                name = names.get(entry.name.casefold())
+                if name is None:
+                    continue
+                if name != entry.name or name in found:
+                    return False
+                if not ordinary(entry.stat(follow_symlinks=False), parent / name in wanted):
+                    return False
+                found.add(name)
+        if len(found) != len(names):
+            return False
+    return True
 
 
 def _direct_inventory_paths(catalog: Path, requested: set[str]) -> list[Path] | None:
@@ -319,27 +355,34 @@ def _direct_inventory_paths(catalog: Path, requested: set[str]) -> list[Path] | 
         return None
     if os.name == "nt" and (len(catalog.drive) != 2 or not catalog.drive[0].isalpha()):
         return None  # UNC and device namespaces
-    paths: set[Path] = set()
+    paths: dict[Path, str] = {}
     try:
-        root = catalog.resolve(strict=True)
+        # Validate the entire selection before any filesystem access.
         for raw in requested:
             path = Path(raw)
             rel = path.relative_to(catalog)
             if (
-                not rel.parts or ".." in rel.parts or ":" in str(rel)
+                not rel.parts or ".." in path.parts or ":" in str(rel)
                 or str(path) != str(raw).replace("/", os.sep)
+                or str(catalog / rel) != str(path)
                 or any(_archive_type_for_path(part) for part in rel.parts)
-                or (os.name == "nt" and any(_unsafe_windows_part(part) for part in rel.parts))
+                or (os.name == "nt" and any(_unsafe_windows_part(part) for part in path.parts[1:]))
+                or paths.setdefault(path, str(path)) != str(path)
             ):
                 return None
-            # Keep the spelling used by rglob for state keys. Reject links, junctions and aliases.
-            path = catalog / rel
-            if str(path.resolve(strict=True)) != str(root / rel):
+        selected = sorted(paths)
+        try:
+            root = catalog.resolve(strict=True)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1005:
+                return selected if _verify_virtual_drive_paths(selected) else None
+            return None
+        for path in selected:
+            if str(path.resolve(strict=True)) != str(root / path.relative_to(catalog)):
                 return None
-            paths.add(path)
     except (OSError, RuntimeError, ValueError):
         return None
-    return sorted(paths)
+    return selected
 
 
 def _task_only_path_keys(item: Dict[str, Any]) -> set[str]:
