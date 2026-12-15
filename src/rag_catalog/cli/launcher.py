@@ -497,6 +497,8 @@ def _stop_bot() -> str:
         if pid <= 0:
             return "bot=not-managed"
     stopped = _kill_pid(pid)
+    if not stopped and _pid_alive(pid):
+        return f"bot=stop-failed (pid={pid}; still running, check permissions)"
     _remove_pid(bot_pid_file)
     return f"bot={'stopped' if stopped else 'already-down'} (pid={pid})"
 
@@ -579,6 +581,8 @@ def _status(host: str, port: int) -> int:
         print(f"- recovery.last_state: {json.dumps(recovery.get('status', {}), sort_keys=True)}")
     else:
         print("- recovery.last_check: not-run")
+    if recovery.get("last_bot_restart"):
+        print(f"- recovery.last_bot_restart: {json.dumps(recovery['last_bot_restart'], sort_keys=True)}")
     return 0
 
 
@@ -618,10 +622,14 @@ def _restart_bot(args: argparse.Namespace) -> int:
     _runtime_dir()
     if args.bot != "off" and not _search_runtime_ready(load_config()):
         return 1
-    print(_stop_bot())
+    stopped = _stop_bot()
+    print(stopped)
+    if stopped.startswith(("bot=identity-unknown", "bot=stop-failed")):
+        print("bot=restart-failed (PID retained; use --via-recovery for a scheduled server bot)")
+        return 1
     result = _start_bot(args.bot)
     print(result)
-    return 1 if "failed-to-start" in result else 0
+    return 0 if result.startswith("bot=started (") else 1
 
 
 def _restart_web(args: argparse.Namespace) -> int:
@@ -766,7 +774,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_restart.add_argument("--with-qdrant", action="store_true", help="Stop managed qdrant before restart")
 
     p_restart_bot = sub.add_parser("restart-bot", help="Restart only the Telegram bot")
-    p_restart_bot.add_argument("--bot", choices=["auto", "on"], default="auto")
+    bot_mode = p_restart_bot.add_mutually_exclusive_group()
+    bot_mode.add_argument("--bot", choices=["auto", "on"], default="auto")
+    bot_mode.add_argument("--via-recovery", action="store_true", help="Queue a one-time restart for the server watchdog")
 
     p_restart_web = sub.add_parser("restart-web", help="Restart only the NiceGUI web service")
     p_restart_web.add_argument("--host", default="127.0.0.1")
@@ -785,7 +795,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _support_bundle(args)
     from filelock import Timeout
 
-    from rag_catalog.cli.launcher_recovery import control_lock, maintenance, recover
+    from rag_catalog.cli.launcher_recovery import control_lock, maintenance, recover, request_bot_restart
 
     cfg = load_config()
     try:
@@ -798,6 +808,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             previous = _read_pid_payload(pid_path)
             lock.timeout = 15
         with lock:
+            if args.cmd == "restart-bot" and args.via_recovery:
+                return request_bot_restart(cfg)
             if args.cmd == "restart-web" and _read_pid_payload(pid_path) != previous:
                 print("web=restart-deferred (web process changed while waiting; verify live version)")
                 return 1

@@ -299,6 +299,25 @@ def test_restart_bot_does_not_restart_other_services(monkeypatch) -> None:
     assert events == ["runtime", "stop_bot", "start_bot:on"]
 
 
+@pytest.mark.parametrize("identity", [None, True])
+def test_restart_bot_reports_failure_and_retains_live_pid(monkeypatch, tmp_path, capsys, identity):
+    cfg = {"telemetry_db_path": str(tmp_path / "telemetry.db")}
+    pid_file = launcher._pid_file(cfg, "bot")
+    launcher._write_pid(pid_file, 1024, {"module": launcher.BOT_MODULE})
+    original = pid_file.read_bytes()
+    monkeypatch.setattr(launcher, "load_config", lambda: cfg)
+    monkeypatch.setattr(launcher, "_runtime_dir", lambda: tmp_path)
+    monkeypatch.setattr(launcher, "_pid_runs_module", lambda *_: identity)
+    monkeypatch.setattr(launcher, "_pid_alive", lambda pid: True)
+    attempts = []
+    monkeypatch.setattr(launcher, "_kill_pid", lambda pid: attempts.append(pid) or False)
+    monkeypatch.setattr(launcher, "_start_bot", lambda *_: pytest.fail("no second instance"))
+    assert launcher.main(["restart-bot"]) == 1
+    assert "PID retained" in capsys.readouterr().out
+    assert attempts == ([] if identity is None else [1024])
+    assert pid_file.read_bytes() == original
+
+
 def test_restart_web_does_not_restart_other_services(monkeypatch) -> None:
     events: list[str] = []
     cfg = {"launcher_web_start_timeout_sec": 30}

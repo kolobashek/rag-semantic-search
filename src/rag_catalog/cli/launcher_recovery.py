@@ -18,6 +18,9 @@ from filelock import FileLock
 
 from rag_catalog.cli import launcher
 
+BOT_RESTART_FILE = "telegram_bot.restart.json"
+BOT_RESTART_TTL = 300
+
 
 def control_lock(cfg: dict) -> FileLock:
     return FileLock(str(launcher._shared_runtime_dir(cfg) / "control.lock"), timeout=0)
@@ -29,6 +32,7 @@ def maintenance(cfg: dict, *, enabled: bool | None = None) -> bool:
         path.unlink(missing_ok=True)
     elif enabled is True:
         path.write_text(json.dumps({"boot": psutil.boot_time()}), encoding="utf-8")
+        (path.parent / BOT_RESTART_FILE).unlink(missing_ok=True)
     if not path.exists():
         return False
     try:
@@ -164,9 +168,79 @@ def _runtime_ready() -> bool:
         return False
 
 
+def _bot_required(cfg: dict) -> bool:
+    return bool(cfg.get("telegram_enabled") and str(cfg.get("telegram_bot_token") or "").strip()
+                and str(cfg.get("qdrant_url") or "").strip())
+
+
+def _bot_target(cfg: dict) -> dict:
+    record = launcher._read_pid_payload(launcher._pid_file(cfg, "bot"))
+    if not isinstance(record, dict) or record.get("module") != launcher.BOT_MODULE:
+        return {}
+    if not all(type(record.get(key)) is int and record[key] > 0 for key in ("pid", "ts")):
+        return {}
+    return {"pid": record["pid"], "ts": record["ts"]}
+
+
+def request_bot_restart(cfg: dict) -> int:
+    """Under control_lock, pin the request to the tracked bot even across logon sessions."""
+    target = _bot_target(cfg)
+    if maintenance(cfg) or not _bot_required(cfg):
+        print("bot=restart-refused (maintenance or server bot disabled)")
+        return 1
+    if not target or launcher._pid_runs_module(target["pid"], launcher.BOT_MODULE) is False:
+        print("bot=restart-refused (no live tracked bot)")
+        return 1
+    path = launcher._shared_runtime_dir(cfg) / BOT_RESTART_FILE
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps({**target, "requested_at": int(time.time())}), encoding="utf-8")
+        temporary.replace(path)
+    except OSError as exc:
+        print(f"bot=restart-request-failed ({type(exc).__name__})")
+        return 1
+    print(f"bot=restart-queued (pid={target['pid']}, ttl={BOT_RESTART_TTL}s; check launcher status after recovery)")
+    return 0
+
+
+def _restart_requested_bot(cfg: dict, request: dict) -> str:
+    """Never use stop-by-discovery here. Only the exact recorded bot may be terminated."""
+    target = _bot_target(cfg)
+    issued = request.get("requested_at") if isinstance(request, dict) else None
+    if not _bot_required(cfg) or not target or type(issued) is not int or request != {**target, "requested_at": issued}:
+        return "restart-refused"
+    if issued < target["ts"] or not 0 <= time.time() - issued <= BOT_RESTART_TTL:
+        return "restart-expired"
+    if not _runtime_ready():
+        return "restart-runtime-not-ready"
+    if _bot_target(cfg) != target or not 0 <= time.time() - issued <= BOT_RESTART_TTL:
+        return "restart-stale"
+    try:
+        # Match the launcher's exact invocation. psutil also guards terminate() against PID reuse.
+        process = psutil.Process(target["pid"])
+        if (process.create_time() >= target["ts"] + 1
+                or not os.path.samefile(process.exe(), launcher.sys.executable)
+                or process.cmdline()[1:] != ["-m", launcher.BOT_MODULE]):
+            return "restart-identity-mismatch"
+        process.terminate()
+        process.wait(timeout=10)
+    except (OSError, psutil.Error) as exc:
+        return f"restart-stop-failed ({type(exc).__name__})"
+    try:
+        result = launcher._start_bot("auto")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"restart-start-failed ({type(exc).__name__})"
+    current = _bot_target(cfg)
+    if not result.startswith("bot=started (") or not current or current == target:
+        return "restart-start-failed"
+    if launcher._pid_runs_module(current["pid"], launcher.BOT_MODULE) is not True:
+        return "restart-unconfirmed"
+    return "restarted"
+
+
 def _recover_services(cfg: dict, state: dict, now: float, host: str, port: int) -> dict:
     web_pid = _service_pid(cfg, "web", launcher.WEB_MODULE)
-    bot_required = bool(cfg.get("telegram_enabled") and cfg.get("telegram_bot_token") and cfg.get("qdrant_url"))
+    bot_required = _bot_required(cfg)
     bot_pid = _service_pid(cfg, "bot", launcher.BOT_MODULE) if bot_required else 0
     host_url = f"http://{'[' + host + ']' if ':' in host else host}:{port}/api/ping"
     web_ready = _ready(host_url)
@@ -215,8 +289,16 @@ def recover(args) -> int:
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
     try:
+        restart = directory / BOT_RESTART_FILE
         if maintenance(cfg):
             status = {"maintenance": "operator-stop-until-start-or-reboot"}
+        elif restart.exists():
+            # Consume once before any side effects. Keep this pass strictly bot-only.
+            request = launcher._read_pid_payload(restart)
+            restart.unlink()
+            outcome = _restart_requested_bot(cfg, request)
+            status = {"bot": outcome}
+            state["last_bot_restart"] = {"at": int(now), "result": outcome, **_bot_target(cfg)}
         else:
             status = _recover_dependencies(cfg, state, now)
             status.update(_recover_services(cfg, state, now, args.host, args.port))
@@ -231,7 +313,9 @@ def recover(args) -> int:
         if status != previous:
             logger.info("Recovery state: %s", json.dumps(status, sort_keys=True))
         print(json.dumps(status, sort_keys=True))
-        return 0 if all(value in {"ready", "process-running", "disabled-or-embedded", "start-requested", "already-running", "operator-stop-until-start-or-reboot"} for value in status.values()) else 1
+        healthy = {"ready", "process-running", "restarted", "disabled-or-embedded", "start-requested",
+                   "already-running", "operator-stop-until-start-or-reboot"}
+        return 0 if all(value in healthy for value in status.values()) else 1
     except Exception as exc:
         # Exceptions may contain credentials from dependencies; log the class only.
         logger.error("Recovery pass failed: %s", type(exc).__name__)

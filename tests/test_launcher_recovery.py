@@ -77,6 +77,119 @@ def test_busy_watchdog_never_touches_services(cfg, monkeypatch):
         assert launcher.main(["start"]) == 1
 
 
+@pytest.fixture
+def tracked_bot(cfg, monkeypatch):
+    events = []
+    path = launcher._pid_file(cfg, "bot")
+    launcher._write_pid(path, 123, {"module": launcher.BOT_MODULE, "discovered": True})
+    record = json.loads(path.read_text())
+    process = SimpleNamespace(
+        create_time=lambda: record["ts"] - 30,
+        exe=lambda: sys.executable,
+        cmdline=lambda: ["python", "-m", launcher.BOT_MODULE],
+        terminate=lambda: events.append("terminate"),
+        wait=lambda timeout: events.append("wait"),
+    )
+
+    def start(mode):
+        events.append("start:" + mode)
+        launcher._write_pid(path, 456, {"module": launcher.BOT_MODULE})
+        return "bot=started (pid=456)"
+
+    monkeypatch.setattr(recovery, "psutil", SimpleNamespace(
+        Process=lambda pid: process if pid == 123 else pytest.fail("unexpected process"),
+        Error=recovery.psutil.Error, boot_time=recovery.psutil.boot_time,
+    ))
+    monkeypatch.setattr(launcher, "_pid_runs_module", lambda pid, module: True if pid == 456 else None)
+    monkeypatch.setattr(launcher, "_start_bot", start)
+    monkeypatch.setattr(recovery, "_runtime_ready", lambda: events.append("preflight") or True)
+    for fn in ("_recover_dependencies", "_recover_services", "_task_start"):
+        monkeypatch.setattr(recovery, fn, lambda *args: pytest.fail("only Telegram may be restarted"))
+    for fn in ("_stop_bot", "_find_python_module_pid", "_kill_pid", "_spawn_python_module"):
+        monkeypatch.setattr(launcher, fn, lambda *args: pytest.fail("must not discover or touch real processes"))
+    return SimpleNamespace(events=events, process=process, pid_file=path,
+                           request=path.parent / recovery.BOT_RESTART_FILE)
+
+
+def test_queued_bot_restart_is_locked_one_shot_and_bot_only(cfg, tracked_bot, capsys):
+    bot = tracked_bot
+    with recovery.control_lock(cfg):
+        assert launcher.main(["restart-bot", "--via-recovery"]) == 1
+        assert not bot.request.exists()
+    assert launcher.main(["restart-bot", "--via-recovery"]) == 0
+    assert "restart-queued" in capsys.readouterr().out
+    assert not bot.events
+    assert set(json.loads(bot.request.read_text())) == {"pid", "ts", "requested_at"}
+    assert launcher.main(["recover", "--proxy-task", "test"]) == 0
+    assert not bot.request.exists()
+    assert bot.events == ["preflight", "terminate", "wait", "start:auto"]
+    state = json.loads((bot.pid_file.parent / "recovery.json").read_text())
+    assert state["last_bot_restart"]["result"] == "restarted"
+    assert state["last_bot_restart"]["pid"] == 456
+
+
+@pytest.mark.parametrize("reason", [
+    "expired", "extra-field", "invalid", "changed-pid", "changed-ts", "reused", "foreign", "disabled",
+    "preflight", "during-preflight", "other-executable", "stop-denied",
+])
+def test_queued_restart_fails_closed(cfg, tracked_bot, monkeypatch, reason):
+    bot = tracked_bot
+    assert launcher.main(["restart-bot", "--via-recovery"]) == 0
+    request = json.loads(bot.request.read_text())
+    if reason == "expired":
+        request["requested_at"] -= recovery.BOT_RESTART_TTL + 1
+    elif reason == "extra-field":
+        request["command"] = "invalid"
+    elif reason == "invalid":
+        request = []
+    elif reason in ("changed-pid", "changed-ts"):
+        record = json.loads(bot.pid_file.read_text())
+        record[reason.split("-")[1]] += 1
+        bot.pid_file.write_text(json.dumps(record))
+    elif reason == "reused":
+        bot.process.create_time = lambda: request["ts"] + 5
+    elif reason == "foreign":
+        bot.process.cmdline = lambda: ["python", "-m", launcher.WEB_MODULE]
+    elif reason == "other-executable":
+        bot.process.exe = lambda: __file__
+    elif reason == "disabled":
+        cfg["telegram_enabled"] = False
+    elif reason == "preflight":
+        monkeypatch.setattr(recovery, "_runtime_ready", lambda: False)
+    elif reason == "during-preflight":
+        monkeypatch.setattr(recovery, "_runtime_ready", lambda: bot.pid_file.write_text("{}"))
+    elif reason == "stop-denied":
+        def denied():
+            raise PermissionError
+        bot.process.terminate = denied
+    original = bot.pid_file.read_bytes()
+    bot.request.write_text(json.dumps(request))
+    assert launcher.main(["recover"]) == 1
+    assert not bot.request.exists()
+    assert not bot.events or bot.events == ["preflight"]
+    if reason != "during-preflight":
+        assert bot.pid_file.read_bytes() == original
+
+
+def test_maintenance_cancels_and_refuses_queued_bot_restarts(cfg, tracked_bot):
+    assert launcher.main(["restart-bot", "--via-recovery"]) == 0
+    recovery.maintenance(cfg, enabled=True)
+    assert launcher.main(["restart-bot", "--via-recovery"]) == 1
+    assert not tracked_bot.request.exists()
+    assert not tracked_bot.events
+
+
+def test_queued_restart_reports_failed_start_without_leaking_details(cfg, tracked_bot, monkeypatch):
+    def failed_start(mode):
+        raise OSError("test-secret")
+    monkeypatch.setattr(launcher, "_start_bot", failed_start)
+    assert launcher.main(["restart-bot", "--via-recovery"]) == 0
+    assert launcher.main(["recover"]) == 1
+    assert not tracked_bot.request.exists()
+    state = (tracked_bot.pid_file.parent / "recovery.json").read_text()
+    assert "restart-start-failed (OSError)" in state and "test-secret" not in state
+
+
 def test_running_loading_container_is_not_restarted(monkeypatch):
     calls = []
     def run(command, timeout=15):
