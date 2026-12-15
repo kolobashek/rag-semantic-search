@@ -6,13 +6,15 @@ telegram_bot.py — Telegram бот для RAG-поиска по докумен�
 """
 
 import logging
+import os
 import re
 import secrets
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, List
 from urllib.parse import quote
 
@@ -38,6 +40,7 @@ install_env_log_handler()
 logger = logging.getLogger(__name__)
 
 API_TIMEOUT = 40
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024  # https://core.telegram.org/bots/api#senddocument
 POLL_SLEEP_SEC = 1.0
 SEARCH_PAGE_SIZE = 5
 OPEN_FILE_FEEDBACK = 0
@@ -85,13 +88,6 @@ def acl_filter_paths(
         return list(paths or [])
     allowed = acl_filter_results(cfg, user, [{"full_path": str(path)} for path in paths])
     return [str(item.get("full_path") or "") for item in allowed if item.get("full_path")]
-
-
-def acl_allows_path(cfg: Dict[str, Any], user: Dict[str, Any] | None, path: str) -> bool:
-    clean = str(path or "").strip()
-    if not clean:
-        return False
-    return bool(acl_filter_paths(cfg, user, [clean]))
 
 
 def _answer_source_paths(answer: Dict[str, Any]) -> List[str]:
@@ -260,17 +256,13 @@ def answer_callback_query(token: str, callback_query_id: str, text: str = "") ->
     tg_call(token, "answerCallbackQuery", payload)
 
 
-def send_document(token: str, chat_id: str, path: str, caption: str = "") -> None:
+def send_document(token: str, chat_id: str, path: str, caption: str = "", *, filename: str = "") -> None:
     file_path = Path(path)
-    if not file_path.exists() or not file_path.is_file():
-        send_message(token, chat_id, f"Файл недоступен:\n{path}")
-        return
-    send_chat_action(token, chat_id, "upload_document")
     with _telegram_errors("sendDocument"), file_path.open("rb") as fh:
         resp = requests.post(
             _api_url(token, "sendDocument"),
             data={"chat_id": chat_id, "caption": caption[:1000]},
-            files={"document": (file_path.name, fh)},
+            files={"document": (filename or file_path.name, fh)},
             timeout=API_TIMEOUT,
         )
         _telegram_data(resp, "sendDocument")
@@ -729,6 +721,120 @@ def _result_path(result: Dict[str, Any]) -> str:
     return str(result.get("full_path") or result.get("path") or "")
 
 
+class _DocumentTooLarge(Exception):
+    pass
+
+
+@contextmanager
+def _prepare_document(
+    cfg: Dict[str, Any], result: Dict[str, Any], auth_db: UserAuthDB, chat_id: str, user: Dict[str, Any],
+) -> Iterator[tuple[Path, str]]:
+    """Resolve the authorized registry object, even when the source drive isn't mounted."""
+    source, separator, member = _result_path(result).partition("::")
+    if not separator:
+        member = str(result.get("archive_member") or "")
+    elif not member:
+        raise ValueError("Empty archive member")
+
+    service = node = None
+    if _cloud_drive_acl_active(cfg):
+        from rag_catalog.ui.helpers import (
+            _cd_cached_service,
+            _cd_registry_acl_allows,
+            _cd_registry_node_for_search_item,
+        )
+
+        service = _cd_cached_service(cfg)
+        if service is None:
+            raise RuntimeError("Cloud registry unavailable")
+        node = _cd_registry_node_for_search_item(cfg, service, result)
+        expected_id = result.get("cloud_file_id")
+        if node is None:
+            # Only admins can see unregistered local files in cloud search.
+            if expected_id or result.get("cloud_path") or user.get("role") != "admin":
+                raise PermissionError
+        elif (not getattr(node, "storage_key", "") or node.deleted_at
+              or (expected_id and node.id != expected_id)
+              or not _cd_registry_acl_allows(cfg, user, node.path, file_id=node.id, service=service)):
+            raise PermissionError
+
+    with ExitStack() as stack:
+        if node is not None:
+            filename = node.name
+            if member:
+                descriptor = service.get_download_descriptor(node.path)
+                if descriptor["storage_key"] != node.storage_key:
+                    raise PermissionError
+            else:
+                if node.size_bytes > MAX_DOCUMENT_BYTES:
+                    raise _DocumentTooLarge
+                path = Path(stack.enter_context(TemporaryDirectory(prefix="rag-telegram-"))) / "document"
+                service.storage.download_file(node.storage_key, path)
+                if path.stat().st_size != node.size_bytes:
+                    raise OSError("Incomplete download")
+        else:
+            from rag_catalog.ui.helpers import _resolve_catalog_file
+
+            path = _resolve_catalog_file(cfg, source) if cfg.get("catalog_path") else Path(source)
+            if not path or not path.is_file():
+                raise FileNotFoundError
+            filename = path.name
+            if member:
+                descriptor = {"mode": "local_file", "file_path": path, "filename": filename,
+                              "size_bytes": path.stat().st_size}
+
+        if member:
+            from rag_catalog.core.archive_preview import prepare_member
+
+            temp, path = prepare_member(service.storage if node else None, descriptor, member)
+            stack.enter_context(temp)
+            filename = PureWindowsPath(member).name
+        if path.stat().st_size > MAX_DOCUMENT_BYTES:
+            raise _DocumentTooLarge
+
+        # A download or archive extraction can outlive a role change, move or version change.
+        fresh = get_authorized_telegram_user(auth_db, chat_id)
+        if not can_use_catalog(fresh) or fresh["username"] != user["username"]:
+            raise PermissionError
+        if node is not None:
+            current = service.registry.get_file_by_id(node.id)
+            if (not current or current.deleted_at or current.storage_key != node.storage_key
+                    or current.current_version_id != node.current_version_id
+                    or not _cd_registry_acl_allows(cfg, fresh, current.path, file_id=current.id, service=service)):
+                raise PermissionError
+        elif service is not None and (fresh.get("role") != "admin" or not acl_filter_paths(cfg, fresh, [source])):
+            raise PermissionError
+        yield path, _safe_filename(filename)
+
+
+def _deliver_document(
+    token: str, chat_id: str, auth_db: UserAuthDB, user: Dict[str, Any], cfg: Dict[str, Any], result: Dict[str, Any],
+) -> None:
+    stage = "prepare"
+    try:
+        with chat_action(token, chat_id, "upload_document"):
+            with _prepare_document(cfg, result, auth_db, chat_id, user) as (path, filename):
+                stage = "sendDocument"
+                send_document(token, chat_id, str(path), caption=filename, filename=filename)
+                stage = "cleanup"
+        logger.info("Telegram document sent")
+    except Exception as exc:
+        # Storage errors can contain private paths, and transport errors may contain credentials.
+        detail = str(exc) if isinstance(exc, TelegramAPIError) else type(exc).__name__
+        logger.warning("Telegram document failed (stage=%s, error=%s)", stage, detail)
+        if stage == "cleanup":
+            return  # Telegram already accepted the file.
+        if isinstance(exc, _DocumentTooLarge):
+            message = "Файл больше 50 МБ. Скачайте его через веб-каталог."
+        elif isinstance(exc, PermissionError):
+            message = "Файл недоступен. Проверьте права доступа и повторите поиск."
+        elif isinstance(exc, TelegramAPIError):
+            message = "Не удалось отправить файл в Telegram. Повторите попытку позже."
+        else:
+            message = "Не удалось прочитать файл. Повторите поиск или откройте веб-каталог."
+        send_message(token, chat_id, message, _main_menu(user))
+
+
 def _result_ext(result: Dict[str, Any]) -> str:
     ext = str(result.get("extension") or "").lower()
     if ext:
@@ -1057,7 +1163,7 @@ def open_catalog(
 
 
 def _handle_catalog_callback(
-    token: str, chat_id: str, user: Dict[str, Any], sid: str, parts: List[str]
+    token: str, chat_id: str, user: Dict[str, Any], sid: str, parts: List[str], auth_db: UserAuthDB,
 ) -> None:
     session = CATALOG_SESSIONS.get(sid)
     if not session:
@@ -1094,16 +1200,7 @@ def _handle_catalog_callback(
                 _catalog_update_session(session, path)
                 _send_catalog_view(token, chat_id, sid, session)
             elif subaction == "f" and kind == "f":
-                # Повторная проверка прав перед выдачей: список в сессии мог
-                # устареть после отзыва доступа.
-                if not acl_allows_path(dict(session.get("cfg") or {}), user, path):
-                    send_message(token, chat_id, "Файл недоступен: нет прав.", _main_menu(user))
-                    return
-                try:
-                    with chat_action(token, chat_id, "upload_document"):
-                        send_document(token, chat_id, path, caption=Path(path).name)
-                except Exception as exc:
-                    send_message(token, chat_id, f"Не удалось отправить файл:\n{path}\n{exc}", _main_menu(user))
+                _deliver_document(token, chat_id, auth_db, user, session["cfg"], {"full_path": path})
     elif subaction == "pg" and len(parts) >= 4:
         session["offset"] = int(parts[3])
         _send_catalog_view(token, chat_id, sid, session)
@@ -1277,7 +1374,7 @@ def handle_callback_query(
     action, sid = parts[0], parts[1]
 
     if action == "cat":
-        _handle_catalog_callback(token, chat_id, user, sid, parts)
+        _handle_catalog_callback(token, chat_id, user, sid, parts, auth_db)
         return
 
     session = SEARCH_SESSIONS.get(sid)
@@ -1304,10 +1401,6 @@ def handle_callback_query(
             send_message(token, chat_id, "Результат уже недоступен.", _main_menu(user))
             return
         result = results[index]
-        path = _result_path(result)
-        if not acl_allows_path(dict(session.get("cfg") or {}), user, path):
-            send_message(token, chat_id, "Файл недоступен.", _main_menu(user))
-            return
         _record_result_feedback(
             auth_db=auth_db,
             session=session,
@@ -1318,11 +1411,7 @@ def handle_callback_query(
             rank=index + 1,
             reason="open_file",
         )
-        try:
-            with chat_action(token, chat_id, "upload_document"):
-                send_document(token, chat_id, path, caption=_result_title(result))
-        except Exception as exc:
-            send_message(token, chat_id, f"Не удалось отправить файл:\n{path}\n{exc}", _main_menu(user))
+        _deliver_document(token, chat_id, auth_db, user, session["cfg"], result)
         return
 
     if action == "fb" and len(parts) >= 4:
@@ -1722,6 +1811,16 @@ def main() -> int:
         logger.warning("Не удалось обновить меню команд Telegram: %s", exc)
 
     logger.info("Telegram бот запущен. Ограничение chat_id: %s", allowed_chat_id or "нет")
+    # Scheduled Windows sessions can have a different drive map. Avoid I/O on a missing network drive.
+    drive = PureWindowsPath(str(cfg.get("catalog_path") or "")).drive
+    list_drives = getattr(os, "listdrives", None)
+    if list_drives and len(drive) == 2:
+        try:
+            mounted = any(PureWindowsPath(root).drive.casefold() == drive.casefold() for root in list_drives())
+            logger.info("Telegram document sources (catalog_drive_mounted=%s, cloud=%s)",
+                        mounted, _cloud_drive_acl_active(cfg))
+        except OSError:
+            logger.debug("Не удалось проверить подключение диска каталога")
     offset = 0
     polling_failures = 0
     polling_started = False

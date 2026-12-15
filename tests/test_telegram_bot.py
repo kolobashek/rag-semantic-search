@@ -1,5 +1,6 @@
 import time
 import traceback
+from pathlib import Path
 
 import pytest
 import requests
@@ -684,6 +685,168 @@ def test_telegram_callbacks_recheck_current_groups(employee_chat, monkeypatch, b
                                          "cfg": {"cloud_drive_db_path": "dummy"}, "all_paths": ["closed.pdf"],
                                          "results": [{"full_path": "closed.pdf"}]})
     assert "изменился" in update(12, callback=button)[1]
+
+
+@pytest.fixture
+def telegram_cloud_download(employee_chat, tmp_path, monkeypatch):
+    from rag_catalog.ui import helpers
+
+    db, update, _, _ = employee_chat
+    _create_staff(db, "office1", 12, ["user"])
+    cfg = dict(users_db_path=str(db.db_path), catalog_path=str(tmp_path / "offline"),
+               cloud_drive_db_path=str(tmp_path / "cloud.db"), cloud_drive_storage="local",
+               cloud_drive_storage_root=str(tmp_path / "objects"), cloud_drive_enabled=True)
+    monkeypatch.setattr(helpers, "_CD_SERVICE_CACHE", {})
+    service = helpers._cd_cached_service(cfg)
+    assert service is not None
+    service.registry.ensure_root_folder(root_name="root", source_path=cfg["catalog_path"])
+    sent = []
+
+    def post(url, *, data, files, timeout):
+        assert url.endswith("/sendDocument")
+        filename, stream = files["document"][:2]
+        sent.append((data["chat_id"], filename, stream.read(), Path(stream.name)))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"ok":true}'
+        return response
+
+    monkeypatch.setattr(telegram_bot, "send_chat_action", lambda *a, **kw: None)
+    monkeypatch.setattr(telegram_bot.requests, "post", post)
+
+    def publish(filename, content, member=""):
+        source = tmp_path / filename
+        source.write_bytes(content)
+        node = service.upload_file(filename=filename, source_path=str(source))
+        permission = service.grant_path_permission(subject_type="user", subject_id="office1", path=filename)
+        assert not Path(node["source_path"]).exists()
+        path = node["source_path"] + ("::" + member if member else "")
+        # Legacy metadata can have an offline source path and empty cloud identifiers.
+        result = dict(full_path=path, filename=Path(member or filename).name, cloud_file_id="", cloud_path="")
+        session = dict(cfg=cfg, chat_id="12", username="office1", user=db.get_user(username="office1"),
+                       created_at=time.time())
+        monkeypatch.setitem(telegram_bot.SEARCH_SESSIONS, "cloud", dict(session, results=[result]))
+        catalog = dict(session, all_paths=[path], items=[("f", path)])
+        monkeypatch.setitem(telegram_bot.CATALOG_SESSIONS, "cloud", catalog)
+        return permission["id"]
+
+    return update, service, publish, sent
+
+
+@pytest.mark.parametrize("button", ["open:cloud:0", "cat:cloud:f:0"])
+def test_telegram_downloads_cloud_file_when_source_is_offline(telegram_cloud_download, button):
+    update, _, publish, sent = telegram_cloud_download
+    publish("Справка.pdf", b"%PDF-cloud")
+    reply = update(12, callback=button)
+    assert len(sent) == 1, reply
+    chat_id, filename, content, path = sent[0]
+    assert (chat_id, filename, content) == ("12", "Справка.pdf", b"%PDF-cloud")
+    assert not path.exists()
+
+
+def test_telegram_downloads_only_the_selected_archive_member(telegram_cloud_download, monkeypatch):
+    from rag_catalog.core import archive_preview
+
+    update, _, publish, sent = telegram_cloud_download
+    publish("Пакет.rar", b"archive", member="Сканы/Справка.pdf")
+
+    def extract(archive, member, target):
+        assert archive.read_bytes() == b"archive"
+        assert member == "Сканы/Справка.pdf"
+        target.write_bytes(b"%PDF-member")
+
+    monkeypatch.setattr(archive_preview, "_extract", extract)
+    reply = update(12, callback="open:cloud:0")
+    assert len(sent) == 1, reply
+    chat_id, filename, content, path = sent[0]
+    assert (chat_id, filename, content) == ("12", "Справка.pdf", b"%PDF-member")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace"])
+def test_telegram_rechecks_cloud_file_after_download(telegram_cloud_download, change, tmp_path, monkeypatch):
+    update, service, publish, sent = telegram_cloud_download
+    permission = publish("Справка.pdf", b"%PDF-original")
+    download = service.storage.download_file
+    downloaded = []
+
+    def download_then_change(storage_key, target_path):
+        download(storage_key, target_path)
+        if change == "revoke":
+            assert service.revoke_permission(permission)
+        else:
+            replacement = tmp_path / "new.pdf"
+            replacement.write_bytes(b"%PDF-replacement")
+            service.upload_file(filename="Справка.pdf", source_path=str(replacement))
+        downloaded.append(target_path)
+
+    monkeypatch.setattr(service.storage, "download_file", download_then_change)
+    reply = update(12, callback="open:cloud:0")
+    assert downloaded and not any(path.exists() for path in downloaded)
+    assert not sent
+    assert reply and reply[1]
+
+
+def test_telegram_storage_error_does_not_send_local_copy_or_log_paths(telegram_cloud_download, monkeypatch, caplog):
+    update, service, publish, sent = telegram_cloud_download
+    publish("private.pdf", b"cloud")
+    local = Path(telegram_bot.SEARCH_SESSIONS["cloud"]["results"][0]["full_path"])
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_bytes(b"stale")
+
+    def fail(storage_key, target_path):
+        raise RuntimeError(f"unavailable: {storage_key} {local}")
+
+    monkeypatch.setattr(service.storage, "download_file", fail)
+    reply = update(12, callback="open:cloud:0")
+    assert not sent and "прочитать" in reply[1]
+    assert "stage=prepare" in caplog.text
+    assert "private.pdf" not in reply[1] + caplog.text
+
+
+def test_telegram_send_error_logs_safe_http_status_and_cleans_up(telegram_cloud_download, monkeypatch, caplog):
+    update, _, publish, sent = telegram_cloud_download
+    publish("private.pdf", b"cloud")
+    paths = []
+
+    def fail(url, *, data, files, timeout):
+        paths.append(Path(files["document"][1].name))
+        response = requests.Response()
+        response.status_code = 502
+        response.url = "https://api.telegram.org/botprivate-test-token/sendDocument"
+        return response
+
+    monkeypatch.setattr(telegram_bot.requests, "post", fail)
+    reply = update(12, callback="open:cloud:0")
+    assert not sent and "отправить" in reply[1]
+    assert len(paths) == 1 and not paths[0].exists()
+    assert "stage=sendDocument" in caplog.text and "HTTP 502" in caplog.text
+    assert "private-test-token" not in reply[1] + caplog.text
+
+
+def test_telegram_checks_file_size_before_storage_download(telegram_cloud_download, monkeypatch):
+    update, service, publish, sent = telegram_cloud_download
+    publish("report.pdf", b"12345")
+    monkeypatch.setattr(telegram_bot, "MAX_DOCUMENT_BYTES", 4)
+    monkeypatch.setattr(service.storage, "download_file", lambda *args: pytest.fail("oversized download"))
+    reply = update(12, callback="open:cloud:0")
+    assert not sent and "50 МБ" in reply[1]
+
+
+def test_telegram_catalog_without_cloud_still_sends_local_file(employee_chat, tmp_path, monkeypatch):
+    db, update, _, _ = employee_chat
+    _create_staff(db, "office1", 12, ["user"])
+    file = tmp_path / "report.pdf"
+    file.write_bytes(b"local")
+    session = dict(cfg={"catalog_path": str(tmp_path)}, chat_id="12", username="office1",
+                   results=[{"full_path": str(file)}], created_at=time.time())
+    monkeypatch.setitem(telegram_bot.SEARCH_SESSIONS, "local", session)
+    monkeypatch.setattr(telegram_bot, "send_chat_action", lambda *a, **kw: None)
+    sent = []
+    monkeypatch.setattr(telegram_bot, "send_document",
+                        lambda token, chat, path, **kwargs: sent.append((Path(path).read_bytes(), kwargs["filename"])))
+    update(12, callback="open:local:0")
+    assert sent == [(b"local", "report.pdf")] and file.is_file()
 
 
 # ── sanitization helpers ──────────────────────────────────────────────────
