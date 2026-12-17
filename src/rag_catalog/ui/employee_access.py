@@ -7,13 +7,13 @@ from io import BytesIO
 
 from nicegui import run, ui
 
-from rag_catalog.core.employee_onboarding import normalize_hire_date
 from rag_catalog.core.roles import DEFAULT_EMPLOYEE_ROLE, ROLE_LABELS, manages_employees
 from rag_catalog.integrations.employee_portal import dispatch_notice, employee_office_url, existing_account_instructions
 from rag_catalog.integrations.max_settings import public_bot_link
 
 from .helpers import _telegram_deeplink
 from .state import _get_auth_db
+from .work_shifts_admin import employer_picker, load_shift_journal
 
 
 def employee_roles_select():
@@ -167,45 +167,66 @@ def render_employee_desk(state):
 
             ui.button("Скачать QR-код кабинета", icon="qr_code",
                       on_click=download_qr).props("flat")
-        with ui.expansion("Пригласить сотрудника", icon="person_add").classes("w-full"):
+        with ui.expansion("Пригласить сотрудника", icon="person_add").classes("w-full") as invitation:
             login = ui.input("Логин").props("outlined dense")
             name = ui.input("ФИО").props("outlined dense")
-            org = ui.select(orgs, label="Организация", value=selected).classes("w-full")
+            org = ui.select(orgs, label="Организация доступа", value=selected).classes("w-full")
+            employer_slot = ui.element("div").classes("w-full")
             hire_date = ui.input("Дата приёма").props("type=date outlined dense stack-label clearable")
             roles = employee_roles_select()
             channel = ui.select(channels, label="Куда ведёт приглашение", value="web").classes("w-full")
+            journal = employer = None
 
-            def invite():
+            async def load_employers():
+                nonlocal journal, employer
+                if not invitation.value or journal is not None:
+                    return
+                try:
+                    journal = await load_shift_journal(state)
+                    refs = await run.io_bound(journal.references, state.auth_token)
+                except Exception:
+                    journal = None
+                    ui.notify("Не удалось загрузить работодателей. Откройте приглашение заново.", type="warning")
+                    return
+                with employer_slot:
+                    employer = employer_picker(org, refs)
+                submit.enable()
+
+            async def invite():
                 if not actor() or not org.value or not roles.value or not re.fullmatch(
                         r"[a-z][a-z0-9._-]{2,63}", (login.value or "").strip().lower()):
                     ui.notify("Укажите организацию, роли и логин латиницей длиной от 3 до 64 символов.", type="warning")
-                    return
-                try:
-                    hired = normalize_hire_date(hire_date.value)
-                except ValueError as exc:
-                    ui.notify(str(exc), type="warning")
                     return
                 provider = channel.value
                 if provider == "web":
                     if not portal:
                         ui.notify("Укажите публичный адрес кабинета в настройках сервера.", type="warning")
                         return
-                    result = db.create_account_activation(created_by=actor(), username=login.value,
-                        display_name=name.value or "", organization_id=org.value, roles=list(roles.value), hire_date=hired)
                     base = portal + "/auth/activate#token="
                 else:
-                    result = db.create_employee_invite(admin_username=actor(), username=login.value,
-                        display_name=name.value or "", organization_id=org.value, roles=list(roles.value),
-                        provider=provider, hire_date=hired)
                     bot = state.cfg.get("telegram_bot_link") if provider == "telegram" else public_bot_link(state.cfg)
                     base = str(bot).rstrip("/") + "?start=invite_"
+                submit.disable()
+                try:
+                    result = await run.io_bound(
+                        journal.invite_employee, state.auth_token, username=login.value, provider=provider,
+                        display_name=name.value or "", organization_id=org.value, roles=list(roles.value),
+                        employer_id=employer.value, hire_date=hire_date.value or "",
+                    )
+                except (ValueError, PermissionError) as exc:
+                    ui.notify(str(exc), type="warning")
+                    return
+                finally:
+                    submit.enable()
                 if result.get("ok"):
                     _personal_link(base + result["token"])
                     desk.refresh()
                 else:
                     ui.notify("Проверьте логин и полномочия. Для действующего сотрудника привяжите мессенджер из его кабинета.", type="warning")
 
-            ui.button("Создать приглашение", icon="link", on_click=lambda: confirm_role_grant(roles.value, invite))
+            submit = ui.button("Создать приглашение", icon="link", on_click=lambda: confirm_role_grant(roles.value, invite))
+            submit.disable()
+            invitation.on_value_change(load_employers)
 
         ui.label("Заявки на доступ").classes("text-lg font-semibold")
         pending = db.list_employee_requests(admin_username=admin)

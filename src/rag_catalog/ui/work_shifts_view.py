@@ -14,11 +14,12 @@ from nicegui import run, ui
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_shifts
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
-from rag_catalog.core.work_shifts import STATUS_LABELS, WorkShiftJournal
+from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .shift_payroll_view import open_payroll
-from .state import PageState, _get_auth_db, _log_app_event
-from .work_shifts_admin import edit_employment, open_directory_editor, show_month_sheet, show_shift_administration, show_shift_history
+from .state import PageState, _log_app_event
+from .work_shifts_admin import (edit_employment, load_shift_journal, open_directory_editor,
+                                show_month_sheet, show_shift_administration, show_shift_history)
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
 from .work_shifts_pay import shift_work_editor
 
@@ -153,13 +154,12 @@ def render_work_shifts(state: PageState) -> None:
                     return next((r["id"] for r in references if r["kind"] == "organization"
                                  and r["organization_id"] == org.value and r["name"] == inputs["organization"].value), None)
 
-                async def employment(employee=None):
+                async def employment():
                     scope = org.value
                     if scope not in managed_orgs or not employer_id():
                         return
                     with editor_card:
-                        saved = await edit_employment(journal, call, scope, error, employee=employee,
-                                                      employer_id=employer_id())
+                        saved = await edit_employment(journal, call, scope, error, employer_id=employer_id())
                     if scope == org.value:
                         await refresh_people(select=saved)
 
@@ -182,10 +182,7 @@ def render_work_shifts(state: PageState) -> None:
                                     category.value = None
                                     users.update(people)
                                     employee_filter.set_options({"": "Все сотрудники", **users})
-                                    if employer_id():
-                                        await employment(value)
-                                    else:
-                                        await refresh_people(select=value)
+                                    await refresh_people(select=value)
                             else:
                                 refs = await call(journal.references)
                                 if org.value == saved_org:
@@ -194,7 +191,8 @@ def render_work_shifts(state: PageState) -> None:
                                     pair(key)
 
                         with editor_card:
-                            open_directory_editor(journal, call, {scope: organizations[scope]}, key, added, error)
+                            open_directory_editor(journal, call, {scope: organizations[scope]}, key, added, error,
+                                                  references=references, employer_id=employer_id())
 
                     buttons = []
                     with field.add_slot("append"):
@@ -211,7 +209,7 @@ def render_work_shifts(state: PageState) -> None:
                 category = ui.select(CATEGORIES, label="Категория сотрудника", clearable=True).classes("w-full")
                 picker("employee", "Сотрудник", "Добавить сотрудника")
                 inputs["shift_number"] = ui.select({1: "1", 2: "2", 3: "3"}, label="Номер смены", value=row.get("shift_number", 1))
-                periods_button = ui.button("Периоды работы", icon="date_range", on_click=lambda: employment()).props("flat no-caps")
+                periods_button = ui.button("Периоды работы", icon="date_range", on_click=employment).props("flat no-caps")
                 for key, label, action in (("equipment", "Техника / госномер", "Добавить технику"),
                                            ("workplace", "Объект", "Добавить объект"), ("partner", "Контрагент", "Добавить контрагента")):
                     picker(key, label, action)
@@ -371,6 +369,8 @@ def render_work_shifts(state: PageState) -> None:
                     return
                 if version != roster_version or context != roster_context():
                     return
+                if select and ready and select not in people:
+                    ui.notify("Сотрудник недоступен на дату смены в выбранной организации.", type="warning")
                 current = row.get("employee") if initial else (select or driver.value)
                 if not manager:
                     current = (state.current_user or {}).get("username")
@@ -573,12 +573,6 @@ def render_work_shifts(state: PageState) -> None:
         offset = max(0, offset + delta * 50)
         await refresh()
 
-    async def load_journal():
-        root = Path(__file__).resolve().parents[3]
-        path = root / (state.cfg.get("work_shifts_db_path") or "data/work_shifts.db")
-        auth = await run.io_bound(_get_auth_db, state)
-        return await run.io_bound(WorkShiftJournal, path, auth)
-
     financial = can_use_payroll(state.current_user)
     if not can_use_shifts(state.current_user):
         if financial:
@@ -586,7 +580,7 @@ def render_work_shifts(state: PageState) -> None:
                 nonlocal journal
                 try:
                     if journal is None:
-                        journal = await load_journal()
+                        journal = await load_shift_journal(state)
                     await open_payroll(journal, call, error)
                 except Exception as exc:
                     error(exc)
@@ -660,7 +654,7 @@ def render_work_shifts(state: PageState) -> None:
     async def initialize():
         nonlocal journal, users, managed_orgs
         try:
-            journal = await load_journal()
+            journal = await load_shift_journal(state)
             if financial:
                 payroll_button.enable()
             users = await call(journal.users)

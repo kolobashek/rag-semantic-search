@@ -12,6 +12,7 @@ import qrcode
 from PIL import Image, ImageChops
 
 from rag_catalog.core.user_auth_db import UserAuthDB
+from rag_catalog.core.work_shifts import WorkShiftJournal
 from scripts.pilot_ui_smoke import SRC, _browser_executable, _free_port, _prepare_contour, _wait_http
 
 PORTAL = "https://office.example"
@@ -187,6 +188,9 @@ def test_screen_back_forward_keeps_url_and_active_screen_together(office, pages)
 def test_invited_driver_only_sees_personal_telegram_and_public_qr(office, pages, tmp_path):
     _, url, auth, password = office
     admin, employee = pages
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    token = auth.create_session(username=ADMIN)
+    journal.save_reference(token, "organization", "Предприятие", organization_id="north")
     sign_in(admin, url, ADMIN, password)
     admin.get_by_role("button", name="Сотрудники").click()
     desk = admin.get_by_role("dialog")
@@ -204,12 +208,16 @@ def test_invited_driver_only_sees_personal_telegram_and_public_qr(office, pages,
     ).all_inner_texts() == ["Водитель"]
     invite.get_by_label("Логин", exact=True).fill("web-invited")
     invite.get_by_label("ФИО", exact=True).fill("Приглашённый водитель")
+    invite.get_by_label("Работодатель", exact=True).click()
+    admin.get_by_role("option", name="Предприятие", exact=True).click()
     invite.get_by_label("Дата приёма", exact=True).fill("2024-02-29")
     invite.get_by_role("button", name="Создать приглашение").click()
     field = admin.get_by_label("Одноразовая ссылка")
     personal_link = field.input_value()
     field.locator("xpath=ancestor::*[@role='dialog'][1]").get_by_role("button", name="Закрыть").click()
     assert auth.get_user(username="web-invited")["status"] == "pending"
+    period, = journal.employment_periods(token, "north", "web-invited")
+    assert (period["employer"], period["hired_on"], period["dismissed_on"]) == ("Предприятие", "2024-02-29", "")
     desk.get_by_text("Организации и права сотрудников", exact=True).click()
     desk.get_by_text("Приглашённый водитель", exact=True).click()
     date_field = desk.get_by_label("Дата приёма", exact=True).locator("visible=true")

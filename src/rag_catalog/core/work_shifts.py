@@ -305,6 +305,14 @@ class WorkShiftJournal:
     def save_employment(self, token, *, organization_id, employee, employer_id, hired_on,
                         dismissed_on="", period_id=None, revision=None):
         user = self._user(token)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._write_employment(conn, user, organization_id=organization_id, employee=employee,
+                                          employer_id=employer_id, hired_on=hired_on, dismissed_on=dismissed_on,
+                                          period_id=period_id, revision=revision)
+
+    def _write_employment(self, conn, user, *, organization_id, employee, employer_id, hired_on,
+                          dismissed_on="", period_id=None, revision=None, new_employee=False):
         if not _manager(user, organization_id):
             raise PermissionError("Периоды работы ведёт диспетчер организации")
         if not hired_on:
@@ -313,34 +321,33 @@ class WorkShiftJournal:
         end = _day(dismissed_on) if dismissed_on else ""
         if end and end < start:
             raise ValueError("Дата увольнения не может быть раньше даты приёма")
-        with self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        if not new_employee:
             self._employee_name(conn, user, organization_id, employee, previous=employee if period_id else "")
-            old = None
-            if period_id is not None:
-                old = conn.execute("""SELECT p.employer_id FROM shift_employment_periods p
-                    JOIN shift_references r ON r.id=p.employer_id
-                    WHERE p.id=? AND p.employee=? AND p.revision=? AND r.organization_id=?""",
-                    (period_id, employee, revision, organization_id)).fetchone()
-                if not old:
-                    raise ValueError("Период работы изменён или недоступен. Обновите список.")
-            if not conn.execute("""SELECT 1 FROM shift_references WHERE id=? AND organization_id=?
-                    AND kind='organization' AND (archived=0 OR id=?)""",
-                    (employer_id, organization_id, old[0] if old else None)).fetchone():
-                raise ValueError("Выберите организацию из справочника журнала")
-            if conn.execute("""SELECT 1 FROM shift_employment_periods
-                    WHERE employee=? AND employer_id=? AND id<>?
-                    AND (?='' OR hired_on<=?) AND (dismissed_on='' OR dismissed_on>=?) LIMIT 1""",
-                    (employee, employer_id, period_id or 0, end, end, start)).fetchone():
-                raise ValueError("Периоды работы в одной организации не должны пересекаться")
-            values = (employer_id, start, end, user["username"], datetime.now(timezone.utc).isoformat())
-            if old:
-                conn.execute("""UPDATE shift_employment_periods SET employer_id=?,hired_on=?,dismissed_on=?,
-                    updated_by=?,updated_at=?,revision=revision+1 WHERE id=?""", (*values, period_id))
-                return period_id
-            return conn.execute("""INSERT INTO shift_employment_periods
-                (employer_id,hired_on,dismissed_on,updated_by,updated_at,employee) VALUES(?,?,?,?,?,?)""",
-                (*values, employee)).lastrowid
+        old = None
+        if period_id is not None:
+            old = conn.execute("""SELECT p.employer_id FROM shift_employment_periods p
+                JOIN shift_references r ON r.id=p.employer_id
+                WHERE p.id=? AND p.employee=? AND p.revision=? AND r.organization_id=?""",
+                (period_id, employee, revision, organization_id)).fetchone()
+            if not old:
+                raise ValueError("Период работы изменён или недоступен. Обновите список.")
+        if not conn.execute("""SELECT 1 FROM shift_references WHERE id=? AND organization_id=?
+                AND kind='organization' AND (archived=0 OR id=?)""",
+                (employer_id, organization_id, old[0] if old else None)).fetchone():
+            raise ValueError("Выберите организацию из справочника журнала")
+        if conn.execute("""SELECT 1 FROM shift_employment_periods
+                WHERE employee=? AND employer_id=? AND id<>?
+                AND (?='' OR hired_on<=?) AND (dismissed_on='' OR dismissed_on>=?) LIMIT 1""",
+                (employee, employer_id, period_id or 0, end, end, start)).fetchone():
+            raise ValueError("Периоды работы в одной организации не должны пересекаться")
+        values = (employer_id, start, end, user["username"], datetime.now(timezone.utc).isoformat())
+        if old:
+            conn.execute("""UPDATE shift_employment_periods SET employer_id=?,hired_on=?,dismissed_on=?,
+                updated_by=?,updated_at=?,revision=revision+1 WHERE id=?""", (*values, period_id))
+            return period_id
+        return conn.execute("""INSERT INTO shift_employment_periods
+            (employer_id,hired_on,dismissed_on,updated_by,updated_at,employee) VALUES(?,?,?,?,?,?)""",
+            (*values, employee)).lastrowid
 
     def _employee_name(self, conn, user, org, employee, *, previous=""):
         manager = _manager(user, org)
@@ -707,14 +714,21 @@ class WorkShiftJournal:
                                                 for p in periods.get((key, person["username"]), ())]
         return result
 
-    def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None, **data) -> str:
-        self._user(token)
+    def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None,
+                      employer_id=None, **data) -> str:
+        user = self._user(token)
         org = data.get("organization_id", "default")
+        if employer_id is not None and not data.get("create"):
+            raise ValueError("Для изменения места работы откройте «Периоды работы»")
         if categories is not None and (not isinstance(categories,list) or any(c not in ops.CATEGORIES for c in categories)):
             raise ValueError("Неизвестная категория сотрудника")
         records = ops.licence_rows(licences) if licences is not None else None
+        hired = normalize_hire_date(hire_date) if hire_date is not None else None
 
-        def set_categories(conn, key):
+        def save_details(conn, key):
+            if employer_id is not None:
+                self._write_employment(conn, user, organization_id=org, employee=key, employer_id=employer_id,
+                                       hired_on=hired, new_employee=True)
             ops.replace_licences(conn,org,key,records)
             if categories is not None:
                 conn.execute("DELETE FROM shift_staff_categories WHERE organization_id=? AND employee=?", (org,key))
@@ -726,7 +740,6 @@ class WorkShiftJournal:
             name = str(data.get("display_name") or "").strip()
             if not name or len(name) > 200:
                 raise ValueError("Укажите ФИО сотрудника (до 200 символов)")
-            hired = normalize_hire_date(hire_date) if hire_date is not None else None
             with self._connection() as conn:
                 if data.get("create"):
                     key = "staff:" + uuid4().hex
@@ -738,13 +751,44 @@ class WorkShiftJournal:
                                            WHERE id=? AND organization_id=?""",
                                         (name, int(bool(data.get("archived"))), hired, key, org)).rowcount:
                         raise ValueError("Сотрудник не найден")
-                set_categories(conn,key)
+                save_details(conn, key)
             return key
-        self.auth.save_driver(token, hire_date=hire_date, **data)
         key = data["username"].strip().lower()
+        if data.get("create") and key.startswith("staff:"):
+            raise ValueError("Префикс staff: зарезервирован для сотрудников без входа")
+        if employer_id is None:
+            self.auth.save_driver(token, hire_date=hired, **data)
+            with self._connection() as conn:
+                save_details(conn, key)
+            return key
         with self._connection() as conn:
-            set_categories(conn,key)
+            # Stage journal changes first: an invalid employer cannot leave a new login behind.
+            conn.execute("BEGIN IMMEDIATE")
+            save_details(conn, key)
+            self.auth.save_driver(token, hire_date=hired, **data)
         return key
+
+    def invite_employee(self, token, *, provider, username, display_name, organization_id, roles,
+                        hire_date="", employer_id=None):
+        user = self._user(token)
+        fields = dict(username=username.strip().lower(), display_name=display_name,
+                      organization_id=organization_id, roles=roles, hire_date=normalize_hire_date(hire_date))
+
+        def invite():
+            if provider == "web":
+                return self.auth.create_account_activation(created_by=user["username"], **fields)
+            return self.auth.create_employee_invite(admin_username=user["username"], provider=provider, **fields)
+
+        if employer_id is None:
+            return invite()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._write_employment(conn, user, organization_id=organization_id, employee=fields["username"],
+                                   employer_id=employer_id, hired_on=fields["hire_date"], new_employee=True)
+            result = invite()
+            if not result.get("ok"):
+                conn.rollback()
+            return result
 
     def rates(self, token, *, organization_id, work_date, equipment="", workplace=""):
         if organization_id not in self.organizations(token):

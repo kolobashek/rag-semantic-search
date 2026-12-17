@@ -138,6 +138,43 @@ def test_offline_hire_date_in_directory(office, pages):
     expect(row).not_to_contain_text("15.03.2025")
 
 
+def test_directory_employer_follows_journal_and_requires_hire_date(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    token = auth.create_session(username=root)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for key, name in (("desk-east", "Восток"), ("desk-west", "Запад")):
+        assert auth.create_employee_organization(admin_username=root, organization_id=key, name="Журнал " + name)["ok"]
+        journal.save_reference(token, "organization", name, organization_id=key)
+    sign_in(page, url, root, password)
+    page.get_by_role("button", name="Управление", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_role("tab", name="Сотрудники").click()
+    desk.get_by_role("button", name="Добавить сотрудника").click()
+    card = page.get_by_role("dialog").last
+    card.get_by_label("ФИО", exact=True).fill("Сотрудник Запада")
+    employer = card.locator(".q-select").filter(has_text="Работодатель")
+    for name in ("Восток", "Запад"):
+        card.get_by_label("Организация журнала", exact=True).click()
+        page.get_by_role("option", name="Журнал " + name, exact=True).click()
+        expect(employer).not_to_contain_text("Восток")
+        employer.click()
+        expect(page.get_by_role("option")).to_have_count(1)
+        page.get_by_role("option", name=name, exact=True).click()
+        expect(employer).to_contain_text(name)
+    save = card.get_by_role("button", name="Сохранить", exact=True)
+    save.click()
+    expect(page.get_by_text("Укажите дату приёма в организацию", exact=True)).to_be_visible()
+    card.get_by_label("Дата приёма", exact=True).fill("2026-03-15")
+    save.click()
+    expect(card.get_by_label("ФИО", exact=True)).to_be_hidden()
+    people = journal.users(token, organization_id="desk-west", organization="Запад", work_date="2026-03-15")
+    assert list(people.values()) == ["Сотрудник Запада (без входа)"]
+
+
 def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     from playwright.sync_api import expect
     _, url, auth, password = office
@@ -315,11 +352,11 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     form.get_by_role("button", name="Добавить сотрудника", exact=True).click()
     card = page.get_by_role("dialog").filter(has_text="Создать учётную запись для входа")
     card.get_by_label("ФИО", exact=True).fill("Новый сотрудник Беты")
+    expect(card.locator(".q-select").filter(has_text="Работодатель")).to_contain_text("Бета")
     card.get_by_label("Дата приёма", exact=True).fill("2026-03-01")
     card.get_by_role("button", name="Сохранить", exact=True).click()
-    expect(child.get_by_label("Дата приёма", exact=True)).to_have_value("2026-03-01")
-    child.get_by_role("button", name="Сохранить период").click()
     expect(actual).to_have_value("Новый сотрудник Беты (без входа)")
+    expect(child).to_have_count(0)
     form.get_by_role("button", name="Отмена", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()

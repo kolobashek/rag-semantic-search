@@ -296,6 +296,66 @@ def test_employee_hire_date_is_optional_and_clearable(company_journal, offline):
     assert person()["hire_date"] == ""
 
 
+@pytest.mark.parametrize("offline", [True, False])
+def test_employee_creation_opens_one_period_and_filters_by_start(company_journal, offline):
+    journal, tokens = company_journal
+    t = tokens["mixed"]
+    for name in ("Альфа", "Бета"):
+        journal.save_reference(t, "organization", name, organization_id="north")
+    employer = next(r["id"] for r in journal.references(t) if r["name"] == "Бета")
+    fields = dict(offline=offline, organization_id="north", display_name="Новый сотрудник")
+    key = journal.save_employee(t, **fields, create=True, username=" Newbie ", password="test-only-password",
+                                employer_id=employer, hire_date="2026-03-15")
+    journal.save_employee(t, **fields, username=key, hire_date="2026-03-15")
+    with pytest.raises(ValueError, match="Периоды работы"):
+        journal.save_employee(t, **fields, username=key, employer_id=employer, hire_date="2026-03-16")
+    periods = journal.employment_periods(t, "north", key)
+    assert [(p["employer_id"], p["hired_on"], p["dismissed_on"]) for p in periods] == [(employer, "2026-03-15", "")]
+    for name, day, visible in (("Бета", "2026-03-14", False), ("Бета", "2026-03-15", True),
+                               ("Бета", "2027-01-01", True), ("Альфа", "2026-03-15", False)):
+        assert (key in journal.users(t, organization_id="north", organization=name, work_date=day)) == visible
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_initial_employment_rejects_bad_input_without_creating_employee(company_journal, offline):
+    journal, tokens = company_journal
+    root, t = tokens["root"], tokens["mixed"]
+    for scope, kind, name in (("north", "organization", "Альфа"), ("south", "organization", "Юг"),
+                              ("north", "workplace", "Объект"), ("north", "organization", "Архив")):
+        journal.save_reference(root, kind, name, organization_id=scope)
+    refs = {r["name"]: r for r in journal.references(root)}
+    journal.save_reference(root, "organization", "Архив", organization_id="north", archived=True,
+                           record_id=refs["Архив"]["id"], revision=refs["Архив"]["revision"])
+    fields = dict(offline=offline, create=True, username="newbie", display_name="Не сохранять",
+                  password="test-only-password", organization_id="north")
+    before = journal.employees(t)
+    for name, day in (("Альфа", ""), ("Альфа", "2026-02-29"), ("Юг", "2026-03-01"),
+                      ("Объект", "2026-03-01"), ("Архив", "2026-03-01")):
+        with pytest.raises(ValueError):
+            journal.save_employee(t, **fields, employer_id=refs[name]["id"], hire_date=day)
+    assert journal.employees(t) == before
+    with pytest.raises(ValueError, match="логин"):
+        journal.save_employee(t, **dict(fields, offline=False, username="northie"),
+                              employer_id=refs["Альфа"]["id"], hire_date="2026-03-01")
+    with journal._connection() as conn:
+        assert not conn.execute("SELECT 1 FROM shift_employment_periods").fetchone()
+
+
+@pytest.mark.parametrize("provider", ["web", "telegram", "max"])
+def test_invitation_with_employment_cannot_attach_to_existing_login(company_journal, provider):
+    journal, tokens = company_journal
+    t = tokens["root"]
+    journal.save_reference(t, "organization", "Работодатель", organization_id="north")
+    employer = journal.references(t)[0]["id"]
+    fields = dict(organization_id="north", display_name="Приглашённый", provider=provider,
+                  employer_id=employer, roles=["driver"], hire_date="2026-03-01")
+    assert not journal.invite_employee(t, **fields, username="northie")["ok"]
+    assert journal.employment_periods(t, "north", "northie") == []
+    assert journal.invite_employee(t, **fields, username=" Newbie ")["ok"]
+    period, = journal.employment_periods(t, "north", "newbie")
+    assert (period["employer_id"], period["hired_on"], period["dismissed_on"]) == (employer, "2026-03-01", "")
+
+
 def test_legacy_offline_staff_gets_blank_hire_date(company_journal):
     journal, tokens = company_journal
     key = journal.save_employee(tokens["mixed"], offline=True, organization_id="north",

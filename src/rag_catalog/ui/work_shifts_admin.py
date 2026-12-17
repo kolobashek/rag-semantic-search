@@ -1,11 +1,14 @@
 """Dispatcher directories and immutable waybill history in the existing UI shell."""
 
 from datetime import date
+from pathlib import Path
 
 from nicegui import run, ui
 
-from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS
+from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
 from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LICENCES, MARKS
+
+from .state import _get_auth_db
 
 FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", work_date="Дата", shift_number="Смена",
                     assigned_employee="Назначенный сотрудник", assigned_employee_name="ФИО по назначению",
@@ -42,6 +45,31 @@ def licence_fields():
     return read,load
 
 
+async def load_shift_journal(state):
+    root = Path(__file__).resolve().parents[3]
+    path = root / (state.cfg.get("work_shifts_db_path") or "data/work_shifts.db")
+    auth = await run.io_bound(_get_auth_db, state)
+    return await run.io_bound(WorkShiftJournal, path, auth)
+
+
+def _employer_options(references, scope):
+    return {r["id"]: r["name"] for r in references
+            if r["kind"] == "organization" and r["organization_id"] == scope and not r.get("archived")}
+
+
+def employer_picker(org, references, initial=None):
+    employer = ui.select({}, label="Работодатель", clearable=True).classes("w-full")
+
+    def update(selected=None):
+        options = _employer_options(references, org.value)
+        employer.set_options(options, value=selected if selected in options else None)
+        employer.set_enabled(bool(options))
+
+    update(initial)
+    org.on_value_change(lambda: update())
+    return employer
+
+
 def _period_dates(period):
     start = date.fromisoformat(period["hired_on"]).strftime("%d.%m.%Y")
     if not period["dismissed_on"]:
@@ -52,8 +80,7 @@ def _period_dates(period):
 async def edit_employment(journal, call, org, report, *, employee=None, employer_id=None):
     """Edit a dated roster without changing account roles or existing waybills."""
     try:
-        employers = {r["id"]: r["name"] for r in await call(journal.references)
-                     if r["kind"] == "organization" and r["organization_id"] == org}
+        employers = _employer_options(await call(journal.references), org)
         people = {r["username"]: r for r in await call(journal.employees) if org in r["organization_ids"]}
     except Exception as exc:
         report(exc)
@@ -146,7 +173,8 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
     return result
 
 
-def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False):
+def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
+                          references=(), employer_id=None):
     row = row or {}
     employee = kind == "employee"
     if employee and row and not row["editable"]:
@@ -158,7 +186,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
         titles = {"employee": "Сотрудник", "organization": "Организация в путевом листе", "equipment": "Техника",
                   "partner": "Контрагент", "workplace": "Объект"}
         ui.label("Запись справочника" if choose_kind else titles[kind]).classes("text-lg")
-        org = ui.select(organizations, label="Организация сотрудника" if employee else "Организация журнала",
+        org = ui.select(organizations, label="Организация журнала",
                         value=existing_org or default_org).classes("w-full")
         org.set_enabled(not row)
         org.set_visibility(len(organizations) > 1)
@@ -168,7 +196,9 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
             username = ui.input("Логин", value=row.get("username", "")).classes("w-full")
             username.set_enabled(not row)
             name = ui.input("ФИО", value=row.get("display_name", "")).classes("w-full")
-            hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
+            with ui.row().classes("w-full gap-3 items-center"):
+                employer = employer_picker(org, references, employer_id).classes("flex-1 min-w-48") if not row else None
+                hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
             read_docs,load_docs = licence_fields()
@@ -206,6 +236,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                     value = (username.value or "").strip().lower()
                     value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
                                        licences=read_docs(), username=value, display_name=name.value or "",
+                                       employer_id=employer.value if employer is not None else None,
                                        hire_date=hire_date.value or "", password=password.value or "", create=not row,
                                        archived=archived.value, organization_id=org.value)
                     password.set_value("")
@@ -281,7 +312,8 @@ async def show_shift_administration(state, journal):
                 row = dict(row, organization_ids=[scope], hire_date=row["hire_dates"].get(scope, ""),
                            categories=categories.get(row["username"], []))
             row = dict(row, licences=await call(journal.staff_licences, scope, row["username"]))
-        open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(), report, row=row)
+        open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
+                              report, row=row, references=refs.rows)
 
     async def edit_categories():
         if not staff.selected:
