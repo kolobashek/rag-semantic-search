@@ -25,6 +25,58 @@ def db(tmp_path, monkeypatch):
     return store
 
 
+def test_hire_date_is_scoped_and_independent_of_login_and_roles(db):
+    def dates(actor):
+        return next(u["hire_dates"] for u in db.list_managed_employees(admin_username=actor)
+                    if u["username"] == "newcomer")
+
+    invite = db.create_account_activation(created_by="owner", username="newcomer", display_name="New",
+                                          organization_id="north", hire_date="2024-02-29")
+    assert invite["ok"]
+    assert db.activate_account(token=invite["token"], new_password="new-password")["ok"]
+    assert db.set_employee_org_roles(admin_username="owner", username="newcomer", organization_id="default",
+                                     roles=["driver"])["ok"]
+    default = dict(username="newcomer", organization_id="default", hire_date="2026-03-10")
+    assert not db.set_employee_hire_date(admin_username="manager", **default)["ok"]
+    assert db.set_employee_hire_date(admin_username="owner", **default)["ok"]
+    assert dates("owner") == {"north": "2024-02-29", "default": "2026-03-10"}
+    assert dates("manager") == {"north": "2024-02-29"}
+    assert not db.set_employee_hire_date(admin_username="newcomer", username="newcomer",
+                                         organization_id="north", hire_date="")["ok"]
+    assert db.set_employee_org_roles(admin_username="owner", username="newcomer", organization_id="north",
+                                     roles=["dispatcher"])["ok"]
+    assert dates("manager") == {"north": "2024-02-29"}
+    assert db.set_employee_hire_date(admin_username="manager", username="newcomer",
+                                     organization_id="north", hire_date="")["ok"]
+    assert dates("owner") == {"default": "2026-03-10"}
+    assert db.get_user(username="newcomer")["organization_roles"]["north"] == ["dispatcher"]
+    assert all("hire_dates" not in u for u in db.list_users())
+
+
+def test_hire_date_validation_and_messenger_invitation(db):
+    values = dict(admin_username="manager", username="invitee", provider="telegram", organization_id="north")
+    with pytest.raises(ValueError, match="дату приёма"):
+        db.create_employee_invite(**values, hire_date="2025-02-29")
+    assert not db.get_user(username="invitee")
+    assert db.create_employee_invite(**values, hire_date="2025-02-28")["ok"]
+    assert db.create_employee_invite(**values, renew_pending=True)["ok"]
+    staff = {u["username"]: u for u in db.list_managed_employees(admin_username="manager")}
+    assert staff["invitee"]["hire_dates"] == {"north": "2025-02-28"}
+
+
+def test_existing_memberships_keep_roles_and_default_new_hire_dates_to_empty(db):
+    with db._connect() as conn:
+        conn.execute("DROP TRIGGER employee_membership_after_insert")
+        conn.execute("ALTER TABLE employee_memberships DROP COLUMN hire_date")
+        conn.execute("""CREATE TRIGGER employee_membership_after_insert AFTER INSERT ON users BEGIN
+                     INSERT INTO employee_memberships VALUES(NEW.username,'default',NEW.roles_json); END""")
+        conn.execute("UPDATE schema_meta SET schema_version=7 WHERE db_kind='user_auth'")
+    migrated = UserAuthDB(str(db.db_path))
+    assert migrated.get_user(username="manager")["organization_roles"] == {"north": ["admin"]}
+    assert all(not row["hire_dates"] for row in migrated.list_managed_employees(admin_username="owner"))
+    assert migrated.admin_create_user(username="after-upgrade", role="driver", password="testing")
+
+
 def test_scoped_admin_cannot_grant_system_or_other_organization_access(db):
     manager = db.login(username="manager", password="testing")
     assert manager["organization_roles"] == {"north": ["admin"]}

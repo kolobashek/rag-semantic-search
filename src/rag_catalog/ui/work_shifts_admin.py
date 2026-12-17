@@ -64,6 +64,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
             username = ui.input("Логин", value=row.get("username", "")).classes("w-full")
             username.set_enabled(not row)
             name = ui.input("ФИО", value=row.get("display_name", "")).classes("w-full")
+            hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
             read_docs,load_docs = licence_fields()
@@ -99,9 +100,10 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                     raise ValueError("Выберите организацию")
                 if employee:
                     value = (username.value or "").strip().lower()
-                    value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,licences=read_docs(),
-                                       username=value, display_name=name.value or "",
-                               password=password.value or "", create=not row, archived=archived.value, organization_id=org.value)
+                    value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
+                                       licences=read_docs(), username=value, display_name=name.value or "",
+                                       hire_date=hire_date.value or "", password=password.value or "", create=not row,
+                                       archived=archived.value, organization_id=org.value)
                     password.set_value("")
                 else:
                     if kind_field.value=="equipment" and not archived.value and not (eq_category.value and doc_mark.value and doc_kind.value):
@@ -147,7 +149,20 @@ async def show_shift_administration(state, journal):
 
     async def employee_editor(row=None):
         if row and row["editable"]:
-            row = dict(row,licences=await call(journal.staff_licences,row["organization_ids"][0],row["username"]))
+            scope = row["organization_ids"][0]
+            if len(row["organization_ids"]) > 1:
+                with ui.dialog() as choose, ui.card():
+                    ui.label(row["display_name"])
+                    for key in row["organization_ids"]:
+                        ui.button(organizations[key], on_click=lambda key=key: choose.submit(key)).props("flat")
+                scope = await choose
+                choose.delete()
+                if not scope:
+                    return
+                categories = await call(journal.qualifications, scope)
+                row = dict(row, organization_ids=[scope], hire_date=row["hire_dates"].get(scope, ""),
+                           categories=categories.get(row["username"], []))
+            row = dict(row, licences=await call(journal.staff_licences, scope, row["username"]))
         open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(), report, row=row)
 
     async def edit_categories():
@@ -201,8 +216,16 @@ async def show_shift_administration(state, journal):
             report(exc)
 
     async def refresh_employees():
+        def display_dates(person):
+            dates = []
+            for key, value in person["hire_dates"].items():
+                day = date.fromisoformat(value).strftime("%d.%m.%Y")
+                dates.append(f"{organizations[key]}: {day}" if len(person["organization_ids"]) > 1 else day)
+            return "; ".join(dates) or "—"
+
         try:
             staff.rows = [dict(r, login="" if r.get("offline") else r["username"],
+                               hire_date_label=display_dates(r),
                                state=("Без входа" if r.get("offline") else "Активен") if r["status"] == "active" else "Отключён")
                           for r in await call(journal.employees)]
             staff.selected = []
@@ -250,9 +273,11 @@ async def show_shift_administration(state, journal):
                 with ui.row():
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
                     ui.button("Допуски",icon="badge",on_click=edit_categories).props("flat")
-                    ui.button(icon="edit", on_click=lambda: employee_editor(staff.selected[0]) if staff.selected else None).props("flat").tooltip("Изменить или архивировать сотрудника")
+                    ui.button(icon="edit", on_click=lambda: employee_editor(staff.selected[0]) if staff.selected else None).props(
+                        "flat aria-label='Изменить сотрудника'").tooltip("Изменить или архивировать сотрудника")
                     ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
-                staff = ui.table(columns=columns((("login", "Логин"), ("display_name", "ФИО"), ("state", "Статус"))),
+                staff = ui.table(columns=columns((("login", "Логин"), ("display_name", "ФИО"),
+                                                   ("hire_date_label", "Дата приёма"), ("state", "Статус"))),
                                  rows=[], row_key="username", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
             with ui.tab_panel(history_tab):
                 ui.button(icon="refresh", on_click=lambda: refresh_history()).props("flat").tooltip("Обновить историю")

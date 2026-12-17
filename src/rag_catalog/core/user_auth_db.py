@@ -24,6 +24,7 @@ from .employee_onboarding import (
     _all_in_scope,
     _audit,
     _binding,
+    _hire_dates,
     _memberships,
     _scope,
     assign_new_membership,
@@ -31,6 +32,7 @@ from .employee_onboarding import (
     finish_employee_referral,
     issue_activation,
     migrate_employee_onboarding,
+    normalize_hire_date,
     normalize_sender_id,
     project_roles,
     token_hash,
@@ -44,7 +46,7 @@ MIN_SESSION_TTL_DAYS = 1
 MAX_SESSION_TTL_DAYS = 7
 SESSION_TTL_SETTING_KEY = "session_ttl_days"
 SHOW_SYSTEM_FILES_SETTING_KEY = "show_system_files_for_admin"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 LOGIN_MAX_FAILURES = 5
 LOGIN_FAILURE_WINDOW_SECONDS = 5 * 60
 LOGIN_LOCKOUT_SECONDS = 15 * 60
@@ -1440,7 +1442,7 @@ class UserAuthDB(EmployeeOnboarding):
                 ).fetchall()
                 return [dict(row) for row in rows]
 
-    def list_users(self) -> list[Dict[str, Any]]:
+    def list_users(self, *, hire_date_orgs=()) -> list[Dict[str, Any]]:
         with self._lock:
             with self._connect() as conn:
                 rows = conn.execute(
@@ -1452,8 +1454,11 @@ class UserAuthDB(EmployeeOnboarding):
                     """
                 ).fetchall()
                 users = [self._with_roles(conn, dict(row)) for row in rows]
+                dates = _hire_dates(conn, hire_date_orgs) if hire_date_orgs else {}
                 for user in users:
                     username = str(user.get("username") or "")
+                    if hire_date_orgs:
+                        user["hire_dates"] = dates.get(username, {})
                     user["groups"] = self._list_user_groups_conn(conn, username, active_only=False)
                     user["group_ids"] = [str(group["id"]) for group in user["groups"] if group.get("status") == "active"]
                 return users
@@ -1657,6 +1662,7 @@ class UserAuthDB(EmployeeOnboarding):
         create: bool = False,
         archived: bool = False,
         organization_id: str = DEFAULT_ORG,
+        hire_date: str | None = None,
     ) -> None:
         """Dispatcher-scoped account changes; authorization and mutation share a transaction."""
         usr, name = str(username).strip().lower(), str(display_name).strip()
@@ -1689,7 +1695,7 @@ class UserAuthDB(EmployeeOnboarding):
                     conn.execute("""INSERT INTO users(username,display_name,password_hash,role,roles_json,
                         status,must_change_password,created_at,verified_at) VALUES(?,?,?,?,?,?,1,?,?)""",
                         (usr, name, _hash_password(password), "driver", '["driver"]', "active", now, now))
-                    assign_new_membership(conn, usr, organization_id, ["driver"])
+                    assign_new_membership(conn, usr, organization_id, ["driver"], hire_date=hire_date)
                 else:
                     if not target:
                         raise ValueError("Сотрудник не найден")
@@ -1703,6 +1709,9 @@ class UserAuthDB(EmployeeOnboarding):
                         raise PermissionError("Учётную запись с дополнительными ролями изменяет администратор в настройках")
                     conn.execute("UPDATE users SET display_name=?,status=? WHERE username=?",
                                  (name, "blocked" if archived else "active", usr))
+                    if hire_date is not None:
+                        conn.execute("UPDATE employee_memberships SET hire_date=? WHERE username=? AND organization_id=?",
+                                     (normalize_hire_date(hire_date), usr, organization_id))
                     if password:
                         conn.execute("UPDATE users SET password_hash=?,must_change_password=1 WHERE username=?",
                                      (_hash_password(password), usr))
@@ -1804,6 +1813,7 @@ class UserAuthDB(EmployeeOnboarding):
         roles=None,
         renew_pending=False,
         organization_id=DEFAULT_ORG,
+        hire_date="",
     ):
         usr = str(username or "").strip().lower()
         if not re.fullmatch(r"[a-z][a-z0-9._-]{2,63}", usr):
@@ -1848,7 +1858,7 @@ class UserAuthDB(EmployeeOnboarding):
                 )
                 event = "account_password_reset_link"
             else:
-                user = create_pending(conn, usr, display_name, organization_id, values)
+                user = create_pending(conn, usr, display_name, organization_id, values, hire_date=hire_date)
                 if not user["ok"]:
                     return user
                 event = "account_invited"

@@ -204,11 +204,21 @@ def test_invited_driver_only_sees_personal_telegram_and_public_qr(office, pages,
     ).all_inner_texts() == ["Водитель"]
     invite.get_by_label("Логин", exact=True).fill("web-invited")
     invite.get_by_label("ФИО", exact=True).fill("Приглашённый водитель")
+    invite.get_by_label("Дата приёма", exact=True).fill("2024-02-29")
     invite.get_by_role("button", name="Создать приглашение").click()
     field = admin.get_by_label("Одноразовая ссылка")
     personal_link = field.input_value()
     field.locator("xpath=ancestor::*[@role='dialog'][1]").get_by_role("button", name="Закрыть").click()
     assert auth.get_user(username="web-invited")["status"] == "pending"
+    desk.get_by_text("Организации и права сотрудников", exact=True).click()
+    desk.get_by_text("Приглашённый водитель", exact=True).click()
+    date_field = desk.get_by_label("Дата приёма", exact=True).locator("visible=true")
+    assert date_field.input_value() == "2024-02-29"
+    date_field.fill("2025-03-15")
+    desk.get_by_role("button", name="Сохранить дату приёма").click()
+    admin.get_by_text("Дата приёма сохранена.", exact=True).wait_for()
+    staff = {row["username"]: row for row in auth.list_managed_employees(admin_username=ADMIN)}
+    assert staff["web-invited"]["hire_dates"] == {"north": "2025-03-15"}
 
     with admin.expect_download() as download:
         admin.get_by_role("button", name="Скачать QR-код кабинета").click()

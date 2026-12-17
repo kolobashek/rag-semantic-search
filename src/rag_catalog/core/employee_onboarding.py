@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .roles import normalize_roles, primary_role, user_roles
 
@@ -25,6 +25,28 @@ def token_hash(value):
 def normalize_sender_id(value):
     text = str(value)
     return text if re.fullmatch(r"[1-9][0-9]{0,18}", text) and int(text) < 2**63 else ""
+
+
+def normalize_hire_date(value):
+    if value is None or value == "":
+        return ""
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return value
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("Укажите корректную дату приёма в формате ГГГГ-ММ-ДД")
+
+
+def _hire_dates(conn, organization_ids):
+    dates = {}
+    for row in conn.execute(
+        """SELECT username, organization_id, hire_date FROM employee_memberships
+           WHERE hire_date<>'' AND organization_id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(list(organization_ids)),),
+    ):
+        dates.setdefault(row["username"], {})[row["organization_id"]] = row["hire_date"]
+    return dates
 
 
 def _audit(conn, actor, event, **data):
@@ -194,17 +216,17 @@ def project_roles(conn, username):
     )
 
 
-def assign_new_membership(conn, username, organization_id, roles):
+def assign_new_membership(conn, username, organization_id, roles, *, hire_date=""):
     # Old insert paths get a default membership via the trigger; replace it within this transaction.
     conn.execute("DELETE FROM employee_memberships WHERE username=?", (username,))
     conn.execute(
-        "INSERT INTO employee_memberships(username,organization_id,roles_json) VALUES(?,?,?)",
-        (username, organization_id, json.dumps(roles)),
+        "INSERT INTO employee_memberships(username,organization_id,roles_json,hire_date) VALUES(?,?,?,?)",
+        (username, organization_id, json.dumps(roles), normalize_hire_date(hire_date)),
     )
     project_roles(conn, username)
 
 
-def create_pending(conn, requested, name, org, roles):
+def create_pending(conn, requested, name, org, roles, *, hire_date=""):
     username = str(requested or "").strip().lower()
     if username and not re.fullmatch(r"[a-z][a-z0-9._-]{2,63}", username):
         return {"ok": False, "reason": "invalid_username"}
@@ -217,7 +239,7 @@ def create_pending(conn, requested, name, org, roles):
                  must_change_password,created_at) VALUES(?,?,'','driver','["driver"]','pending',1,?)""",
         (username, str(name or username).strip()[:200], _now()),
     )
-    assign_new_membership(conn, username, org, roles)
+    assign_new_membership(conn, username, org, roles, hire_date=hire_date)
     return {
         "ok": True,
         **dict(conn.execute("SELECT id,username FROM users WHERE username=?", (username,)).fetchone()),
@@ -233,18 +255,23 @@ def migrate_employee_onboarding(conn):
     )
     conn.execute("INSERT OR IGNORE INTO employee_organizations VALUES('default','Основная организация')")
     conn.execute("""CREATE TABLE IF NOT EXISTS employee_memberships(username TEXT NOT NULL, organization_id TEXT NOT NULL,
-                 roles_json TEXT NOT NULL, PRIMARY KEY(username,organization_id))""")
+                 roles_json TEXT NOT NULL, hire_date TEXT NOT NULL DEFAULT '', PRIMARY KEY(username,organization_id))""")
+    if "hire_date" not in {r["name"] for r in conn.execute("PRAGMA table_info(employee_memberships)")}:
+        # The previous trigger inserted three positional values, including for legacy sign-ups.
+        conn.execute("DROP TRIGGER IF EXISTS employee_membership_after_insert")
+        conn.execute("ALTER TABLE employee_memberships ADD COLUMN hire_date TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE TABLE IF NOT EXISTS employee_platform_admins(username TEXT PRIMARY KEY)")
     if not initialized:
         for row in conn.execute("SELECT username,role,roles_json,status FROM users").fetchall():
             roles = sorted(user_roles(dict(row)))
             conn.execute(
-                "INSERT INTO employee_memberships VALUES(?,'default',?)", (row["username"], json.dumps(roles))
+                "INSERT INTO employee_memberships(username,organization_id,roles_json) VALUES(?,'default',?)",
+                (row["username"], json.dumps(roles)),
             )
             if "admin" in roles:
                 conn.execute("INSERT INTO employee_platform_admins VALUES(?)", (row["username"],))
     conn.execute("""CREATE TRIGGER IF NOT EXISTS employee_membership_after_insert AFTER INSERT ON users BEGIN
-                 INSERT INTO employee_memberships VALUES(NEW.username,'default',
+                 INSERT INTO employee_memberships(username,organization_id,roles_json) VALUES(NEW.username,'default',
                  CASE WHEN NEW.roles_json!='' THEN NEW.roles_json ELSE json_array(NEW.role) END); END""")
     for table, columns in {
         "users": {"telegram_linked_at": "''"},
@@ -344,7 +371,8 @@ class EmployeeOnboarding:
                 "INSERT OR IGNORE INTO employee_organizations VALUES(?,?)", (org, name)
             ).rowcount:
                 return {"ok": False, "reason": "already_exists"}
-            conn.execute("INSERT INTO employee_memberships VALUES(?,?,?)", (admin_username, org, '["admin"]'))
+            conn.execute("INSERT INTO employee_memberships(username,organization_id,roles_json) VALUES(?,?,?)",
+                         (admin_username, org, '["admin"]'))
             _audit(conn, admin_username, "organization_created", organization_id=org)
             return {"ok": True, "id": org, "name": name}
 
@@ -358,6 +386,7 @@ class EmployeeOnboarding:
             scope = _scope(conn, admin_username)
             if not scope:
                 return []
+            dates = _hire_dates(conn, scope)
             rows = conn.execute("""SELECT u.username,u.display_name,u.status,u.telegram_chat_id,b.max_user_id
                 FROM users u LEFT JOIN max_bindings b ON b.user_id=u.id ORDER BY u.username""")
             employees = []
@@ -370,9 +399,24 @@ class EmployeeOnboarding:
                             "organization_ids": [m["id"] for m in memberships],
                             "organization_roles": {m["id"]: m["roles"] for m in memberships},
                             "organizations": memberships,
+                            "hire_dates": dates.get(row["username"], {}),
                         }
                     )
             return employees
+
+    def set_employee_hire_date(self, *, admin_username, username, organization_id, hire_date):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if organization_id not in _scope(conn, admin_username) or not _may_edit_platform_admin(conn, admin_username, username):
+                return {"ok": False, "reason": "not_admin"}
+            updated = conn.execute(
+                "UPDATE employee_memberships SET hire_date=? WHERE username=? AND organization_id=?",
+                (normalize_hire_date(hire_date), username, organization_id),
+            )
+            if not updated.rowcount:
+                return {"ok": False, "reason": "not_member"}
+            _audit(conn, admin_username, "employee_hire_date", target=username, organization_id=organization_id)
+            return {"ok": True}
 
     def set_employee_org_roles(self, *, admin_username, username, organization_id, roles):
         values = normalize_roles(roles) if roles else []
@@ -392,7 +436,8 @@ class EmployeeOnboarding:
                 return {"ok": False, "reason": "self_admin"}
             if values:
                 conn.execute(
-                    """INSERT INTO employee_memberships VALUES(?,?,?) ON CONFLICT(username,organization_id)
+                    """INSERT INTO employee_memberships(username,organization_id,roles_json) VALUES(?,?,?)
+                                ON CONFLICT(username,organization_id)
                                 DO UPDATE SET roles_json=excluded.roles_json""",
                     (username, organization_id, json.dumps(values)),
                 )
@@ -660,6 +705,7 @@ class EmployeeOnboarding:
         roles=None,
         renew_pending=False,
         request_key="",
+        hire_date="",
     ):
         if provider not in PROVIDERS or (expected_sender_id and not normalize_sender_id(expected_sender_id)):
             return {"ok": False, "reason": "invalid_sender"}
@@ -698,7 +744,7 @@ class EmployeeOnboarding:
             if expected and _binding(conn, provider, expected):
                 return {"ok": False, "reason": "already_linked"}
             if not existing:
-                user = create_pending(conn, username, display_name, organization_id, values)
+                user = create_pending(conn, username, display_name, organization_id, values, hire_date=hire_date)
                 if not user["ok"]:
                     return user
                 username = user["username"]

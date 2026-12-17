@@ -76,6 +76,68 @@ def test_changing_shift_company_rechecks_mixed_role_and_reference_options(office
         page.get_by_role("option", name=reference, exact=True).click()
 
 
+def test_hire_date_editor_targets_selected_organization(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    token = auth.create_session(username=root)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    driver = "dates-driver"
+    assert auth.admin_create_user(username=driver, display_name="Водитель филиалов", password=password,
+                                  roles=["driver"], must_change_password=False)
+    assert auth.set_employee_org_roles(admin_username=root, username=driver, organization_id="north",
+                                       roles=["driver"])["ok"]
+    for org, day in (("default", "2024-01-15"), ("north", "2025-02-01")):
+        assert auth.set_employee_hire_date(admin_username=root, username=driver, organization_id=org,
+                                           hire_date=day)["ok"]
+    journal.set_categories(token, "default", driver, ["truck"], licences=TRUCK_DOC)
+    sign_in(page, url, root, password)
+    page.get_by_role("button", name="Управление", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_role("tab", name="Сотрудники").click()
+    row = desk.get_by_role("row").filter(has_text="Водитель филиалов")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Изменить сотрудника").click()
+    page.get_by_role("button", name=ORG, exact=True).click()
+    editor = page.get_by_role("dialog").last
+    field = editor.get_by_label("Дата приёма", exact=True)
+    expect(field).to_have_value("2025-02-01")
+    field.fill("2025-02-03")
+    editor.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(row).to_contain_text("03.02.2025")
+    expect(row).to_contain_text("15.01.2024")
+    assert journal.qualifications(token, "default")[driver] == ["truck"]
+    assert driver not in journal.qualifications(token, "north")
+
+
+def test_offline_hire_date_in_directory(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, _, password = office
+    page, _ = pages
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Управление", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_role("tab", name="Сотрудники").click()
+    desk.get_by_role("button", name="Добавить сотрудника").click()
+    editor = page.get_by_role("dialog").last
+    editor.get_by_label("ФИО", exact=True).fill("Сотрудник без логина")
+    field = editor.get_by_label("Дата приёма", exact=True)
+    expect(field).to_have_value("")
+    field.fill("2025-03-15")
+    editor.get_by_role("button", name="Сохранить", exact=True).click()
+    row = desk.get_by_role("row").filter(has_text="Сотрудник без логина")
+    expect(row).to_contain_text("15.03.2025")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Изменить сотрудника", exact=True).click()
+    expect(field).to_have_value("2025-03-15")
+    field.fill("")
+    editor.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(row).to_contain_text("—")
+
+
 def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     from playwright.sync_api import expect
     _, url, auth, password = office
@@ -87,6 +149,7 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     form.get_by_role("button", name="Добавить сотрудника",exact=True).click()
     child = page.get_by_role("dialog").last
     child.get_by_label("ФИО",exact=True).fill("Тестовый машинист")
+    child.get_by_label("Дата приёма",exact=True).fill("2025-01-15")
     child.get_by_label("Категории сотрудника",exact=True).click()
     page.get_by_role("option",name="Погрузчики",exact=True).click()
     page.keyboard.press("Escape")

@@ -7,6 +7,7 @@ from io import BytesIO
 
 from nicegui import run, ui
 
+from rag_catalog.core.employee_onboarding import normalize_hire_date
 from rag_catalog.core.roles import DEFAULT_EMPLOYEE_ROLE, ROLE_LABELS, manages_employees
 from rag_catalog.integrations.employee_portal import dispatch_notice, employee_office_url, existing_account_instructions
 from rag_catalog.integrations.max_settings import public_bot_link
@@ -111,6 +112,27 @@ def render_employee_desk(state):
             return user["username"]
         return ""
 
+    def hire_date_editor(employee, org_id):
+        def save_date():
+            try:
+                out = db.set_employee_hire_date(
+                    admin_username=actor(), username=employee["username"],
+                    organization_id=org_id, hire_date=field.value or "",
+                )
+            except ValueError as exc:
+                ui.notify(str(exc), type="warning")
+                return
+            if out["ok"]:
+                ui.notify("Дата приёма сохранена." if field.value else "Дата приёма очищена.")
+            else:
+                ui.notify("Изменение недоступно.", type="warning")
+
+        with ui.row().classes("items-center gap-2"):
+            field = ui.input("Дата приёма", value=employee["hire_dates"].get(org_id, "")).props(
+                "type=date outlined dense stack-label clearable")
+            ui.button(icon="save", on_click=save_date).props(
+                "flat round aria-label='Сохранить дату приёма'").tooltip("Сохранить дату приёма")
+
     @ui.refreshable
     def desk():
         admin = actor()
@@ -149,6 +171,7 @@ def render_employee_desk(state):
             login = ui.input("Логин").props("outlined dense")
             name = ui.input("ФИО").props("outlined dense")
             org = ui.select(orgs, label="Организация", value=selected).classes("w-full")
+            hire_date = ui.input("Дата приёма").props("type=date outlined dense stack-label clearable")
             roles = employee_roles_select()
             channel = ui.select(channels, label="Куда ведёт приглашение", value="web").classes("w-full")
 
@@ -157,18 +180,23 @@ def render_employee_desk(state):
                         r"[a-z][a-z0-9._-]{2,63}", (login.value or "").strip().lower()):
                     ui.notify("Укажите организацию, роли и логин латиницей длиной от 3 до 64 символов.", type="warning")
                     return
+                try:
+                    hired = normalize_hire_date(hire_date.value)
+                except ValueError as exc:
+                    ui.notify(str(exc), type="warning")
+                    return
                 provider = channel.value
                 if provider == "web":
                     if not portal:
                         ui.notify("Укажите публичный адрес кабинета в настройках сервера.", type="warning")
                         return
                     result = db.create_account_activation(created_by=actor(), username=login.value,
-                        display_name=name.value or "", organization_id=org.value, roles=list(roles.value))
+                        display_name=name.value or "", organization_id=org.value, roles=list(roles.value), hire_date=hired)
                     base = portal + "/auth/activate#token="
                 else:
                     result = db.create_employee_invite(admin_username=actor(), username=login.value,
                         display_name=name.value or "", organization_id=org.value, roles=list(roles.value),
-                        provider=provider)
+                        provider=provider, hire_date=hired)
                     bot = state.cfg.get("telegram_bot_link") if provider == "telegram" else public_bot_link(state.cfg)
                     base = str(bot).rstrip("/") + "?start=invite_"
                 if result.get("ok"):
@@ -264,6 +292,8 @@ def render_employee_desk(state):
                     for key, label in orgs.items():
                         values = memberships.get(key, [])
                         ui.label(f"{label} · " + (", ".join(ROLE_LABELS[r] for r in values) or "Доступ не назначен"))
+                        if key in memberships:
+                            hire_date_editor(employee, key)
                     membership = ui.select(orgs, label="Организация", value=selected).classes("w-full")
                     edit_roles = employee_roles_select()
 

@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from . import shift_operations as ops
 from . import shift_payroll
+from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
 
@@ -190,7 +191,9 @@ class WorkShiftJournal:
                     conn.execute(f"ALTER TABLE shift_references ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             conn.execute("""CREATE TABLE IF NOT EXISTS shift_staff (
                 id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, name TEXT NOT NULL,
-                archived INTEGER NOT NULL DEFAULT 0)""")
+                archived INTEGER NOT NULL DEFAULT 0, hire_date TEXT NOT NULL DEFAULT '')""")
+            if "hire_date" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_staff)")}:
+                conn.execute("ALTER TABLE shift_staff ADD COLUMN hire_date TEXT NOT NULL DEFAULT ''")
             ops.migrate(conn)
             shift_payroll.migrate(conn)
             migrate_waybill_documents(conn)
@@ -565,7 +568,8 @@ class WorkShiftJournal:
         if not can_manage_shifts(user):
             raise PermissionError("Сотрудниками управляет диспетчер")
         result = []
-        for employee in self.auth.list_users():
+        orgs = [o["id"] for o in self._directory(user) if _manager(user, o["id"])]
+        for employee in self.auth.list_users(hire_date_orgs=orgs):
             memberships = _org_roles(employee)
             managed = [key for key in memberships if _manager(user, key)]
             if not managed:
@@ -574,21 +578,25 @@ class WorkShiftJournal:
                         and len(managed) == len(memberships)
                         and all(set(roles) == {"driver"} for roles in memberships.values()))
             result.append({"username": employee["username"], "display_name": employee.get("display_name") or employee["username"],
+                           "hire_dates": employee.get("hire_dates", {}),
                            "status": employee["status"], "editable": editable, "organization_ids": managed})
         with self._connection() as conn:
             for person in conn.execute("SELECT * FROM shift_staff ORDER BY name"):
                 if _manager(user, person["organization_id"]):
                     result.append(dict(username=person["id"], display_name=person["name"], offline=True,
                                        status="blocked" if person["archived"] else "active", editable=True,
+                                       hire_dates={person["organization_id"]: person["hire_date"]} if person["hire_date"] else {},
                                        organization_ids=[person["organization_id"]]))
             cats = {}
             for item in conn.execute("SELECT * FROM shift_staff_categories"):
                 cats.setdefault((item["organization_id"],item["employee"]), []).append(item["category"])
             for person in result:
-                person["categories"] = cats.get((person["organization_ids"][0],person["username"]), [])
+                org = person["organization_ids"][0]
+                person["categories"] = cats.get((org, person["username"]), [])
+                person["hire_date"] = person["hire_dates"].get(org, "")
         return result
 
-    def save_employee(self, token: str, *, offline=False, categories=None, licences=None, **data) -> str:
+    def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None, **data) -> str:
         self._user(token)
         org = data.get("organization_id", "default")
         if categories is not None and (not isinstance(categories,list) or any(c not in ops.CATEGORIES for c in categories)):
@@ -607,18 +615,21 @@ class WorkShiftJournal:
             name = str(data.get("display_name") or "").strip()
             if not name or len(name) > 200:
                 raise ValueError("Укажите ФИО сотрудника (до 200 символов)")
+            hired = normalize_hire_date(hire_date) if hire_date is not None else None
             with self._connection() as conn:
                 if data.get("create"):
                     key = "staff:" + uuid4().hex
-                    conn.execute("INSERT INTO shift_staff(id,organization_id,name) VALUES(?,?,?)",(key,org,name))
+                    conn.execute("INSERT INTO shift_staff(id,organization_id,name,hire_date) VALUES(?,?,?,?)",
+                                 (key, org, name, hired or ""))
                 else:
                     key = data.get("username")
-                    if not conn.execute("UPDATE shift_staff SET name=?,archived=? WHERE id=? AND organization_id=?",
-                                        (name, int(bool(data.get("archived"))), key, org)).rowcount:
+                    if not conn.execute("""UPDATE shift_staff SET name=?,archived=?,hire_date=COALESCE(?,hire_date)
+                                           WHERE id=? AND organization_id=?""",
+                                        (name, int(bool(data.get("archived"))), hired, key, org)).rowcount:
                         raise ValueError("Сотрудник не найден")
                 set_categories(conn,key)
             return key
-        self.auth.save_driver(token, **data)
+        self.auth.save_driver(token, hire_date=hire_date, **data)
         key = data["username"].strip().lower()
         with self._connection() as conn:
             set_categories(conn,key)

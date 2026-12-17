@@ -269,6 +269,45 @@ def test_mixed_org_shift_acl_for_all_operations(company_journal, payload):
     assert journal.history(south, other_id)[-1]["action"] == "delete"
 
 
+@pytest.mark.parametrize("offline", [True, False])
+def test_employee_hire_date_is_optional_and_clearable(company_journal, offline):
+    journal, tokens = company_journal
+    token = tokens["mixed"]
+    fields = dict(offline=offline, organization_id="north", display_name="Сотрудник")
+    key = journal.save_employee(token, **fields, create=True, username="employee-date",
+                                password="test-only-password", hire_date="2024-02-29")
+
+    def person():
+        return next(p for p in journal.employees(token) if p["username"] == key)
+
+    assert person()["hire_date"] == "2024-02-29"
+    journal.save_employee(token, **fields, username=key)
+    assert person()["hire_date"] == "2024-02-29"
+    with pytest.raises(ValueError, match="дату приёма"):
+        journal.save_employee(token, offline=offline, username=key, organization_id="north",
+                              display_name="Не сохранять", hire_date="2026-02-30")
+    assert person()["display_name"] == "Сотрудник"
+    journal.save_employee(token, **fields, username=key, hire_date="2025-11-10")
+    assert person()["hire_date"] == "2025-11-10"
+    if not offline:
+        admin_rows = journal.auth.list_managed_employees(admin_username="root")
+        assert next(r["hire_dates"] for r in admin_rows if r["username"] == key) == {"north": "2025-11-10"}
+    journal.save_employee(token, **fields, username=key, hire_date="")
+    assert person()["hire_date"] == ""
+
+
+def test_legacy_offline_staff_gets_blank_hire_date(company_journal):
+    journal, tokens = company_journal
+    key = journal.save_employee(tokens["mixed"], offline=True, organization_id="north",
+                                display_name="Без логина", create=True)
+    with journal._connection() as conn:
+        conn.execute("ALTER TABLE shift_staff DROP COLUMN hire_date")
+    upgraded = WorkShiftJournal(journal.path, journal.auth)
+    person = next(p for p in upgraded.employees(tokens["mixed"]) if p["username"] == key)
+    assert person["display_name"] == "Без логина"
+    assert person["hire_date"] == ""
+
+
 def test_company_references_directory_and_driver_management(company_journal):
     journal, tokens = company_journal
     mixed = tokens["mixed"]
