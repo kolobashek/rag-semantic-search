@@ -135,7 +135,7 @@ def test_offline_hire_date_in_directory(office, pages):
     expect(field).to_have_value("2025-03-15")
     field.fill("")
     editor.get_by_role("button", name="Сохранить", exact=True).click()
-    expect(row).to_contain_text("—")
+    expect(row).not_to_contain_text("15.03.2025")
 
 
 def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
@@ -255,6 +255,82 @@ def test_payroll_button_for_designated_admin_but_not_other_admin(office, pages):
     sign_in(denied_page, url, ADMIN, password)
     denied_page.get_by_role("button", name="Табель", exact=True).wait_for()
     assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
+
+
+def test_company_and_date_filter_both_people_in_shift(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    org = "periods"
+    assert auth.create_employee_organization(admin_username=root, organization_id=org, name="Журнал периодов")["ok"]
+    assert auth.admin_create_user(username="period-manager", password=password, roles=["dispatcher"],
+                                  organization_id=org, must_change_password=False)
+    token = auth.create_session(username="period-manager")
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for name in ("Альфа", "Бета"):
+        journal.save_reference(token, "organization", name, organization_id=org)
+    for name in ("Рабочий первый", "Рабочий второй"):
+        journal.save_employee(token, organization_id=org, offline=True, create=True, display_name=name)
+    sign_in(page, url, "period-manager", password)
+    page.get_by_role("button", name="Новая смена", exact=True).click()
+    form = page.get_by_role("dialog").first
+    form.get_by_label("Вид записи", exact=True).click()
+    page.get_by_role("option", name="Явка без техники").click()
+    day = form.get_by_label("Дата", exact=True)
+    day.fill("2026-03-15")
+    employer = form.get_by_label("Организация в путевом листе", exact=True)
+    employer.click()
+    page.get_by_role("option", name="Альфа", exact=True).click()
+    empty = form.get_by_text("На дату смены в организации нет доступных сотрудников.")
+    expect(empty).to_be_visible()
+    form.get_by_role("button", name="Периоды работы").click()
+    child = page.get_by_role("dialog").filter(has_text="Работодатель")
+    child.get_by_label("Сотрудник", exact=True).click()
+    page.get_by_role("option", name="Рабочий первый (без входа)").click()
+    expect(child.locator(".q-select").filter(has_text="Работодатель")).to_contain_text("Альфа")
+    child.get_by_label("Дата приёма", exact=True).fill("2026-03-01")
+    child.get_by_label("Дата увольнения", exact=True).fill("2026-03-15")
+    child.get_by_role("button", name="Сохранить период").click()
+    actual = form.get_by_label("Сотрудник", exact=True)
+    expect(actual).to_have_value("Рабочий первый (без входа)")
+    form.get_by_text("Замена по назначению", exact=True).click()
+    assigned = form.get_by_label("Первоначально назначен", exact=True)
+    assigned.click()
+    expect(page.get_by_role("option", name="Рабочий второй (без входа)")).to_have_count(0)
+    page.get_by_role("option", name="Рабочий первый (без входа)").click()
+    day.fill("2026-03-16")
+    expect(empty).to_be_visible()
+    expect(actual).to_have_value("")
+    expect(assigned).to_have_value("")
+    day.fill("2026-03-01")
+    expect(empty).to_be_hidden()
+    actual.click()
+    page.get_by_role("option", name="Рабочий первый (без входа)").click()
+    employer.click()
+    page.get_by_role("option", name="Бета", exact=True).click()
+    expect(empty).to_be_visible()
+    expect(actual).to_have_value("")
+    form.get_by_role("button", name="Добавить сотрудника", exact=True).click()
+    card = page.get_by_role("dialog").filter(has_text="Создать учётную запись для входа")
+    card.get_by_label("ФИО", exact=True).fill("Новый сотрудник Беты")
+    card.get_by_label("Дата приёма", exact=True).fill("2026-03-01")
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(child.get_by_label("Дата приёма", exact=True)).to_have_value("2026-03-01")
+    child.get_by_role("button", name="Сохранить период").click()
+    expect(actual).to_have_value("Новый сотрудник Беты (без входа)")
+    form.get_by_role("button", name="Отмена", exact=True).click()
+    page.get_by_role("button", name="Управление", exact=True).click()
+    form.get_by_role("tab", name="Сотрудники").click()
+    row = form.get_by_role("row").filter(has_text="Новый сотрудник Беты")
+    expect(row).to_contain_text("Бета: с 01.03.2026")
+    row.get_by_role("checkbox").click()
+    form.get_by_role("button", name="Периоды работы").click()
+    child.get_by_role("button", name="Изменить период").click()
+    child.get_by_label("Дата увольнения", exact=True).fill("2026-03-16")
+    child.get_by_role("button", name="Сохранить период").click()
+    expect(row).to_contain_text("Бета: 01.03.2026 – 16.03.2026")
 
 
 def test_driver_and_machine_filter_each_other(office,pages):

@@ -194,6 +194,16 @@ class WorkShiftJournal:
                 archived INTEGER NOT NULL DEFAULT 0, hire_date TEXT NOT NULL DEFAULT '')""")
             if "hire_date" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_staff)")}:
                 conn.execute("ALTER TABLE shift_staff ADD COLUMN hire_date TEXT NOT NULL DEFAULT ''")
+            conn.execute("""CREATE TABLE IF NOT EXISTS shift_employment_periods (
+                id INTEGER PRIMARY KEY,
+                employer_id INTEGER NOT NULL REFERENCES shift_references(id),
+                employee TEXT NOT NULL,
+                hired_on TEXT NOT NULL,
+                dismissed_on TEXT NOT NULL DEFAULT '' CHECK(dismissed_on='' OR dismissed_on>=hired_on),
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_by TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS shift_employment_lookup
+                ON shift_employment_periods(employer_id,employee,hired_on,dismissed_on)""")
             ops.migrate(conn)
             shift_payroll.migrate(conn)
             migrate_waybill_documents(conn)
@@ -223,12 +233,21 @@ class WorkShiftJournal:
             raise PermissionError("Нужна роль Водитель или Диспетчер")
         return user
 
-    def users(self, token: str, *, organization_id: str = "", category: str = "") -> dict[str, str]:
+    def users(self, token: str, *, organization_id: str = "", category: str = "",
+              organization: str | None = None, work_date: str | None = None) -> dict[str, str]:
         user = self._user(token)
         if organization_id and (
             not _shift_access(user, organization_id) or organization_id not in {row["id"] for row in self._directory(user)}
         ):
             raise PermissionError("Организация недоступна")
+        eligible = None
+        if organization is not None or work_date is not None:
+            if not organization_id or not organization or not work_date:
+                return {}
+            with self._connection() as conn:
+                eligible = self._eligible_staff(conn, organization_id, organization, _day(work_date))
+            if eligible is not None and not eligible:
+                return {}
         users = self.auth.list_users() if can_manage_shifts(user) else [user]
         result = {}
         for employee in users:
@@ -248,12 +267,80 @@ class WorkShiftJournal:
                                            (organization_id, organization_id)):
                     if _manager(user, person["organization_id"]):
                         result[person["id"]] = person["name"] + " (без входа)"
+        if eligible is not None:
+            result = {k: v for k, v in result.items() if k in eligible}
         if category:
             with self._connection() as conn:
                 members = {r[0] for r in conn.execute("SELECT employee FROM shift_staff_categories WHERE organization_id=? AND category=?",
                                                       (organization_id,category))}
             result = {k:v for k,v in result.items() if k in members}
         return result
+
+    @staticmethod
+    def _eligible_staff(conn, org, organization, day):
+        # A journal is an access boundary. Its waybill employers have separate, dated rosters.
+        ref = conn.execute("""SELECT id,archived FROM shift_references
+            WHERE organization_id=? AND kind='organization' AND name_key=?""",
+            (org, organization.strip().casefold())).fetchone()
+        if not ref:
+            configured = conn.execute("""SELECT 1 FROM shift_references
+                WHERE organization_id=? AND kind='organization' LIMIT 1""", (org,)).fetchone()
+            return set() if configured else None
+        if ref["archived"]:
+            return set()
+        return {r[0] for r in conn.execute("""SELECT employee FROM shift_employment_periods
+            WHERE employer_id=? AND hired_on<=? AND (dismissed_on='' OR dismissed_on>=?)""",
+            (ref["id"], day, day))}
+
+    def employment_periods(self, token, organization_id, employee):
+        if organization_id not in self.organizations(token, manage=True):
+            raise PermissionError("Периоды работы ведёт диспетчер организации")
+        with self._connection() as conn:
+            return [dict(r) for r in conn.execute("""SELECT p.id,p.employer_id,p.hired_on,p.dismissed_on,
+                p.revision,r.name AS employer,r.archived FROM shift_employment_periods p
+                JOIN shift_references r ON r.id=p.employer_id
+                WHERE r.kind='organization' AND r.organization_id=? AND p.employee=?
+                ORDER BY p.hired_on DESC,p.id DESC""", (organization_id, employee))]
+
+    def save_employment(self, token, *, organization_id, employee, employer_id, hired_on,
+                        dismissed_on="", period_id=None, revision=None):
+        user = self._user(token)
+        if not _manager(user, organization_id):
+            raise PermissionError("Периоды работы ведёт диспетчер организации")
+        if not hired_on:
+            raise ValueError("Укажите дату приёма в организацию")
+        start = _day(hired_on)
+        end = _day(dismissed_on) if dismissed_on else ""
+        if end and end < start:
+            raise ValueError("Дата увольнения не может быть раньше даты приёма")
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._employee_name(conn, user, organization_id, employee, previous=employee if period_id else "")
+            old = None
+            if period_id is not None:
+                old = conn.execute("""SELECT p.employer_id FROM shift_employment_periods p
+                    JOIN shift_references r ON r.id=p.employer_id
+                    WHERE p.id=? AND p.employee=? AND p.revision=? AND r.organization_id=?""",
+                    (period_id, employee, revision, organization_id)).fetchone()
+                if not old:
+                    raise ValueError("Период работы изменён или недоступен. Обновите список.")
+            if not conn.execute("""SELECT 1 FROM shift_references WHERE id=? AND organization_id=?
+                    AND kind='organization' AND (archived=0 OR id=?)""",
+                    (employer_id, organization_id, old[0] if old else None)).fetchone():
+                raise ValueError("Выберите организацию из справочника журнала")
+            if conn.execute("""SELECT 1 FROM shift_employment_periods
+                    WHERE employee=? AND employer_id=? AND id<>?
+                    AND (?='' OR hired_on<=?) AND (dismissed_on='' OR dismissed_on>=?) LIMIT 1""",
+                    (employee, employer_id, period_id or 0, end, end, start)).fetchone():
+                raise ValueError("Периоды работы в одной организации не должны пересекаться")
+            values = (employer_id, start, end, user["username"], datetime.now(timezone.utc).isoformat())
+            if old:
+                conn.execute("""UPDATE shift_employment_periods SET employer_id=?,hired_on=?,dismissed_on=?,
+                    updated_by=?,updated_at=?,revision=revision+1 WHERE id=?""", (*values, period_id))
+                return period_id
+            return conn.execute("""INSERT INTO shift_employment_periods
+                (employer_id,hired_on,dismissed_on,updated_by,updated_at,employee) VALUES(?,?,?,?,?,?)""",
+                (*values, employee)).lastrowid
 
     def _employee_name(self, conn, user, org, employee, *, previous=""):
         manager = _manager(user, org)
@@ -401,7 +488,16 @@ class WorkShiftJournal:
                     if revision is None:
                         raise ValueError("Не указана версия смены")
                     old = self._row(conn, user, shift_id, revision)
-                org = self.organization_for(user, values["organization"], data.get("organization_id", ""), old)
+                scope = data.get("organization_id", "")
+                if scope and _shift_access(user, scope) and conn.execute(
+                    """SELECT 1 FROM shift_references WHERE organization_id=? AND kind='organization'
+                       AND name_key=?""", (scope, values["organization"].casefold())
+                ).fetchone():
+                    if old and old["organization_id"] != scope:
+                        raise PermissionError("Смена относится к другой организации")
+                    org = scope
+                else:
+                    org = self.organization_for(user, values["organization"], scope, old)
                 manager = _manager(user, org)
                 if not manager and employee != user["username"]:
                     raise PermissionError("Нельзя создавать смены другого сотрудника")
@@ -417,6 +513,10 @@ class WorkShiftJournal:
                         raise PermissionError("Назначение изменяет диспетчер")
                     values[key] = value
                 assigned = values["assigned_employee"]
+                if any(values[k] != old.get(k) for k in ("organization", "work_date", "employee", "assigned_employee")):
+                    eligible = self._eligible_staff(conn, org, values["organization"], values["work_date"])
+                    if eligible is not None and (employee not in eligible or (assigned and assigned not in eligible)):
+                        raise ValueError("Сотрудник не оформлен в выбранной организации на дату смены")
                 if assigned == old.get("assigned_employee"):
                     values["assigned_employee_name"] = old["assigned_employee_name"]
                 else:
@@ -437,6 +537,9 @@ class WorkShiftJournal:
                 values["work_lines"] = ops.price_lines(conn, values, old, data.get("work_lines", json.loads(old.get("work_lines","[]"))))
                 if manager:
                     for kind in REFERENCE_LABELS:
+                        # A free-text legacy shift must not create an employer with an empty roster.
+                        if kind == "organization":
+                            continue
                         if values[kind] and values[kind] != old.get(kind):
                             conn.execute("INSERT OR IGNORE INTO shift_references(organization_id,kind,name,name_key) VALUES(?,?,?,?)",
                                          (org, kind, values[kind], values[kind].casefold()))
@@ -590,10 +693,18 @@ class WorkShiftJournal:
             cats = {}
             for item in conn.execute("SELECT * FROM shift_staff_categories"):
                 cats.setdefault((item["organization_id"],item["employee"]), []).append(item["category"])
+            periods = {}
+            for item in conn.execute("""SELECT p.employee, r.organization_id, r.name AS employer, p.hired_on, p.dismissed_on
+                    FROM shift_employment_periods p JOIN shift_references r ON r.id=p.employer_id
+                    WHERE r.organization_id IN (SELECT value FROM json_each(?))
+                    ORDER BY p.hired_on DESC,p.id DESC""", (json.dumps(orgs),)):
+                periods.setdefault((item["organization_id"], item["employee"]), []).append(dict(item))
             for person in result:
                 org = person["organization_ids"][0]
                 person["categories"] = cats.get((org, person["username"]), [])
                 person["hire_date"] = person["hire_dates"].get(org, "")
+                person["employment_periods"] = [p for key in person["organization_ids"]
+                                                for p in periods.get((key, person["username"]), ())]
         return result
 
     def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None, **data) -> str:

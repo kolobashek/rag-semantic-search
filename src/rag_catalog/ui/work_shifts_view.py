@@ -18,7 +18,7 @@ from rag_catalog.core.work_shifts import STATUS_LABELS, WorkShiftJournal
 
 from .shift_payroll_view import open_payroll
 from .state import PageState, _get_auth_db, _log_app_event
-from .work_shifts_admin import open_directory_editor, show_month_sheet, show_shift_administration, show_shift_history
+from .work_shifts_admin import edit_employment, open_directory_editor, show_month_sheet, show_shift_administration, show_shift_history
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
 from .work_shifts_pay import shift_work_editor
 
@@ -149,6 +149,20 @@ def render_work_shifts(state: PageState) -> None:
                 people_options, permits = {}, {}
                 pairing = False
 
+                def employer_id():
+                    return next((r["id"] for r in references if r["kind"] == "organization"
+                                 and r["organization_id"] == org.value and r["name"] == inputs["organization"].value), None)
+
+                async def employment(employee=None):
+                    scope = org.value
+                    if scope not in managed_orgs or not employer_id():
+                        return
+                    with editor_card:
+                        saved = await edit_employment(journal, call, scope, error, employee=employee,
+                                                      employer_id=employer_id())
+                    if scope == org.value:
+                        await refresh_people(select=saved)
+
                 def picker(key, label, action):
                     field = ui.select({}, label=label, with_input=True,clearable=True).classes("w-full min-w-0")
                     inputs[key] = field
@@ -164,17 +178,14 @@ def render_work_shifts(state: PageState) -> None:
                                 return
                             if key == "employee":
                                 people = await call(journal.users, organization_id=saved_org)
-                                day = inputs["work_date"].value
-                                marks = await call(journal.qualifications,saved_org,work_date=day)
                                 if org.value == saved_org:
-                                    people_options.update(people)
-                                    permits.update(marks)
                                     category.value = None
-                                    field.set_options(people, value=value)
                                     users.update(people)
                                     employee_filter.set_options({"": "Все сотрудники", **users})
-                                    inputs["assigned_employee"].set_options(people,value=inputs["assigned_employee"].value)
-                                    pair("employee")
+                                    if employer_id():
+                                        await employment(value)
+                                    else:
+                                        await refresh_people(select=value)
                             else:
                                 refs = await call(journal.references)
                                 if org.value == saved_org:
@@ -195,12 +206,13 @@ def render_work_shifts(state: PageState) -> None:
                     add_actions[key] = buttons
                     return field
 
+                inputs["work_date"] = ui.input("Дата", value=row.get("work_date", date.today().isoformat())).props("type=date")
+                picker("organization", "Организация в путевом листе", "Добавить организацию")
                 category = ui.select(CATEGORIES, label="Категория сотрудника", clearable=True).classes("w-full")
                 picker("employee", "Сотрудник", "Добавить сотрудника")
-                inputs["work_date"] = ui.input("Дата", value=row.get("work_date", date.today().isoformat())).props("type=date")
                 inputs["shift_number"] = ui.select({1: "1", 2: "2", 3: "3"}, label="Номер смены", value=row.get("shift_number", 1))
-                for key, label, action in (("organization", "Организация в путевом листе", "Добавить организацию"),
-                                           ("equipment", "Техника / госномер", "Добавить технику"),
+                periods_button = ui.button("Периоды работы", icon="date_range", on_click=lambda: employment()).props("flat no-caps")
+                for key, label, action in (("equipment", "Техника / госномер", "Добавить технику"),
                                            ("workplace", "Объект", "Добавить объект"), ("partner", "Контрагент", "Добавить контрагента")):
                     picker(key, label, action)
                 inputs["waybill_number"] = ui.input("Номер путевого листа", value=row.get("waybill_number", "")).props("maxlength=200")
@@ -248,7 +260,7 @@ def render_work_shifts(state: PageState) -> None:
             async def save():
                 save_button.disable()
                 try:
-                    if not org.value:
+                    if not org.value or not inputs["organization"].value:
                         raise ValueError("Выберите организацию")
                     if not inputs["employee"].value:
                         raise ValueError("Выберите фактического исполнителя")
@@ -270,12 +282,14 @@ def render_work_shifts(state: PageState) -> None:
                 field = inputs[key]
                 options = {r["name"] for r in references if r["organization_id"] == org.value and r["kind"] == key}
                 if key == "organization" and org.value:
-                    options.add(organizations[org.value])
-                    value = value or organizations[org.value]
+                    if not options:
+                        options.add(organizations[org.value])
+                    if not value and len(options) == 1:
+                        value = next(iter(options))
                 if value:
                     options.add(value)
                 field.set_options(sorted(options), value=value)
-                field.set_enabled(bool(org.value) and (key != "organization" or org.value == "default"))
+                field.set_enabled(bool(org.value) and (key != "organization" or org.value == "default" or len(options)>1))
                 if key == "equipment":
                     assigned = inputs["assigned_equipment"]
                     current = assigned.value or row.get("assigned_equipment") or None
@@ -300,7 +314,7 @@ def render_work_shifts(state: PageState) -> None:
                     vehicle = inputs["entry_type"].value=="vehicle"
                     eqs = {r["name"]:r for r in references if r["kind"]=="equipment" and r["organization_id"]==org.value
                            and r["equipment_category"] and r["licence_kind"] and r["licence_mark"]}
-                    historic = not new and inputs["work_date"].value==row["work_date"]
+                    historic = not new and inputs["work_date"].value == row["work_date"] and inputs["organization"].value == row["organization"]
                     if historic and row["equipment"]:
                         eqs.setdefault(row["equipment"],{})
                     def allowed(person,name):
@@ -322,27 +336,70 @@ def render_work_shifts(state: PageState) -> None:
                         driver.set_options(possible_people,value=who)
                     if machine.options!=possible_eqs or machine.value!=which:
                         machine.set_options(possible_eqs,value=which)
-                    msg = ("Нет сотрудников с подходящими допусками на дату смены." if which and not possible_people else
+                    empty_roster = org.value and inputs["organization"].value and inputs["work_date"].value and not people_options
+                    msg = ("На дату смены в организации нет доступных сотрудников." if empty_roster else
+                           "Нет сотрудников с подходящими допусками на дату смены." if which and not possible_people else
                            "Нет подходящей техники. Проверьте допуски сотрудника и требования в карточке техники." if who and not possible_eqs else "")
                     no_match.set_text(msg)
-                    no_match.set_visibility(vehicle and bool(msg))
+                    no_match.set_visibility(bool(empty_roster or (vehicle and msg)))
                 finally:
                     pairing = False
 
-            async def date_changed():
-                scope,day = org.value,inputs["work_date"].value
-                if not scope or not day:
+            roster_version = 0
+
+            def roster_context():
+                return org.value, inputs["organization"].value, inputs["work_date"].value
+
+            async def refresh_people(*, select=None, initial=False):
+                nonlocal pairing, roster_version
+                roster_version += 1
+                version = roster_version
+                scope, company, day = context = roster_context()
+                manager = scope in managed_orgs
+                ready = bool(scope and company and day)
+                save_button.disable()
+                driver, substitute = inputs["employee"], inputs["assigned_employee"]
+                driver.disable()
+                substitute.disable()
+                periods_button.set_visibility(manager and employer_id() is not None)
+                try:
+                    people = await call(journal.users, organization_id=scope, organization=company, work_date=day) if ready else {}
+                    marks = await call(journal.qualifications, scope, work_date=day) if ready else {}
+                except Exception as exc:
+                    if version == roster_version:
+                        error(exc)
                     return
-                marks = await call(journal.qualifications,scope,work_date=day)
-                if (scope,day)==(org.value,inputs["work_date"].value):
-                    permits.clear()
-                    permits.update(marks)
-                    pair()
+                if version != roster_version or context != roster_context():
+                    return
+                current = row.get("employee") if initial else (select or driver.value)
+                if not manager:
+                    current = (state.current_user or {}).get("username")
+                assigned = row.get("assigned_employee") if initial else substitute.value
+                assigned_people = dict(people)
+                if row and (scope, company, day) == (row["organization_id"], row["organization"], row["work_date"]):
+                    people.setdefault(row["employee"], row["employee_name"] + " (архив)")
+                    if row["assigned_employee"]:
+                        assigned_people.setdefault(row["assigned_employee"], row["assigned_employee_name"] + " (архив)")
+                people_options.clear()
+                people_options.update(people)
+                permits.clear()
+                permits.update(marks)
+                pairing = True
+                try:
+                    driver.set_options(people, value=current if current in people else None)
+                    substitute.set_options(assigned_people, value=assigned if assigned in assigned_people else None)
+                    driver.set_enabled(manager and ready)
+                    substitute.set_enabled(manager and ready)
+                finally:
+                    pairing = False
+                pair()
+                save_button.set_text("Сохранить" if manager else "Сохранить и отправить")
+                save_button.set_enabled(ready)
 
             category.on_value_change(lambda:pair())
             inputs["employee"].on_value_change(lambda:pair("employee"))
             inputs["equipment"].on_value_change(lambda:pair("equipment"))
-            inputs["work_date"].on_value_change(date_changed)
+            inputs["work_date"].on_value_change(refresh_people)
             def entry_changed():
                 set_entry_type()
                 pair()
@@ -356,42 +413,22 @@ def render_work_shifts(state: PageState) -> None:
                 for kind, buttons in add_actions.items():
                     for button in buttons:
                         button.set_visibility(manager and (kind != "organization" or selected_org == "default"))
-                people = await call(journal.users, organization_id=selected_org) if selected_org else {}
-                marks = await call(journal.qualifications,selected_org,work_date=inputs["work_date"].value) if selected_org else {}
-                if org.value != selected_org:
-                    return
-                if row.get("employee") and row["employee"] not in people:
-                    people[row["employee"]] = row["employee_name"] + " (архив)"
-                people_options.clear()
-                people_options.update(people)
-                permits.clear()
-                permits.update(marks)
                 pairing=True
-                current = row.get("employee") or (None if manager else (state.current_user or {}).get("username"))
-                inputs["employee"].set_options(people, value=current if current in people else None)
-                inputs["employee"].set_enabled(manager)
                 category.set_visibility(manager)
                 category.value = None
                 substitution.set_visibility(manager or bool(row.get("assigned_employee") or row.get("assigned_equipment")))
-                assigned = row.get("assigned_employee") or None
-                assigned_people = dict(people)
-                if assigned:
-                    assigned_people.setdefault(assigned,row["assigned_employee_name"]+" (архив)")
-                inputs["assigned_employee"].set_options(assigned_people,value=assigned)
                 inputs["assigned_equipment"].value = None
-                for key in ("assigned_employee","assigned_equipment"):
-                    inputs[key].set_enabled(manager)
+                inputs["assigned_equipment"].set_enabled(manager)
                 for key in ("organization", "equipment", "workplace", "partner"):
                     set_reference(key, row.get(key) or None)
                 set_entry_type()
                 pairing=False
-                pair()
+                await refresh_people(initial=True)
                 await refresh_rates()
-                save_button.set_text("Сохранить" if manager else "Сохранить и отправить")
-                save_button.set_enabled(bool(selected_org))
 
             org.on_value_change(choose_organization)
             await choose_organization()
+            inputs["organization"].on_value_change(lambda: None if pairing else refresh_people())
         return await dialog
 
     async def change(action):

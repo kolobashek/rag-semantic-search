@@ -308,6 +308,65 @@ def test_legacy_offline_staff_gets_blank_hire_date(company_journal):
     assert person["hire_date"] == ""
 
 
+def test_dated_employment_rosters_and_stale_shift_validation(company_journal, payload):
+    journal, tokens = company_journal
+    t = tokens["mixed"]
+    for name in ("Альфа", "Бета"):
+        journal.save_reference(t, "organization", name, organization_id="north")
+    refs = {r["name"]: r["id"] for r in journal.references(t)}
+    offline = journal.save_employee(t, organization_id="north", offline=True, create=True, display_name="Рабочий")
+
+    def period(name, start, end="", employee="northie", **kw):
+        return journal.save_employment(t, organization_id="north", employee=employee, employer_id=refs[name],
+                                       hired_on=start, dismissed_on=end, **kw)
+
+    def people(name, day):
+        return set(journal.users(t, organization_id="north", organization=name, work_date=day))
+
+    assert people("Альфа", "2026-10-06") == set()
+    period("Альфа", "2026-10-01", "2026-10-06")
+    period("Бета", "2026-10-04", "2026-10-11")
+    second = period("Альфа", "2026-10-10")
+    period("Бета", "2026-10-01", employee=offline)
+    assert people("Альфа", "2026-10-01") == {"northie"}
+    assert people("Альфа", "2026-10-06") == {"northie"}
+    assert people("Альфа", "2026-10-07") == set()
+    assert people("Бета", "2026-10-06") == {"northie", offline}
+    assert people("Альфа", "2026-10-10") == {"northie"}
+    assert people("Бета", "2026-10-12") == {offline}
+    for start, end in [("2026-10-06", "2026-10-09"), ("2026-09-30", ""), ("2027-01-01", "")]:
+        with pytest.raises(ValueError, match="пересекаться"):
+            period("Альфа", start, end)
+    with pytest.raises(ValueError, match="раньше"):
+        period("Альфа", "2026-10-09", "2026-10-08")
+    with pytest.raises(ValueError, match="дату"):
+        period("Альфа", "")
+    with pytest.raises(ValueError, match="недоступен"):
+        period("Альфа", "2026-10-10", employee="southie")
+    with pytest.raises(PermissionError):
+        journal.employment_periods(tokens["northie"], "north", "northie")
+    with pytest.raises(PermissionError):
+        journal.save_employment(tokens["northie"], organization_id="north", employee="northie",
+                                employer_id=refs["Альфа"], hired_on="2026-10-07")
+
+    shift = dict(payload, organization_id="north", organization="Альфа", employee="northie")
+    with pytest.raises(ValueError, match="не оформлен"):
+        journal.save(t, dict(shift, assigned_employee=offline))
+    with pytest.raises(ValueError, match="не оформлен"):
+        journal.save(t, dict(shift, work_date="2026-10-07"))
+    saved = journal.save(t, dict(shift, work_date="2026-10-11"))
+    period("Альфа", "2026-10-10", "2026-10-10", period_id=second, revision=1)
+    with pytest.raises(ValueError, match="изменён"):
+        period("Альфа", "2026-10-10", period_id=second, revision=1)
+    assert journal.get(t, saved["id"])["employee"] == "northie"
+    with pytest.raises(ValueError, match="не оформлен"):
+        journal.save(t, dict(shift, work_date="2026-10-11", shift_number=2))
+    journal.save_reference(t, "organization", "Новое имя", organization_id="north",
+                           record_id=refs["Альфа"], revision=1)
+    assert people("Новое имя", "2026-10-01") == {"northie"}
+    assert len(journal.employment_periods(t, "north", "northie")) == 3
+
+
 def test_company_references_directory_and_driver_management(company_journal):
     journal, tokens = company_journal
     mixed = tokens["mixed"]
