@@ -40,6 +40,61 @@ def payroll(accounts, tmp_path):
     return journal, MonthlyPayroll(journal), tokens
 
 
+def test_repair_hours_dated_rates_manual_override_and_privacy(payroll):
+    j, service, tokens = payroll
+    boss, t = tokens["cloud"], tokens["dispatch"]
+    org = "default"
+    eq = j.save_reference(t, "equipment", "T25")
+    site = j.save_reference(t, "workplace", "Site")
+    values = dict(data(), employee="driver", equipment=eq, hours=3, repair_hours=8, partner="Customer")
+    r = j.save(t, values)
+    assert (r["work_minutes"], r["repair_minutes"], r["total_minutes"]) == (180, 480, 660)
+    assert j.month_sheet(t, "2026-10")["driver"]["days"][7] == 660
+    for bad in (dict(repair_hours=-1), dict(repair_hours=21, breaks=1), dict(entry_type="attendance", equipment="")):
+        with pytest.raises(ValueError):
+            j.save(t, {**values, **bad}, shift_id=r["id"], revision=1)
+
+    def sheet():
+        return service.sheet(boss, org, "2026-10")
+
+    draft = sheet()
+    assert draft["people"]["driver"]["pending"] == 660
+    assert draft["people"]["driver"]["piece"] == 0
+    assert [l["component"] for l in draft["hourly"]] == ["work", "repair"]
+    assert all(l["price"] is None for l in draft["hourly"])
+    j.transition(t, r["id"], 1, "approved")
+    assert sheet()["people"]["driver"]["estimate"] is None
+
+    def rate(work, price, machine="", place="", since="2026-10-01"):
+        return j.add_rate(boss, organization_id=org, work=work, price=price, unit="hour", since=since,
+                          equipment=machine, workplace=place)
+
+    rate("Работа", "100")
+    rate("Ремонт", "150")
+    rate("Ремонт", "200", eq)
+    rate("Ремонт", "250", eq, site)
+    rate("Ремонт", "275", eq, site, "2026-10-08")
+    assert sheet()["people"]["driver"]["estimate"] == (3*100 + 8*250)*100
+    j.save(t, {**values, "work_date":"2026-10-08"})
+    assert [l["price"] for l in sheet()["hourly"]] == [10000, 25000, 10000, 27500]
+    kw = dict(shift_id=r["id"], component="repair", price="333.33", revision=2, override_id=None)
+    for actor in ("dispatch", "driver"):
+        with pytest.raises(PermissionError):
+            service.set_hourly_price(tokens[actor], org, **kw)
+    service.set_hourly_price(boss, org, **kw)
+    hourly = sheet()["hourly"]
+    assert [l["price"] for l in hourly] == [10000, 33333, 10000, 27500]
+    assert sheet()["people"]["driver"]["estimate"] == 30000 + 8*33333
+    assert "33333" not in json.dumps([j.get(t, r["id"]), j.audit(t), j.history(t, r["id"])])
+    with pytest.raises(ValueError, match="изменена"):
+        service.set_hourly_price(boss, org, **kw)
+    service.set_hourly_price(boss, org, **dict(kw, price=None, override_id=hourly[1]["override_id"]))
+    assert sheet()["hourly"][1]["price"] == 25000
+    service.set_hourly_price(boss, org, **dict(kw, override_id=sheet()["hourly"][1]["override_id"]))
+    j.save(t, {**values, "workplace":"Other"}, shift_id=r["id"], revision=2)
+    assert sheet()["hourly"][1]["price"] == 20000
+
+
 def test_owner_is_unique_and_checked_again_for_existing_sessions(accounts,tmp_path):
     auth, t = accounts
     j = WorkShiftJournal(tmp_path / "shifts.db", auth)

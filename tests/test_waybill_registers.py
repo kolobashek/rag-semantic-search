@@ -38,6 +38,18 @@ def shift(journal, *, day="2026-11-03", approved=True, partner="Заказчик
 ARGS = ("dispatcher", "north", "2026-11", "Заказчик")
 
 
+def test_internal_repair_is_not_billed_or_described_to_customer(app):
+    journal, registers = app
+    shift(journal, day="2026-11-19", hours=3, repair_hours=8, comment="ремонт 8ч")
+    shift(journal, day="2026-11-20", hours=0, repair_hours=6)
+    row, = registers.open(*ARGS)["rows"]
+    assert row["hours"] == 3 and not row["work"]
+    assert journal.month_sheet("dispatcher", "2026-11")["driver"]["approved"] == 17 * 60
+    sheet = load_workbook(BytesIO(registers.xlsx(*ARGS))).active
+    cells = [c.value for line in sheet for c in line]
+    assert 3 in cells and "ремонт" not in str(cells).casefold()
+
+
 def test_generation_includes_only_scoped_approved_vehicle_rows_and_excludes_private_pay(app):
     journal, registers = app
     source_id = shift(journal)

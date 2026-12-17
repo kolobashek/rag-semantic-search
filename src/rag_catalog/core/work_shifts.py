@@ -24,12 +24,15 @@ STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверк�
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
-                "work_minutes", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
+                "work_minutes", "repair_minutes", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 
 def _journal_row(row):
     """The operational journal never exports the private pricing snapshot."""
     result = dict(row)
+    if "work_minutes" in result:
+        result.setdefault("repair_minutes", 0)
+        result["total_minutes"] = result["work_minutes"] + result["repair_minutes"]
     if "work_lines" in result:
         result["work_lines"] = json.dumps(
             [{k: line[k] for k in ("rate_id", "work", "unit", "quantity")} for line in json.loads(result["work_lines"])],
@@ -501,6 +504,12 @@ class WorkShiftJournal:
                     if revision is None:
                         raise ValueError("Не указана версия смены")
                     old = self._row(conn, user, shift_id, revision)
+                values["repair_minutes"] = (_minutes(data["repair_hours"]) if "repair_hours" in data
+                                            else old.get("repair_minutes", 0))
+                if values["repair_minutes"] and values["entry_type"] != "vehicle":
+                    raise ValueError("Ремонт можно указать только в смене с техникой")
+                if values["work_minutes"] + values["repair_minutes"] + values["break_minutes"] > 1440:
+                    raise ValueError("Работа, ремонт и перерывы вместе не могут превышать 24 часа")
                 scope = data.get("organization_id", "")
                 if scope and _shift_access(user, scope) and conn.execute(
                     """SELECT 1 FROM shift_references WHERE organization_id=? AND kind='organization'
@@ -568,6 +577,7 @@ class WorkShiftJournal:
                                      (source_event_id, user["username"], shift_id))
                     action = "create"
                 else:
+                    shift_payroll.reset_changed_prices(conn, old, values, user["username"])
                     if old["status"] != "draft":
                         values["status"] = "submitted"
                     setters = ",".join(f"{key}=?" for key in values)
@@ -595,7 +605,7 @@ class WorkShiftJournal:
                 raise PermissionError("Этот переход статуса недоступен")
             if status=="approved" and row["entry_type"]=="vehicle":
                 self._check_assignment(conn,row["organization_id"],row["employee"],row["equipment_key"],row["work_date"],False)
-            if status in {"submitted", "approved"} and row["work_minutes"] == 0:
+            if status in {"submitted", "approved"} and row["work_minutes"] + row["repair_minutes"] == 0:
                 raise ValueError("Перед отправкой на проверку укажите отработанные часы")
             reason = str(reason).strip()
             if len(reason) > 2000 or (row["status"] == "approved" and not reason):
@@ -801,7 +811,7 @@ class WorkShiftJournal:
             raise PermissionError("Организация недоступна")
         with self._connection() as conn:
             rows = ops.applicable_rates(conn, organization_id, _day(work_date), equipment or "", workplace or "")
-            return [{k: r[k] for k in ("id", "work", "unit")} for r in rows]
+            return [{k: r[k] for k in ("id", "work", "unit")} for r in rows if not ops.automatic_hourly(r)]
 
     def add_rate(self, token, *, organization_id, work, unit, price, since, equipment="", workplace=""):
         user = shift_payroll.MonthlyPayroll(self)._manager(token, organization_id)
@@ -889,6 +899,7 @@ class WorkShiftJournal:
             conn.execute("BEGIN")
             summary = dict(conn.execute(
                 f"SELECT count(*) AS count, coalesce(sum(work_minutes),0) AS work_minutes, "
+                f"coalesce(sum(repair_minutes),0) AS repair_minutes, "
                 f"coalesce(sum(break_minutes),0) AS break_minutes FROM shifts WHERE {where}", params,
             ).fetchone())
             summary["rows"] = [_journal_row(row) for row in conn.execute(
@@ -906,7 +917,7 @@ class WorkShiftJournal:
         end = first.replace(day=calendar.monthrange(first.year, first.month)[1])
         scope, params = _scope_sql(user, management=True)
         with self._connection() as conn:
-            rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes
+            rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes+repair_minutes AS worked
                 FROM shifts WHERE deleted=0 AND work_date BETWEEN ? AND ? AND {scope}
                 AND (NOT ? OR entry_type='attendance') ORDER BY work_date,employee_name,id""",
                 (str(first),str(end),*params,int(attendance_only)))
@@ -914,10 +925,10 @@ class WorkShiftJournal:
             for r in rows:
                 p = people.setdefault(r["employee"], dict(name=r["employee_name"],days={},minutes=0,approved=0))
                 day = int(r["work_date"][-2:])
-                p["days"][day] = p["days"].get(day,0) + r["work_minutes"]
-                p["minutes"] += r["work_minutes"]
+                p["days"][day] = p["days"].get(day,0) + r["worked"]
+                p["minutes"] += r["worked"]
                 if r["status"] == "approved":
-                    p["approved"] += r["work_minutes"]
+                    p["approved"] += r["worked"]
             return people
 
     def conflict_preview(self, token, *, organization_id, work_date, shift_number, shift_id=None,
@@ -947,13 +958,15 @@ class WorkShiftJournal:
         writer = csv.writer(stream, delimiter=";")
         fields = ("id", "work_date", "shift_number", "employee_name", "organization", "equipment", "workplace",
                   "partner", "waybill_number", "hours", "breaks", "status", "comment",
-                  "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to")
+                  "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to",
+                  "regular_hours","repair_hours")
         writer.writerow(("ID", "Дата", "Смена", "Фактический исполнитель", "Организация", "Фактическая техника", "Объект", "Контрагент",
                          "Путевой лист", "Отработано, ч", "Перерывы, ч", "Статус", "Комментарий",
                          "Сотрудник по назначению","Техника по назначению","Госномер фактической техники","Госномер по назначению",
-                         "Начало","Окончание"))
+                         "Начало","Окончание","Работа, ч","Ремонт, ч"))
         for row in data["rows"]:
-            row.update(hours=row["work_minutes"] / 60, breaks=row["break_minutes"] / 60,
+            row.update(hours=row["total_minutes"] / 60, breaks=row["break_minutes"] / 60,
+                       regular_hours=row["work_minutes"] / 60, repair_hours=row["repair_minutes"] / 60,
                        status=STATUS_LABELS[row["status"]])
             # Quoting does not stop spreadsheet formula evaluation.
             values = [row[key] for key in fields]

@@ -6,6 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 
 UNITS = {"hour": "ч", "km": "км", "trip": "ходка", "ton": "т"}
+HOURLY = {"work": "Работа", "repair": "Ремонт"}
 CATEGORIES = {
     "truck": "Грузовики",
     "loader": "Погрузчики",
@@ -101,6 +102,11 @@ NEW_FIELDS = {
 
 def migrate(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}
+    if "repair_minutes" not in cols:
+        # work_minutes remains the customer-facing quantity, including for older registers.
+        conn.execute("""ALTER TABLE shifts ADD COLUMN repair_minutes INTEGER NOT NULL DEFAULT 0
+                        CHECK(repair_minutes BETWEEN 0 AND 1440 AND
+                              work_minutes + repair_minutes + break_minutes <= 1440)""")
     for key, default in NEW_FIELDS.items():
         if key not in cols:
             conn.execute(f"ALTER TABLE shifts ADD COLUMN {key} TEXT NOT NULL DEFAULT '{default}'")
@@ -154,6 +160,10 @@ def applicable_rates(conn, org, day, equipment, workplace):
     return list(selected.values())
 
 
+def automatic_hourly(rate):
+    return rate["unit"] == "hour" and rate["work"].strip().casefold() in {v.casefold() for v in HOURLY.values()}
+
+
 def price_lines(conn, values, old, items):
     if not isinstance(items, list) or len(items) > 100:
         raise ValueError("Допускается до 100 строк работ")
@@ -162,6 +172,7 @@ def price_lines(conn, values, old, items):
         for r in applicable_rates(
             conn, values["organization_id"], values["work_date"], values["equipment"], values["workplace"]
         )
+        if not automatic_hourly(r)
     }
     if old and all(old[k] == values[k] for k in ("organization_id", "work_date", "equipment", "workplace")):
         for line in json.loads(old["work_lines"]):
@@ -171,6 +182,8 @@ def price_lines(conn, values, old, items):
         if not isinstance(item, dict) or type(item.get("rate_id")) is not int or item["rate_id"] not in rates:
             raise ValueError("Выберите действующий тариф для даты, техники и объекта")
         rate = rates[item["rate_id"]]
+        if values["repair_minutes"] and rate["unit"] == "hour" and rate["work"].casefold() == HOURLY["repair"].casefold():
+            raise ValueError("Ремонт уже учтён в строках работ")
         qty = number(
             item.get("quantity"),
             0 if rate["unit"] == "trip" else 3,
@@ -271,7 +284,9 @@ def printable_shift(row, status):
         ("Госномер по назначению", row["assigned_registration_number"]),
         ("Начало", row["time_from"]),
         ("Окончание", row["time_to"]),
-        ("Отработано, ч", f"{row['work_minutes'] / 60:g}"),
+        ("Работа, ч", f"{row['work_minutes'] / 60:g}"),
+        ("Ремонт, ч", f"{row['repair_minutes'] / 60:g}" if row["repair_minutes"] else ""),
+        ("Итого, ч", f"{(row['work_minutes'] + row['repair_minutes']) / 60:g}"),
         ("Комментарий", row["comment"]),
     ]
     pairs = "".join(f"<tr><th>{key}</th><td>{escape(str(value))}</td></tr>" for key, value in fields if value)

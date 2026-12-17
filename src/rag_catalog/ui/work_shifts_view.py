@@ -88,12 +88,14 @@ def render_work_shifts(state: PageState) -> None:
             if offset and offset >= total:
                 offset = max(0, ((total - 1) // 50) * 50)
                 result = await call(journal.list, **filters(), offset=offset)
-            table.rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
+            table.rows = [dict(row, hours=round(row["total_minutes"] / 60, 2),
+                               repair=round(row["repair_minutes"] / 60, 2) or "",
                                breaks=round(row["break_minutes"] / 60, 2),
                                status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
             table.selected = []
             table.update()
-            summary.set_text(f"Смен: {total} · Отработано: {result['work_minutes'] / 60:g} ч · "
+            summary.set_text(f"Смен: {total} · Отработано: {(result['work_minutes'] + result['repair_minutes']) / 60:g} ч · "
+                             f"Из них ремонт: {result['repair_minutes'] / 60:g} ч · "
                              f"Перерывы: {result['break_minutes'] / 60:g} ч")
             page_label.set_text(f"{offset + 1 if total else 0}–{min(offset + 50, total)} из {total}")
             previous.set_enabled(offset > 0)
@@ -218,6 +220,18 @@ def render_work_shifts(state: PageState) -> None:
                                             min=0, max=24, step=0.25)
                 inputs["breaks"] = ui.number("Перерывы, ч", value=row.get("break_minutes", 0) / 60,
                                              min=0, max=24, step=0.25)
+                inputs["repair_hours"] = ui.number("Ремонт, ч", value=row.get("repair_minutes", 0) / 60,
+                                                    min=0, max=24, step=0.25)
+                split = ui.label().classes("text-sm self-center")
+
+                def split_hours():
+                    regular = inputs["hours"].value or 0
+                    repair = inputs["repair_hours"].value or 0
+                    split.set_text(f"Заказчику: {regular:g} ч · В табель: {regular + repair:g} ч")
+
+                inputs["hours"].on_value_change(split_hours)
+                inputs["repair_hours"].on_value_change(split_hours)
+                split_hours()
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
                     inputs[k] = ui.input(label, value=row.get(k,"")).props("type=time")
             with ui.expansion("Замена по назначению", icon="swap_horiz",
@@ -295,6 +309,10 @@ def render_work_shifts(state: PageState) -> None:
 
             def set_entry_type():
                 vehicle = inputs["entry_type"].value == "vehicle"
+                inputs["repair_hours"].set_visibility(vehicle)
+                split.set_visibility(vehicle)
+                if not vehicle:
+                    inputs["repair_hours"].value = 0
                 for key in ("equipment","assigned_equipment","waybill_number"):
                     inputs[key].set_visibility(vehicle)
                     if not vehicle:
@@ -624,7 +642,8 @@ def render_work_shifts(state: PageState) -> None:
         columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
             ("work_date", "Дата"), ("status_label", "Статус"), ("shift_number", "Смена"), ("employee_name", "Сотрудник"),
             ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"),
-            ("waybill_number", "Путевой лист"), ("hours", "Часы"), ("breaks", "Перерывы"),("conflict","Пересечения"))]
+            ("waybill_number", "Путевой лист"), ("hours", "Всего, ч"), ("repair", "Из них ремонт, ч"),
+            ("breaks", "Перерывы"),("conflict","Пересечения"))]
         table = ui.table(columns=columns, rows=[], row_key="id", selection="single", on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
         table.add_slot('body-cell-status_label', '''
             <q-td :props="props"><q-badge :color="props.row.status === 'approved' ? 'positive' : 'negative'"

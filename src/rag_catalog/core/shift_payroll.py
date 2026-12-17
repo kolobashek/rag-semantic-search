@@ -7,7 +7,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
 from .roles import can_use_payroll
-from .shift_operations import number
+from .shift_operations import HOURLY, applicable_rates, automatic_hourly, number
 
 GROUPS = {"credit": "Начисление", "debit": "Удержание", "voluntary": "Добровольный взнос", "memo": "Справочно"}
 DEFAULT_TYPES = {
@@ -40,6 +40,11 @@ def migrate(conn):
         """CREATE INDEX IF NOT EXISTS shift_pay_period ON shift_pay_items(org,since)""",
         """CREATE TABLE IF NOT EXISTS shift_pay_stops (item INTEGER NOT NULL REFERENCES shift_pay_items(id),
            since TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(item,since))""",
+        """CREATE TABLE IF NOT EXISTS shift_hour_prices (
+           id INTEGER PRIMARY KEY, shift_id INTEGER NOT NULL REFERENCES shifts(id),
+           component TEXT NOT NULL CHECK(component IN ('work','repair')), kopecks INTEGER CHECK(kopecks>0),
+           actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP)""",
+        "CREATE INDEX IF NOT EXISTS shift_hour_latest ON shift_hour_prices(shift_id,component,id)",
     ):
         conn.execute(ddl)
     if "basis_points" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_pay_items)")}:
@@ -58,6 +63,31 @@ def period(value):
 
 def _cents(value):
     return int(100 * number(value, 2, 999999999, "Укажите положительную сумму в рублях с точностью до копейки"))
+
+
+def _hour_parts(row):
+    # Explicit work quantities already have their own price snapshots.
+    if row["entry_type"] == "vehicle":
+        if row["work_minutes"] and not json.loads(row["work_lines"]):
+            yield "work", row["work_minutes"]
+        if row["repair_minutes"]:
+            yield "repair", row["repair_minutes"]
+
+
+def _override(conn, shift_id, component):
+    return conn.execute("""SELECT id,kopecks FROM shift_hour_prices WHERE shift_id=? AND component=?
+                           ORDER BY id DESC LIMIT 1""", (shift_id, component)).fetchone()
+
+
+def reset_changed_prices(conn, old, updated, actor):
+    changed = any(old[k] != updated[k] for k in ("employee", "work_date", "equipment", "workplace", "organization"))
+    remaining = dict(_hour_parts(updated))
+    for component, _ in _hour_parts(old):
+        if changed or component not in remaining:
+            last = _override(conn, old["id"], component)
+            if last and last["kopecks"] is not None:
+                conn.execute("INSERT INTO shift_hour_prices(shift_id,component,actor) VALUES(?,?,?)",
+                             (old["id"], component, actor))
 
 
 class MonthlyPayroll:
@@ -247,17 +277,40 @@ class MonthlyPayroll:
                 "INSERT OR IGNORE INTO shift_pay_stops(item,since,actor) VALUES(?,?,?)", (item, month, actor)
             )
 
+    def set_hourly_price(self, token, org, shift_id, component, price, *, revision, override_id):
+        actor = self._manager(token, org)["username"]
+        cents = None if price is None else _cents(price)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM shifts WHERE id=? AND organization_id=? AND deleted=0",
+                               (shift_id, org)).fetchone()
+            if not row or row["revision"] != revision or component not in dict(_hour_parts(row)):
+                raise ValueError("Строка смены изменилась или недоступна. Обновите расчёт.")
+            salary = conn.execute("""SELECT cents FROM shift_salaries WHERE org=? AND employee=? AND since<=?
+                ORDER BY since DESC,id DESC LIMIT 1""", (org, row["employee"], row["work_date"][:7])).fetchone()
+            if salary and salary[0]:
+                raise ValueError("Сотруднику установлен оклад на этот месяц")
+            last = _override(conn, shift_id, component)
+            if override_id != (last["id"] if last else None):
+                raise ValueError("Ставка уже изменена. Обновите расчёт.")
+            # NULL returns to dated rates without erasing the override history.
+            conn.execute("INSERT INTO shift_hour_prices(shift_id,component,kopecks,actor) VALUES(?,?,?,?)",
+                         (shift_id, component, cents, actor))
+
     def sheet(self, token, org, month):
         self._manager(token, org)
         first = period(month)
         days_count = calendar.monthrange(first.year, first.month)[1]
         people = {}
+        hourly = []
+        rate_cache = {}
 
         def person(key, name):
             return people.setdefault(
                 key,
                 dict(
-                    name=name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0
+                    name=name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0,
+                    repair_minutes=0, pending_repair=0, unpriced=0
                 ),
             )
 
@@ -277,16 +330,41 @@ class MonthlyPayroll:
             ):
                 person(r["employee"], r["name"])["salary"] = r["cents"]
             for r in conn.execute(
-                """SELECT employee,employee_name,status,work_minutes,work_lines FROM shifts
-                WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ?""",
+                """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,
+                          entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines FROM shifts
+                WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ?
+                ORDER BY work_date,shift_number,id""",
                 (org, str(first), str(first.replace(day=days_count))),
             ):
                 p = person(r["employee"], r["employee_name"])
-                if r["status"] == "approved":
-                    p["minutes"] += r["work_minutes"]
+                approved = r["status"] == "approved"
+                p["minutes" if approved else "pending"] += r["work_minutes"] + r["repair_minutes"]
+                p["repair_minutes" if approved else "pending_repair"] += r["repair_minutes"]
+                if approved:
                     p["piece"] += sum(line["amount"] for line in json.loads(r["work_lines"]))
-                else:
-                    p["pending"] += r["work_minutes"]
+                if p["salary"]:
+                    continue
+                for component, minutes in _hour_parts(r):
+                    key = (r["work_date"], r["equipment"], r["workplace"])
+                    if key not in rate_cache:
+                        rate_cache[key] = {rate["work_key"]: rate for rate in applicable_rates(conn, org, *key)
+                                           if automatic_hourly(rate)}
+                    rate = rate_cache[key].get(HOURLY[component].casefold())
+                    last = _override(conn, r["id"], component)
+                    manual = last is not None and last["kopecks"] is not None
+                    price = last["kopecks"] if manual else rate["kopecks"] if rate else None
+                    amount = (price * minutes + 30) // 60 if price is not None else None
+                    if approved:
+                        if amount is None:
+                            p["unpriced"] += minutes
+                        else:
+                            p["piece"] += amount
+                    hourly.append(dict(shift_id=r["id"], revision=r["revision"], component=component,
+                                       name=p["name"], day=r["work_date"], shift_number=r["shift_number"],
+                                       bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
+                                       minutes=minutes, status=r["status"], price=price, amount=amount,
+                                       manual=manual, override_id=last["id"] if last else None,
+                                       since=rate["since"] if rate else ""))
             items = [
                 dict(r)
                 for r in conn.execute(
@@ -304,7 +382,7 @@ class MonthlyPayroll:
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
         for p in people.values():
-            p["base"] = p["piece"]
+            p["base"] = None if p["unpriced"] else p["piece"]
             p["extra_minutes"] = 0
             p["extra_cents"] = 0
             if p["salary"]:
@@ -329,4 +407,5 @@ class MonthlyPayroll:
                     p[r["kind"]] += r["calculated"]
         for p in people.values():
             p["estimate"] = None if p["base"] is None else p["base"] + p["credit"] - p["debit"] - p["voluntary"]
-        return dict(people=people, items=items, days=days, norm_id=norm["id"] if norm else None, types=types, rates=rates)
+        return dict(people=people, items=items, days=days, norm_id=norm["id"] if norm else None,
+                    types=types, rates=rates, hourly=hourly)

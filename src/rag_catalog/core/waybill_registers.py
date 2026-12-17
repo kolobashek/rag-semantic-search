@@ -33,7 +33,7 @@ def _dates(month):
 
 
 _ELIGIBLE = """organization_id=? AND work_date BETWEEN ? AND ?
-               AND deleted=0 AND status='approved' AND entry_type='vehicle'"""
+               AND deleted=0 AND status='approved' AND entry_type='vehicle' AND work_minutes>0"""
 
 _TEXT = {"waybill_number": 200, "equipment": 200, "registration_number": 32, "workplace": 200,
          "employee_name": 200, "work": 32767}

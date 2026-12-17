@@ -14,7 +14,7 @@ FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", w
                     assigned_employee="Назначенный сотрудник", assigned_employee_name="ФИО по назначению",
                     assigned_equipment="Назначенная техника", registration_number="Фактический госномер",
                     assigned_registration_number="Госномер по назначению", time_from="Начало", time_to="Окончание",
-                    work_lines="Выполненные работы",
+                    work_lines="Выполненные работы", repair_minutes="Ремонт, мин",
                     organization="Организация", equipment="Техника", workplace="Объект", partner="Контрагент",
                     waybill_number="Путевой лист", comment="Комментарий", work_minutes="Работа, мин",
                     break_minutes="Перерывы, мин", status="Статус", deleted="Удалена")

@@ -6,7 +6,8 @@ from decimal import Decimal, InvalidOperation
 from nicegui import ui
 
 from rag_catalog.core.shift_payroll import GROUPS, MonthlyPayroll
-from rag_catalog.core.shift_operations import UNITS
+from rag_catalog.core.shift_operations import HOURLY, UNITS
+from rag_catalog.core.work_shifts import STATUS_LABELS
 
 
 def rub(cents):
@@ -32,6 +33,11 @@ async def open_payroll(journal, call, report):
         data = {}
         totals.rows = []
         ledger.rows = []
+        hourly.rows = []
+        hourly.selected = []
+        hourly.update()
+        edit_price.disable()
+        missing.set_text("")
         tariffs.rows = []
         tariffs.update()
         ledger.selected = []
@@ -52,6 +58,17 @@ async def open_payroll(journal, call, report):
                                  since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
                             for i, r in enumerate(data["rates"])]
             tariffs.update()
+            hourly.rows = [
+                dict(id=f"{r['shift_id']}:{r['component']}", day=r["day"], bill=r["bill"],
+                     name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
+                     kind=HOURLY[r["component"]], hours=f"{r['minutes'] / 60:g}", status=STATUS_LABELS[r["status"]],
+                     price=rub(r["price"]), amount=rub(r["amount"]),
+                     source="Вручную" if r["manual"] else "С " + r["since"] if r["since"] else "Нет тарифа")
+                for r in data["hourly"]
+            ]
+            hourly.update()
+            unpaid = sum(r["minutes"] for r in data["hourly"] if r["price"] is None)
+            missing.set_text(f"Без тарифа: {unpaid / 60:g} ч, включая черновики" if unpaid else "")
             n = sum(data["days"])
             norm_text.set_text(
                 f"Норма: {sum(bool(v) for v in data['days'])} раб. дн. · {n / 60:g} ч"
@@ -64,12 +81,13 @@ async def open_payroll(journal, call, report):
                     name=p["name"],
                     approved=f"{p['minutes'] / 60:g}",
                     pending=f"{p['pending'] / 60:g}",
+                    repairs=f"{(p['repair_minutes'] + p['pending_repair']) / 60:g}",
                     salary=rub(p["salary"]),
                     base=rub(p["base"]),
                     credit=rub(p["credit"]),
                     debit=rub(p["debit"]),
                     voluntary=rub(p["voluntary"]),
-                    estimate=rub(p["estimate"]),
+                    estimate="Нет тарифа" if p["unpriced"] else rub(p["estimate"]),
                     delta=f"{(p['minutes'] - n) / 60:+g}" if data["norm_id"] and p["salary"] else "—",
                     extra=rub(p["extra_cents"]),
                 )
@@ -150,20 +168,49 @@ async def open_payroll(journal, call, report):
             save_buttons(modal, lambda: call(service.add_type, scope, title.value, group.value))
         modal.open()
 
-    async def rate_editor():
+    def price_editor():
+        if not hourly.selected:
+            return
+        key = hourly.selected[0]["id"]
+        row = next(r for r in data["hourly"] if f"{r['shift_id']}:{r['component']}" == key)
         scope = org.value
+        with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
+            ui.label(f"{HOURLY[row['component']]} · {row['day']} · смена {row['shift_number']}").classes("text-lg")
+            ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
+            ui.label(row["equipment"])
+            mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
+            value = ui.number("Ставка за час, ₽", value=row["price"]/100 if row["price"] else None,
+                              min=0.01, step=0.01)
+            value.bind_visibility_from(mode, "value", value="manual")
+
+            async def submit():
+                if mode.value == "manual" and not value.value:
+                    raise ValueError("Укажите ставку за час")
+                await call(service.set_hourly_price, scope, row["shift_id"], row["component"],
+                           value.value if mode.value == "manual" else None,
+                           revision=row["revision"], override_id=row["override_id"])
+
+            save_buttons(modal, submit)
+        modal.open()
+
+    async def rate_editor():
+        scope, when = org.value, month.value
         refs = await call(service.rate_options, scope)
-        if scope != org.value:
+        if (scope, when) != (org.value, month.value):
             return
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label("Новый тариф").classes("text-lg")
+            mode = ui.toggle({**HOURLY, "other": "Другой вид"}, value="work")
             work = ui.input("Вид работы").props("maxlength=200")
             unit = ui.select(UNITS, value="hour", label="Единица расчёта")
+            for field in (work, unit):
+                field.bind_visibility_from(mode, "value", value="other")
             price = ui.number("Ставка, ₽ за единицу", min=0, step=0.01)
-            since = ui.input("Действует с", value=date.today().isoformat()).props("type=date")
+            since = ui.input("Действует с", value=when + "-01").props("type=date stack-label")
             eq = ui.select([r["name"] for r in refs if r["kind"] == "equipment"], label="Только для техники", with_input=True).props("clearable")
             wp = ui.select([r["name"] for r in refs if r["kind"] == "workplace"], label="Только для объекта", with_input=True).props("clearable")
-            save_buttons(modal, lambda: call(journal.add_rate, organization_id=scope, work=work.value, unit=unit.value,
+            save_buttons(modal, lambda: call(journal.add_rate, organization_id=scope,
+                         work=HOURLY.get(mode.value, work.value), unit="hour" if mode.value in HOURLY else unit.value,
                          price=price.value, since=since.value, equipment=eq.value or "", workplace=wp.value or ""), "Сохранить тариф")
         modal.open()
 
@@ -274,7 +321,17 @@ async def open_payroll(journal, call, report):
             result_tab = ui.tab("Предварительный расчёт")
             items_tab = ui.tab("Начисления и удержания")
             rates_tab = ui.tab("Тарифы")
+            hours_tab = ui.tab("Часы по сменам")
         with ui.tab_panels(tabs, value=result_tab).classes("w-full"):
+            with ui.tab_panel(hours_tab):
+                with ui.row().classes("items-center"):
+                    edit_price = ui.button("Ставка смены", icon="edit", on_click=price_editor)
+                    missing = ui.label().classes("text-warning")
+                hourly = ui.table(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"),
+                    ("kind","Работа"),("hours","Часы"),("price","₽/ч"),("amount","Сумма, ₽"),("source","Ставка"),
+                    ("status","Статус"),("equipment","Техника"),("workplace","Объект"))), rows=[], row_key="id",
+                    selection="single", pagination=15, on_select=lambda: edit_price.set_enabled(bool(hourly.selected))
+                ).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(rates_tab):
                 tariffs = ui.table(columns=columns((("work","Вид работы"),("unit","Единица"),("price","Ставка, ₽"),
                     ("equipment","Техника"),("workplace","Объект"),("since","Действует с"))),rows=[],row_key="id",
@@ -287,6 +344,7 @@ async def open_payroll(journal, call, report):
                                 ("name", "Сотрудник"),
                                 ("approved", "Утверждено, ч"),
                                 ("pending", "На проверке, ч"),
+                                ("repairs", "Ремонт всего, ч"),
                                 ("delta", "К норме, ч"),
                                 ("salary", "Оклад, ₽"),
                                 ("base", "По часам / работам, ₽"),
