@@ -217,6 +217,66 @@ def test_machine_requires_specialty_correct_document_category_and_shift_date(acc
         j.set_categories(tokens["driver"],"default","driver",["grader"],licences={"tractor":doc})
 
 
+def test_utm_upgrade_keeps_legacy_marks_and_protects_identifiers(accounts, tmp_path):
+    auth, tokens = accounts
+    path = tmp_path / "shifts.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE shift_staff_licences (
+            org TEXT, employee TEXT, kind TEXT, mark TEXT, since TEXT, until_day TEXT,
+            PRIMARY KEY(org, employee, kind, mark))""")
+        for mark in ("B", "C"):
+            conn.execute("INSERT INTO shift_staff_licences VALUES('default','driver','tractor',?,'2020-01-01','2030-01-01')",
+                         (mark,))
+    journal = WorkShiftJournal(path, auth)
+    manager = tokens["dispatch"]
+    args = (manager, "default", "driver")
+    docs = journal.staff_licences(*args)
+    assert docs["tractor"] == dict(series="", number="", marks=["B", "C"], since="2020-01-01", until="2030-01-01")
+    docs["tractor"].update(series="АБ 01", number="000123")
+    docs["road"] = dict(marks=["B"], since="2025-01-01", until="2035-01-01")
+    journal.set_categories(*args, ["grader"], licences=docs)
+    assert WorkShiftJournal(path, auth).staff_licences(*args) == docs
+    with journal._connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM shift_staff_utm").fetchone()[0] == 1
+    with pytest.raises(PermissionError):
+        journal.staff_licences(tokens["driver"], "default", "driver")
+    assert "000123" not in str(journal.employees(manager))
+    assert "000123" not in str(journal.qualifications(manager, "default", work_date="2026-03-15"))
+    for bad in (dict(number=123), dict(series="a" * 17), dict(number="12\n34"), dict(marks=[])):
+        with pytest.raises(ValueError):
+            journal.set_categories(*args, [], licences={"tractor": {**docs["tractor"], **bad}})
+        assert journal.staff_licences(*args) == docs
+    # Older editors only sent category dates, not document identifiers.
+    journal.set_categories(*args, ["grader"], licences={
+        "tractor": dict(marks=["D"], since="2020-01-01", until="2030-01-01")})
+    assert journal.staff_licences(*args)["tractor"]["number"] == "000123"
+    journal.set_categories(*args, [], licences={})
+    assert not journal.staff_licences(*args)
+    with journal._connection() as conn:
+        assert not conn.execute("SELECT 1 FROM shift_staff_utm").fetchone()
+
+
+def test_utm_is_scoped_to_journal_and_employee(accounts, tmp_path):
+    auth, tokens = accounts
+    t = tokens["admin"]
+    journal = WorkShiftJournal(tmp_path / "shifts.db", auth)
+    assert auth.create_employee_organization(admin_username="admin", name="Второй", organization_id="second")["ok"]
+    assert auth.set_employee_org_roles(admin_username="admin", username="driver", organization_id="second",
+                                       roles=["driver"])["ok"]
+    doc = dict(marks=["AI", "C"], since="2025-01-02", until="2035-01-02", series="ТМ", number="00127")
+    for org, number in (("default", "00001"), ("second", "00002")):
+        journal.set_categories(t, org, "driver", ["grader"], licences={"tractor": dict(doc, number=number)})
+    key = journal.save_employee(t, create=True, offline=True, display_name="Машинист", licences={"tractor": doc})
+    assert journal.staff_licences(t, "default", key)["tractor"] == doc
+    assert journal.staff_licences(t, "default", "driver")["tractor"]["number"] == "00001"
+    assert journal.staff_licences(t, "second", "driver")["tractor"]["number"] == "00002"
+    with pytest.raises(PermissionError):
+        journal.staff_licences(tokens["dispatch"], "second", "driver")
+    journal.save_employee(t, username=key, offline=True, display_name="Машинист",
+                          licences={"tractor": dict(doc, series="", number="")})
+    assert journal.staff_licences(t, "default", key)["tractor"] == dict(doc, series="", number="")
+
+
 def test_rate_snapshots_units_substitution_and_overlap(accounts,tmp_path):
     auth,tokens=accounts
     j=WorkShiftJournal(tmp_path/"shifts.db",auth)

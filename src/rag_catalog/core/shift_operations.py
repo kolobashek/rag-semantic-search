@@ -23,10 +23,23 @@ MARKS = {
     "road": "M A A1 B B1 BE C C1 CE C1E D D1 DE D1E Tm Tb".split(),
     "tractor": "AI AII AIII AIV B C D E F".split(),
 }
+UTM_LIMITS = {"series": 16, "number": 32}
+
+
+def _utm_identifiers(doc):
+    values = {}
+    for key, limit in UTM_LIMITS.items():
+        value = doc.get(key, "")
+        if not isinstance(value, str) or not value.isprintable() or len(value.strip()) > limit:
+            raise ValueError("Проверьте серию и номер УТМ")
+        if key in doc:
+            values[key] = value.strip()
+    return values
 
 
 def licence_rows(licences):
     result = []
+    utm = None
     if not isinstance(licences, dict) or set(licences) - LICENCES.keys():
         raise ValueError("Неизвестное удостоверение")
     for kind, doc in licences.items():
@@ -36,6 +49,12 @@ def licence_rows(licences):
             or any(m not in MARKS[kind] for m in doc["marks"])
         ):
             raise ValueError("Проверьте открытые категории удостоверения")
+        if kind == "tractor":
+            identifiers = _utm_identifiers(doc)
+            if doc["marks"]:
+                utm = identifiers
+            elif any(identifiers.values()):
+                raise ValueError("Укажите открытые категории УТМ")
         if doc["marks"]:
             try:
                 start, end = date.fromisoformat(doc["since"]), date.fromisoformat(doc["until"])
@@ -46,15 +65,25 @@ def licence_rows(licences):
                     "Для удостоверения с открытыми категориями укажите даты выдачи и окончания"
                 ) from None
             result.extend((kind, m, str(start), str(end)) for m in set(doc["marks"]))
-    return result
+    return result, utm
 
 
-def replace_licences(conn, org, employee, rows):
-    if rows is not None:
-        conn.execute("DELETE FROM shift_staff_licences WHERE org=? AND employee=?", (org, employee))
-        conn.executemany(
-            "INSERT INTO shift_staff_licences VALUES(?,?,?,?,?,?)", [(org, employee, *r) for r in rows]
-        )
+def replace_licences(conn, org, employee, records):
+    if records is None:
+        return
+    rows, utm = records
+    conn.execute("DELETE FROM shift_staff_licences WHERE org=? AND employee=?", (org, employee))
+    conn.executemany(
+        "INSERT INTO shift_staff_licences VALUES(?,?,?,?,?,?)", [(org, employee, *r) for r in rows]
+    )
+    # One identifier per document, not per category. Older callers only send dated marks.
+    if utm is None or utm == {"series": "", "number": ""}:
+        conn.execute("DELETE FROM shift_staff_utm WHERE org=? AND employee=?", (org, employee))
+    elif utm:
+        conn.execute("""INSERT INTO shift_staff_utm(org,employee,series,number)
+            VALUES(:org,:employee,coalesce(:series,''),coalesce(:number,''))
+            ON CONFLICT(org,employee) DO UPDATE SET series=coalesce(:series,series),number=coalesce(:number,number)""",
+            dict(org=org, employee=employee, series=utm.get("series"), number=utm.get("number")))
 
 
 NEW_FIELDS = {
@@ -86,6 +115,9 @@ def migrate(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS shift_staff_licences (
         org TEXT NOT NULL,employee TEXT NOT NULL,kind TEXT NOT NULL,mark TEXT NOT NULL,
         since TEXT NOT NULL,until_day TEXT NOT NULL,PRIMARY KEY(org,employee,kind,mark))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS shift_staff_utm (
+        org TEXT NOT NULL, employee TEXT NOT NULL, series TEXT NOT NULL, number TEXT NOT NULL,
+        PRIMARY KEY(org,employee))""")
 
 
 def number(value, places, maximum, message):

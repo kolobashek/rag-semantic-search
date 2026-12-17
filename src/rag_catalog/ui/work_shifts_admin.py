@@ -6,7 +6,7 @@ from pathlib import Path
 from nicegui import run, ui
 
 from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
-from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LICENCES, MARKS
+from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LICENCES, MARKS, UTM_LIMITS
 
 from .state import _get_auth_db
 
@@ -29,20 +29,35 @@ def show_shift_history(event):
 
 def licence_fields():
     fields = {}
-    for kind,label in LICENCES.items():
-        with ui.expansion(label,icon="badge").classes("w-full"):
-            marks = ui.select(MARKS[kind],multiple=True,value=[],label=f"Открытые категории: {label}").props("use-chips").classes("w-full")
-            with ui.row().classes("w-full gap-3"):
-                since = ui.input("Дата выдачи").props("type=date")
-                until = ui.input("Действительно до").props("type=date")
-            fields[kind] = marks,since,until
+    for kind, label in LICENCES.items():
+        doc = fields[kind] = {}
+        with ui.expansion(label, icon="badge").classes("w-full"):
+            if kind == "tractor":
+                with ui.element("div").classes("grid grid-cols-2 gap-3 w-full"):
+                    for key, title in (("series", "Серия УТМ"), ("number", "Номер УТМ")):
+                        doc[key] = ui.input(title).props(
+                            f"maxlength={UTM_LIMITS[key]} autocomplete=off clearable"
+                        ).classes("min-w-0 w-full")
+            doc["marks"] = ui.select(MARKS[kind], multiple=True, value=[], label=f"Открытые категории: {label}").props(
+                "use-chips").classes("w-full")
+            with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full"):
+                doc["since"] = ui.input("Дата выдачи").props("type=date stack-label").classes("min-w-0 w-full")
+                doc["until"] = ui.input("Действительно до").props("type=date stack-label").classes("min-w-0 w-full")
+
     def read():
-        return {k:dict(marks=m.value,since=s.value,until=e.value) for k,(m,s,e) in fields.items() if m.value}
+        docs = {}
+        for kind, doc in fields.items():
+            values = {key: field.value or ([] if key == "marks" else "") for key, field in doc.items()}
+            if values["marks"] or values.get("series") or values.get("number"):
+                docs[kind] = values
+        return docs
+
     def load(docs):
-        for k,(m,s,e) in fields.items():
-            doc = docs.get(k,{})
-            m.value,s.value,e.value = doc.get("marks",[]),doc.get("since",""),doc.get("until","")
-    return read,load
+        for kind, doc in fields.items():
+            for key, field in doc.items():
+                field.value = docs.get(kind, {}).get(key, [] if key == "marks" else "")
+
+    return read, load
 
 
 async def load_shift_journal(state):
@@ -329,6 +344,7 @@ async def show_shift_administration(state, journal):
             async def load():
                 scope = org.value
                 submit.disable()
+                load_docs({})
                 try:
                     current = await call(journal.qualifications,scope)
                     docs = await call(journal.staff_licences,scope,person["username"])

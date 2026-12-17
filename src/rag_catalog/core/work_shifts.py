@@ -386,8 +386,14 @@ class WorkShiftJournal:
             raise PermissionError("Удостоверения ведёт диспетчер организации")
         with self._connection() as conn:
             docs = {}
-            for r in conn.execute("SELECT * FROM shift_staff_licences WHERE org=? AND employee=?",(organization_id,employee)):
-                docs.setdefault(r["kind"],dict(marks=[],since=r["since"],until=r["until_day"]))["marks"].append(r["mark"])
+            for r in conn.execute("""SELECT l.kind,l.mark,l.since,l.until_day,u.series,u.number
+                    FROM shift_staff_licences l LEFT JOIN shift_staff_utm u
+                    ON l.kind='tractor' AND u.org=l.org AND u.employee=l.employee
+                    WHERE l.org=? AND l.employee=? ORDER BY l.kind,l.mark""", (organization_id, employee)):
+                doc = docs.setdefault(r["kind"], dict(marks=[], since=r["since"], until=r["until_day"]))
+                doc["marks"].append(r["mark"])
+                if r["kind"] == "tractor":
+                    doc.update(series=r["series"] or "", number=r["number"] or "")
             return docs
 
     def set_categories(self, token, organization_id, employee, categories, *, licences=None):
