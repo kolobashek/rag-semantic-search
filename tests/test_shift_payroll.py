@@ -129,8 +129,11 @@ def test_repair_hours_dated_rates_manual_override_and_privacy(payroll):
     site = j.save_reference(t, "workplace", "Site")
     values = dict(data(), employee="driver", equipment=eq, hours=3, repair_hours=8, partner="Customer")
     r = j.save(t, values)
-    assert (r["work_minutes"], r["repair_minutes"], r["total_minutes"]) == (180, 480, 660)
-    assert j.month_sheet(t, "2026-10")["driver"]["days"][7] == 660
+    assert (r["work_minutes"], r["repair_minutes"]) == (180, 480)
+    assert "total_minutes" not in r
+    person = j.month_sheet(t, "2026-10")["driver"]
+    assert person["days"][7] == 180
+    assert person["other"]["repair"]["days"][7] == 480
     for bad in (dict(repair_hours=-1), dict(repair_hours=21, breaks=1), dict(entry_type="attendance", equipment="")):
         with pytest.raises(ValueError):
             j.save(t, {**values, **bad}, shift_id=r["id"], revision=1)
@@ -139,7 +142,8 @@ def test_repair_hours_dated_rates_manual_override_and_privacy(payroll):
         return service.sheet(boss, org, "2026-10")
 
     draft = sheet()
-    assert draft["people"]["driver"]["pending"] == 660
+    assert draft["people"]["driver"]["pending"] == 180
+    assert draft["people"]["driver"]["pending_repair"] == 480
     assert draft["people"]["driver"]["piece"] == 0
     assert [l["component"] for l in draft["hourly"]] == ["work", "repair"]
     assert all(l["price"] is None for l in draft["hourly"])

@@ -15,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import shift_operations as ops
+from . import shift_time
 from . import shift_payroll
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
@@ -24,7 +25,7 @@ STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверк�
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
-                "work_minutes", "repair_minutes", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
+                "work_minutes", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 
 def _journal_row(row):
@@ -32,7 +33,10 @@ def _journal_row(row):
     result = dict(row)
     if "work_minutes" in result:
         result.setdefault("repair_minutes", 0)
-        result["total_minutes"] = result["work_minutes"] + result["repair_minutes"]
+        parts = shift_time.lines(result)
+        result["time_lines"] = json.dumps(parts, ensure_ascii=False)
+        result["extra_time"] = "; ".join(f"{p['label']}: {p['minutes'] // 60}:{p['minutes'] % 60:02}"
+                                          for p in parts if p["code"] not in ops.HOURLY)
     if "work_lines" in result:
         lines = json.loads(result["work_lines"])
         result["trips"] = result.get("trip_count", 0) or ops.trips_in_lines(lines)
@@ -115,8 +119,6 @@ def _payload(data: dict) -> dict:
         raise ValueError("Номер смены должен быть 1, 2 или 3")
     result["shift_number"] = int(shift)
     result["work_minutes"] = _minutes(data.get("hours", 0))
-    if result["entry_type"] == "attendance" and not result["work_minutes"]:
-        raise ValueError("Укажите фактически отработанные часы")
     result["break_minutes"] = _minutes(data.get("breaks", 0))
     if result["work_minutes"] + result["break_minutes"] > 1440:
         raise ValueError("Работа и перерывы вместе не могут превышать 24 часа")
@@ -226,6 +228,7 @@ class WorkShiftJournal:
             conn.execute("""CREATE INDEX IF NOT EXISTS shift_employment_lookup
                 ON shift_employment_periods(employer_id,employee,hired_on,dismissed_on)""")
             ops.migrate(conn)
+            shift_time.migrate(conn)
             shift_payroll.migrate(conn)
             migrate_waybill_documents(conn)
             migrate_waybill_registers(conn)
@@ -574,6 +577,9 @@ class WorkShiftJournal:
                     values[plate] = ref[0] if ref else ""
                 values["time_from"], values["time_to"] = ops.shift_times(
                     data.get("time_from",old.get("time_from")), data.get("time_to",old.get("time_to")))
+                values["time_lines"] = shift_time.prepare(conn, values, old, data.get("extra_minutes"))
+                if values["entry_type"] == "attendance" and not shift_time.lines(values):
+                    raise ValueError("Укажите фактически отработанные часы")
                 values["work_lines"] = ops.price_lines(conn, values, old, data.get("work_lines", json.loads(old.get("work_lines","[]"))))
                 count = data.get("trip_count", old.get("trip_count", 0))
                 values["trip_count"] = 0 if count in (None, "", 0, "0") else int(
@@ -631,7 +637,7 @@ class WorkShiftJournal:
                 raise PermissionError("Этот переход статуса недоступен")
             if status=="approved" and row["entry_type"]=="vehicle":
                 self._check_assignment(conn,row["organization_id"],row["employee"],row["equipment_key"],row["work_date"],False)
-            if status in {"submitted", "approved"} and row["work_minutes"] + row["repair_minutes"] == 0:
+            if status in {"submitted", "approved"} and not shift_time.lines(row):
                 raise ValueError("Перед отправкой на проверку укажите отработанные часы")
             reason = str(reason).strip()
             if len(reason) > 2000 or (row["status"] == "approved" and not reason):
@@ -892,6 +898,12 @@ class WorkShiftJournal:
                 conn.rollback()
             return result
 
+    def time_types(self, token, organization_id):
+        if organization_id not in self.organizations(token):
+            raise PermissionError("Организация недоступна")
+        with self._connection() as conn:
+            return {k: v for k, v in shift_time.kinds(conn, organization_id).items() if not v["archived"]}
+
     def rates(self, token, *, organization_id, work_date, equipment="", workplace=""):
         if organization_id not in self.organizations(token):
             raise PermissionError("Организация недоступна")
@@ -906,6 +918,9 @@ class WorkShiftJournal:
             raise ValueError("Укажите вид работы и единицу расчёта")
         cents = int(100 * ops.number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
         with self._connection() as conn:
+            if unit == "hour" and any(k not in ops.HOURLY and t["label"].casefold() == work.casefold()
+                                      for k, t in shift_time.kinds(conn, organization_id).items()):
+                raise ValueError("Задайте тариф в разделе видов времени")
             for kind, value in (("equipment",equipment),("workplace",workplace)):
                 if value and not conn.execute("""SELECT 1 FROM shift_references WHERE organization_id=? AND kind=?
                     AND name=? AND archived=0""",(organization_id,kind,value)).fetchone():
@@ -1003,18 +1018,25 @@ class WorkShiftJournal:
         end = first.replace(day=calendar.monthrange(first.year, first.month)[1])
         scope, params = _scope_sql(user, management=True)
         with self._connection() as conn:
-            rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes+repair_minutes AS worked
+            rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes,repair_minutes,time_lines
                 FROM shifts WHERE deleted=0 AND work_date BETWEEN ? AND ? AND {scope}
                 AND (NOT ? OR entry_type='attendance') ORDER BY work_date,employee_name,id""",
                 (str(first),str(end),*params,int(attendance_only)))
             people = {}
             for r in rows:
-                p = people.setdefault(r["employee"], dict(name=r["employee_name"],days={},minutes=0,approved=0))
                 day = int(r["work_date"][-2:])
-                p["days"][day] = p["days"].get(day,0) + r["worked"]
-                p["minutes"] += r["worked"]
-                if r["status"] == "approved":
-                    p["approved"] += r["worked"]
+                for item in shift_time.lines(r):
+                    if not item["sheet"]:
+                        continue
+                    p = people.setdefault(r["employee"], dict(name=r["employee_name"], days={}, minutes=0,
+                                                               approved=0, other={}))
+                    if item["code"] != "work":
+                        p = p["other"].setdefault(item["code"], dict(label=item["label"], days={}, minutes=0, approved=0))
+                    minutes = item["minutes"]
+                    p["days"][day] = p["days"].get(day, 0) + minutes
+                    p["minutes"] += minutes
+                    if r["status"] == "approved":
+                        p["approved"] += minutes
             return people
 
     def conflict_preview(self, token, *, organization_id, work_date, shift_number, shift_id=None,
@@ -1043,15 +1065,15 @@ class WorkShiftJournal:
         stream = io.StringIO(newline="")
         writer = csv.writer(stream, delimiter=";")
         fields = ("id", "work_date", "shift_number", "employee_name", "organization", "equipment", "workplace",
-                  "partner", "waybill_number", "hours", "breaks", "status", "comment",
+                  "partner", "waybill_number", "regular_hours", "breaks", "status", "comment",
                   "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to",
-                  "regular_hours","repair_hours","trips")
+                  "repair_hours","trips","extra_time")
         writer.writerow(("ID", "Дата", "Смена", "Фактический исполнитель", "Организация", "Фактическая техника", "Объект", "Контрагент",
-                         "Путевой лист", "Отработано, ч", "Перерывы, ч", "Статус", "Комментарий",
+                         "Путевой лист", "Работа, ч", "Перерывы, ч", "Статус", "Комментарий",
                          "Сотрудник по назначению","Техника по назначению","Госномер фактической техники","Госномер по назначению",
-                         "Начало","Окончание","Работа, ч","Ремонт, ч","Рейсы"))
+                         "Начало","Окончание","Ремонт, ч","Рейсы","Другие виды времени, ч:мин"))
         for row in data["rows"]:
-            row.update(hours=row["total_minutes"] / 60, breaks=row["break_minutes"] / 60,
+            row.update(breaks=row["break_minutes"] / 60,
                        regular_hours=row["work_minutes"] / 60, repair_hours=row["repair_minutes"] / 60,
                        status=STATUS_LABELS[row["status"]])
             # Quoting does not stop spreadsheet formula evaluation.

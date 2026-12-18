@@ -221,10 +221,11 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     form.get_by_text("Выполненные работы",exact=True).click()
     assert not form.get_by_role("button",name="Новый тариф",exact=True).count()
     assert not page.get_by_role("button",name="Расчёт за месяц",exact=True).count()
-    form.get_by_label("Отработано без перерывов, ч",exact=True).fill("2")
+    form.get_by_label("Работа без ремонта и дежурства, ч",exact=True).fill("2")
     form.get_by_label("Ремонт, ч",exact=True).fill("8")
     form.get_by_label("Рейсы",exact=True).fill("7")
-    expect(form.get_by_text("Заказчику: 2 ч · В табель: 10 ч")).to_be_visible()
+    expect(form.get_by_text("Работа: 2:00 · табель, зарплата, заказчик")).to_be_visible()
+    expect(form.get_by_text("Ремонт: 8:00 · табель, зарплата")).to_be_visible()
     form.get_by_role("button",name="Сохранить",exact=True).click()
     form.wait_for(state="hidden")
     expect(page.get_by_role("row").filter(has_text="INLINE-19").get_by_role("cell", name="7", exact=True)).to_be_visible()
@@ -248,7 +249,10 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     child.get_by_role("button", name="Отмена", exact=True).click()
     form.get_by_role("button", name="Закрыть", exact=True).click()
     page.get_by_role("button",name="Табель",exact=True).click()
-    page.get_by_role("dialog").get_by_text("Тестовый машинист",exact=True).wait_for()
+    entries = page.get_by_role("dialog").get_by_role("row").filter(has_text="Тестовый машинист")
+    expect(entries).to_have_count(2)
+    expect(entries.filter(has_text="Работа").get_by_role("cell", name="2", exact=True)).to_be_visible()
+    expect(entries.filter(has_text="Ремонт").get_by_role("cell", name="8", exact=True)).to_be_visible()
 
 
 def test_monthly_payroll_ui_bonus_and_cancellation(office,pages):

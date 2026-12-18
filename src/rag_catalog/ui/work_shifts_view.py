@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
 from datetime import date
@@ -14,7 +15,7 @@ from nicegui import run, ui
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_shifts
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
-from rag_catalog.core.work_shifts import STATUS_LABELS
+from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes
 
 from .shift_comments import comment_button, show_comments
 from .shift_payroll_view import open_payroll
@@ -89,14 +90,14 @@ def render_work_shifts(state: PageState) -> None:
             if offset and offset >= total:
                 offset = max(0, ((total - 1) // 50) * 50)
                 result = await call(journal.list, **filters(), offset=offset)
-            table.rows = [dict(row, hours=round(row["total_minutes"] / 60, 2),
+            table.rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
                                repair=round(row["repair_minutes"] / 60, 2) or "",
                                breaks=round(row["break_minutes"] / 60, 2),
                                status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
             table.selected = []
             table.update()
-            summary.set_text(f"Смен: {total} · Отработано: {(result['work_minutes'] + result['repair_minutes']) / 60:g} ч · "
-                             f"Из них ремонт: {result['repair_minutes'] / 60:g} ч · "
+            summary.set_text(f"Смен: {total} · Работа: {result['work_minutes'] / 60:g} ч · "
+                             f"Ремонт: {result['repair_minutes'] / 60:g} ч · "
                              f"Перерывы: {result['break_minutes'] / 60:g} ч")
             page_label.set_text(f"{offset + 1 if total else 0}–{min(offset + 50, total)} из {total}")
             previous.set_enabled(offset > 0)
@@ -221,24 +222,53 @@ def render_work_shifts(state: PageState) -> None:
                                            ("workplace", "Объект", "Добавить объект"), ("partner", "Контрагент", "Добавить контрагента")):
                     picker(key, label, action)
                 inputs["waybill_number"] = ui.input("Номер путевого листа", value=row.get("waybill_number", "")).props("maxlength=200")
-                inputs["hours"] = ui.number("Отработано без перерывов, ч", value=row.get("work_minutes", 0) / 60,
-                                            min=0, max=24, step=0.25)
-                inputs["breaks"] = ui.number("Перерывы, ч", value=row.get("break_minutes", 0) / 60,
-                                             min=0, max=24, step=0.25)
-                inputs["repair_hours"] = ui.number("Ремонт, ч", value=row.get("repair_minutes", 0) / 60,
-                                                    min=0, max=24, step=0.25)
-                inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
-                                                 min=0, max=9999999, step=1)
-                split = ui.label().classes("text-sm self-center")
+                clock = {}
+                rules = {}
+                original = {item["code"]: item for item in json.loads(row.get("time_lines", "[]"))}
+
+                def duration(code, title, minutes):
+                    with ui.row().classes("w-full items-start gap-2 flex-nowrap") as container:
+                        h = ui.number(title + ", ч", value=minutes // 60, min=0, max=24, step=0.25).classes("grow min-w-0")
+                        m = ui.number("Мин", value=minutes % 60, min=0, max=59, step=1).classes("w-20 shrink-0")
+                        m.tooltip(title + ", минуты")
+                        h.on_value_change(split_hours)
+                        m.on_value_change(split_hours)
+                    clock[code] = (h, m)
+                    return container
+
+                def read_time():
+                    result = {}
+                    for code, (h, m) in clock.items():
+                        minute = m.value or 0
+                        if not 0 <= minute <= 59 or int(minute) != minute:
+                            raise ValueError("Укажите минуты целым числом от 0 до 59")
+                        result[code] = _minutes(h.value or 0) + int(minute)
+                    return result
 
                 def split_hours():
-                    regular = inputs["hours"].value or 0
-                    repair = inputs["repair_hours"].value or 0
-                    split.set_text(f"Заказчику: {regular:g} ч · В табель: {regular + repair:g} ч")
+                    try:
+                        times = read_time()
+                    except ValueError as exc:
+                        split.set_text(str(exc))
+                        return
+                    parts = []
+                    for code, minutes in times.items():
+                        if not minutes or code not in rules:
+                            continue
+                        rule = rules[code]
+                        uses = [label for key, label in (("sheet", "табель"), ("pay", "зарплата"), ("bill", "заказчик"))
+                                if rule[key] and (key != "bill" or inputs["entry_type"].value == "vehicle")]
+                        parts.append(f"{rule['label']}: {minutes // 60}:{minutes % 60:02} · {', '.join(uses)}")
+                    split.set_text("\n".join(parts))
 
-                inputs["hours"].on_value_change(split_hours)
-                inputs["repair_hours"].on_value_change(split_hours)
-                split_hours()
+                duration("work", "Работа без ремонта и дежурства", row.get("work_minutes", 0))
+                inputs["breaks"] = ui.number("Перерывы, ч", value=row.get("break_minutes", 0) / 60,
+                                             min=0, max=24, step=0.25)
+                repair_row = duration("repair", "Ремонт", row.get("repair_minutes", 0))
+                inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
+                                                 min=0, max=9999999, step=1)
+                extra_fields = ui.element("div").classes("col-span-full grid grid-cols-1 sm:grid-cols-2 w-full gap-3")
+                split = ui.label().classes("col-span-full text-sm whitespace-pre-line")
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
                     inputs[k] = ui.input(label, value=row.get(k,"")).props("type=time")
             with ui.expansion("Замена по назначению", icon="swap_horiz",
@@ -284,6 +314,9 @@ def render_work_shifts(state: PageState) -> None:
                     if not inputs["employee"].value:
                         raise ValueError("Выберите фактического исполнителя")
                     values = {key: field.value for key, field in inputs.items()}
+                    times = read_time()
+                    values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
+                                  extra_minutes={k: v for k, v in times.items() if v})
                     saved = await call(journal.save, dict(values, organization_id=org.value, work_lines=work_lines()),
                                        shift_id=row.get("id"), revision=row.get("revision"), require_equipment_category=True)
                     dialog.submit(saved)
@@ -316,12 +349,13 @@ def render_work_shifts(state: PageState) -> None:
 
             def set_entry_type():
                 vehicle = inputs["entry_type"].value == "vehicle"
-                inputs["repair_hours"].set_visibility(vehicle)
+                repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
-                split.set_visibility(vehicle)
                 if not vehicle:
-                    inputs["repair_hours"].value = 0
+                    for field in clock["repair"]:
+                        field.value = 0
                     inputs["trip_count"].value = None
+                split_hours()
                 for key in ("equipment","assigned_equipment","waybill_number"):
                     inputs[key].set_visibility(vehicle)
                     if not vehicle:
@@ -437,6 +471,24 @@ def render_work_shifts(state: PageState) -> None:
                 selected_org = org.value
                 manager = selected_org in managed_orgs
                 save_button.disable()
+                try:
+                    options = await call(journal.time_types, selected_org) if selected_org else {}
+                except Exception as exc:
+                    error(exc)
+                    return
+                if org.value != selected_org:
+                    return
+                rules.clear()
+                rules.update(options)
+                rules.update(original)
+                extra_fields.clear()
+                for code in list(clock):
+                    if code not in ("work", "repair"):
+                        del clock[code]
+                with extra_fields:
+                    for code, kind in rules.items():
+                        if code not in ("work", "repair"):
+                            duration(code, kind["label"], kind.get("minutes", 0))
                 for kind, buttons in add_actions.items():
                     for button in buttons:
                         button.set_visibility(manager and (kind != "organization" or selected_org == "default"))
@@ -658,7 +710,8 @@ def render_work_shifts(state: PageState) -> None:
         columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
             ("work_date", "Дата"), ("status_label", "Статус"), ("shift_number", "Смена"), ("employee_name", "Сотрудник"),
             ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"),
-            ("waybill_number", "Путевой лист"), ("hours", "Всего, ч"), ("repair", "Из них ремонт, ч"),
+            ("waybill_number", "Путевой лист"), ("hours", "Работа, ч"), ("repair", "Ремонт, ч"),
+            ("extra_time", "Другие виды, ч:мин"),
             ("trips", "Рейсы"), ("breaks", "Перерывы"),("conflict","Пересечения"))]
         table = ui.table(columns=columns, rows=[], row_key="id", selection="single", on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
         table.add_slot('body-cell-status_label', '''

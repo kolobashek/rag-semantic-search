@@ -295,7 +295,7 @@ def printable_shift(row, status):
         ("Работа, ч", f"{row['work_minutes'] / 60:g}"),
         ("Ремонт, ч", f"{row['repair_minutes'] / 60:g}" if row["repair_minutes"] else ""),
         ("Рейсы", str(row["trip_count"]) if row.get("trip_count") else ""),
-        ("Итого, ч", f"{(row['work_minutes'] + row['repair_minutes']) / 60:g}"),
+        ("Другие виды времени, ч:мин", row.get("extra_time", "")),
         ("Комментарий", row["comment"]),
     ]
     pairs = "".join(f"<tr><th>{key}</th><td>{escape(str(value))}</td></tr>" for key, value in fields if value)

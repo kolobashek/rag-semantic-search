@@ -6,7 +6,8 @@ from decimal import Decimal, InvalidOperation
 from nicegui import ui
 
 from rag_catalog.core.shift_payroll import GROUPS, PAY_METHODS, MonthlyPayroll
-from rag_catalog.core.shift_operations import HOURLY, TRIP_WORK, UNITS
+from rag_catalog.core.shift_operations import TRIP_WORK, UNITS
+from rag_catalog.core import shift_time
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 
@@ -39,6 +40,8 @@ async def open_payroll(journal, call, report):
         edit_price.disable()
         missing.set_text("")
         tariffs.rows = []
+        tariffs.selected = []
+        update_rate.disable()
         tariffs.update()
         ledger.selected = []
         totals.update()
@@ -54,15 +57,22 @@ async def open_payroll(journal, call, report):
             if request != version:
                 return
             data = result
-            tariffs.rows = [dict(id=i, work=r["work"], unit=UNITS[r["unit"]], price=rub(r["kopecks"]),
+            tariffs.rows = [dict(id=-i-1, work=r["work"], target="Сотрудник", unit=UNITS[r["unit"]], price=rub(r["kopecks"]),
                                  since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
                             for i, r in enumerate(data["rates"])]
+            tariffs.rows += [
+                dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
+                     target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
+                     unit=shift_time.UNITS[r["unit"]], price=rub(r["kopecks"]), since=r["since"],
+                     equipment=r["equipment"], workplace=r["workplace"])
+                for r in data["time_rates"]]
             tariffs.update()
             details = [
                 dict(id=f"{r['shift_id']}:{r['component']}", day=r["day"], bill=r["bill"],
                      name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
-                     kind=HOURLY[r["component"]], quantity=f"{r['minutes'] / 60:g} ч", status=STATUS_LABELS[r["status"]],
-                     price=rub(r["price"]), amount=rub(r["amount"]),
+                     kind=r["label"], quantity=f"{r['minutes']} мин" if r["per_minute"] else f"{r['minutes'] / 60:g} ч",
+                     status=STATUS_LABELS[r["status"]],
+                     price=rub(r["price"] // 60 if r["per_minute"] else r["price"]), amount=rub(r["amount"]),
                      source="Вручную" if r["manual"] else "Личная с " + r["since"] if r["personal"]
                      else "С " + r["since"] if r["since"] else "Нет тарифа")
                 for r in data["hourly"]
@@ -75,11 +85,14 @@ async def open_payroll(journal, call, report):
                                     source=("Личная с " if r["personal"] else "С ") + r["since"]))
             hourly.rows = sorted(details, key=lambda row: (row["day"], row["name"], row["bill"]))
             hourly.update()
-            unpaid = sum(r["minutes"] for r in data["hourly"] if r["price"] is None)
+            unpaid = {}
+            for r in data["hourly"]:
+                if r["price"] is None:
+                    unpaid[r["label"]] = unpaid.get(r["label"], 0) + r["minutes"]
             incomplete = sum(not r["trips"] for r in data["by_trip"])
             warnings = []
             if unpaid:
-                warnings.append(f"Без тарифа: {unpaid / 60:g} ч")
+                warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k,v in unpaid.items()))
             if incomplete:
                 warnings.append(f"Смен без числа рейсов: {incomplete}")
             missing.set_text(" · ".join(warnings + ["включая черновики"]) if warnings else "")
@@ -96,6 +109,8 @@ async def open_payroll(journal, call, report):
                     approved=f"{p['minutes'] / 60:g}",
                     pending=f"{p['pending'] / 60:g}",
                     repairs=f"{(p['repair_minutes'] + p['pending_repair']) / 60:g}",
+                    other_time="; ".join(f"{v['label']}: {(v['minutes'] + v['pending'])/60:g} ч"
+                                         for k, v in p["other_time"].items() if k != "repair"),
                     method=PAY_METHODS[p["method"]],
                     rate=rub(p["rate"]),
                     trips=p["trips"],
@@ -195,7 +210,7 @@ async def open_payroll(journal, call, report):
         row = next(r for r in data["hourly"] if f"{r['shift_id']}:{r['component']}" == key)
         scope = org.value
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label(f"{HOURLY[row['component']]} · {row['day']} · смена {row['shift_number']}").classes("text-lg")
+            ui.label(f"{row['label']} · {row['day']} · смена {row['shift_number']}").classes("text-lg")
             ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
             ui.label(row["equipment"])
             mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
@@ -213,28 +228,110 @@ async def open_payroll(journal, call, report):
             save_buttons(modal, submit)
         modal.open()
 
-    async def rate_editor():
+    def time_type_editor():
+        scope, options = org.value, data["time_types"]
+        with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
+            ui.label("Виды времени").classes("text-lg font-semibold")
+            selector = ui.select({"": "Новый вид времени", **{
+                k: v["label"] + (" (архив)" if v["archived"] else "") for k, v in options.items()
+            }}, label="Вид времени", value="").classes("w-full")
+            title = ui.input("Название").props("maxlength=60").classes("w-full")
+            sheet = ui.checkbox("В табель")
+            pay = ui.checkbox("В зарплату сотрудника")
+            bill = ui.checkbox("В реестр заказчика")
+            archived = ui.checkbox("В архиве")
+            ui.label("В уже записанных строках смен сохраняется прежний порядок учёта.").classes("text-sm")
+
+            def choose():
+                item = options.get(selector.value, {})
+                title.value = item.get("label", "")
+                title.set_enabled(selector.value not in shift_time.DEFAULTS)
+                sheet.value, pay.value = item.get("sheet", True), item.get("pay", True)
+                bill.value, archived.value = item.get("bill", False), item.get("archived", False)
+                bill.set_enabled(selector.value != "repair")
+                archived.set_visibility(bool(item) and selector.value not in shift_time.DEFAULTS)
+
+            selector.on_value_change(choose)
+            choose()
+            save_buttons(modal, lambda: call(
+                service.save_time_type, scope, code=selector.value or None, label=title.value,
+                revision=options.get(selector.value, {}).get("revision"),
+                sheet=sheet.value, pay=pay.value, bill=bill.value, archived=archived.value))
+        modal.open()
+
+    async def rate_editor(previous=None):
         scope, when = org.value, month.value
+        initial = previous or {}
+        kinds = {k: v for k, v in data["time_types"].items() if not v["archived"] and (v["pay"] or v["bill"])}
+        if previous and (previous["code"] not in kinds or not kinds[previous["code"]][previous["target"]]):
+            ui.notify("Сначала включите назначение в видах времени", type="warning")
+            return
         refs = await call(service.rate_options, scope)
         if (scope, when) != (org.value, month.value):
             return
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label("Новый тариф").classes("text-lg")
-            modes = {**HOURLY, "trip": TRIP_WORK}
-            mode = ui.toggle({**modes, "other": "Другой вид"}, value="work").props("no-caps").classes("max-w-full")
+            ui.label("Изменить тариф" if previous else "Новый тариф").classes("text-lg")
+            mode = ui.toggle({"time": "Время", "trip": TRIP_WORK, "other": "Другой вид"},
+                             value="time" if kinds else "trip").props("no-caps").classes("w-full")
+            with ui.column().classes("w-full gap-2") as time_options:
+                options = {k: v["label"] for k, v in kinds.items()}
+                kind = ui.select(options, label="Вид времени", value=initial.get("code", next(iter(options), None))).classes("w-full")
+                if not previous:
+                    with ui.row().classes("gap-1 w-full"):
+                        for code in shift_time.DEFAULTS:
+                            if code in options:
+                                ui.button(options[code], on_click=lambda key=code: kind.set_value(key)).props("flat dense no-caps")
+                target = ui.select({}, label="Для кого").classes("w-full")
+                basis = ui.toggle({"hour": "За час", "minute": "За минуту"},
+                                  value=initial.get("unit", "hour")).props("no-caps")
+
+                def targets():
+                    item = kinds.get(kind.value, {})
+                    choices = {k: v for k, v in (("pay", "Сотрудник"), ("bill", "Заказчик, с НДС")) if item.get(k)}
+                    selected = target.value or initial.get("target")
+                    target.set_options(choices, value=selected if selected in choices else next(iter(choices), None))
+
+                kind.on_value_change(targets)
+                targets()
+            time_options.bind_visibility_from(mode, "value", value="time")
             work = ui.input("Вид работы").props("maxlength=200")
             unit = ui.select(UNITS, value="hour", label="Единица расчёта")
             for field in (work, unit):
                 field.bind_visibility_from(mode, "value", value="other")
-            price = ui.number("Ставка, ₽ за единицу", min=0, step=0.01)
-            since = ui.input("Действует с", value=when + "-01").props("type=date stack-label")
-            eq = ui.select([r["name"] for r in refs if r["kind"] == "equipment"], label="Только для техники", with_input=True).props("clearable")
-            wp = ui.select([r["name"] for r in refs if r["kind"] == "workplace"], label="Только для объекта", with_input=True).props("clearable")
-            save_buttons(modal, lambda: call(journal.add_rate, organization_id=scope,
-                         work=modes.get(mode.value, work.value),
-                         unit="hour" if mode.value in HOURLY else "trip" if mode.value == "trip" else unit.value,
-                         price=price.value, since=since.value, equipment=eq.value or "", workplace=wp.value or ""), "Сохранить тариф")
+            price = ui.number("Ставка, ₽ за единицу", min=0, step=0.01, value=initial.get("kopecks", 0)/100 or None)
+            since = ui.input("Действует с", value=initial.get("since", when + "-01")).props("type=date stack-label")
+
+            def picker(key, label):
+                current = initial.get(key) or None
+                names = [r["name"] for r in refs if r["kind"] == key]
+                if current and current not in names:
+                    names.append(current)
+                return ui.select(names, label=label, with_input=True, value=current).props("clearable").classes("w-full")
+
+            eq = picker("equipment", "Только для техники")
+            wp = picker("workplace", "Только для объекта")
+            if previous:
+                for field in (mode, kind, target, eq, wp):
+                    field.disable()
+                ui.label("Та же дата исправит ставку. Новая дата начнёт следующий период.").classes("text-sm")
+
+            async def submit():
+                fields = dict(price=price.value, since=since.value, equipment=eq.value or "", workplace=wp.value or "")
+                if mode.value == "time":
+                    await call(service.save_time_rate, scope, code=kind.value, target=target.value, unit=basis.value,
+                               previous=initial.get("id") if since.value == initial.get("since") else None, **fields)
+                else:
+                    trip = mode.value == "trip"
+                    await call(journal.add_rate, organization_id=scope, work=TRIP_WORK if trip else work.value,
+                               unit="trip" if trip else unit.value, **fields)
+            save_buttons(modal, submit, "Сохранить тариф")
         modal.open()
+
+    async def edit_selected_rate():
+        if tariffs.selected:
+            rate = next((r for r in data["time_rates"] if r["id"] == tariffs.selected[0]["id"]), None)
+            if rate:
+                await rate_editor(rate)
 
     async def entry_editor(payment=False):
         scope, when = org.value, month.value
@@ -262,8 +359,8 @@ async def open_payroll(journal, call, report):
                     note.set_text({
                         "tariff": "Действуют тарифы работ по дате, технике и объекту.",
                         "salary": "Расчёт по утверждённой норме месяца.",
-                        "hour": "Вместо общих тарифов работ. Ремонт оплачивается отдельно.",
-                        "trip": "Вместо оплаты часов работы. Ремонт оплачивается отдельно.",
+                        "hour": "Личная ставка за работу. Дополнительное время оплачивается отдельно.",
+                        "trip": "Вместо оплаты часов работы. Дополнительное время оплачивается отдельно.",
                     }[method.value])
 
                 def show_method():
@@ -363,7 +460,8 @@ async def open_payroll(journal, call, report):
                     ("Оклад и тарифы", "payments", lambda: entry_editor(True)),
                     ("Добавить операцию", "add", lambda: entry_editor(False)),
                     ("Новый вид", "playlist_add", type_editor),
-                    ("Новый тариф", "add_card", rate_editor),
+                    ("Виды времени", "schedule", time_type_editor),
+                    ("Новый тариф", "add_card", lambda: rate_editor()),
                 )
             ]
         with ui.tabs() as tabs:
@@ -382,9 +480,13 @@ async def open_payroll(journal, call, report):
                     selection="single", pagination=15, on_select=lambda: edit_price.set_enabled(can_edit_price())
                 ).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(rates_tab):
-                tariffs = ui.table(columns=columns((("work","Вид работы"),("unit","Единица"),("price","Ставка, ₽"),
+                update_rate = ui.button("Изменить тариф", icon="edit", on_click=edit_selected_rate)
+                update_rate.disable()
+                tariffs = ui.table(columns=columns((("work","Вид работы"),("target","Для кого"),("unit","Единица"),("price","Ставка, ₽"),
                     ("equipment","Техника"),("workplace","Объект"),("since","Действует с"))),rows=[],row_key="id",
-                    pagination=15).props("flat").classes("w-full")
+                    selection="single", on_select=lambda: update_rate.set_enabled(
+                        bool(tariffs.selected and tariffs.selected[0]["id"] > 0)),
+                    pagination=15).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(result_tab):
                 totals = (
                     ui.table(
@@ -394,11 +496,12 @@ async def open_payroll(journal, call, report):
                                 ("method", "Оплата"),
                                 ("rate", "Ставка, ₽"),
                                 ("estimate", "Итого, ₽"),
-                                ("approved", "Утверждено, ч"),
+                                ("approved", "Работа утверждена, ч"),
                                 ("trips", "Рейсы"),
-                                ("pending", "Без подтверждения, ч"),
+                                ("pending", "Работа без подтверждения, ч"),
                                 ("pending_trips", "Рейсы без подтверждения"),
                                 ("repairs", "Ремонт всего, ч"),
+                                ("other_time", "Другие виды времени"),
                                 ("delta", "К норме, ч"),
                                 ("base", "Основная оплата, ₽"),
                                 ("extra", "В т.ч. сверх нормы, ₽"),

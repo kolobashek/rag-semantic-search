@@ -16,7 +16,7 @@ FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", w
                     assigned_employee="Назначенный сотрудник", assigned_employee_name="ФИО по назначению",
                     assigned_equipment="Назначенная техника", registration_number="Фактический госномер",
                     assigned_registration_number="Госномер по назначению", time_from="Начало", time_to="Окончание",
-                    work_lines="Выполненные работы", repair_minutes="Ремонт, мин",
+                    work_lines="Выполненные работы", repair_minutes="Ремонт, мин", time_lines="Виды времени",
                     organization="Организация", equipment="Техника", workplace="Объект", partner="Контрагент",
                     waybill_number="Путевой лист", comment="Комментарий", work_minutes="Работа, мин",
                     break_minutes="Перерывы, мин", status="Статус", deleted="Удалена")
@@ -569,7 +569,7 @@ async def show_month_sheet(journal, call, report):
         with ui.row().classes("items-center"):
             month = ui.input("Месяц",value=date.today().strftime("%Y-%m")).props("type=month")
             attendance = ui.checkbox("Только явки без техники")
-        cols = [(k,k) for k in ("Сотрудник","Дни и часы","Всего, ч","Подтверждено, ч")]
+        cols = [(k,k) for k in ("Сотрудник","Вид времени","Дни и часы","Часы","Подтверждено, ч")]
         table = ui.table(columns=[dict(name=str(i),label=label,field=str(i),align="left") for i,(_,label) in enumerate(cols)],
                          rows=[],row_key="employee",pagination=20).props("flat wrap-cells").classes("w-full")
         async def refresh():
@@ -578,9 +578,12 @@ async def show_month_sheet(journal, call, report):
                 people = await call(journal.month_sheet,request[0],attendance_only=request[1])
                 if request != (month.value,attendance.value):
                     return
-                table.rows = [{"employee":key,"0":p["name"],"1":", ".join(f'{d}: {m/60:g} ч' for d,m in p["days"].items()),
-                               "2":f'{p["minutes"]/60:g}',"3":f'{p["approved"]/60:g}'}
-                              for key,p in people.items()]
+                table.rows = [
+                    {"employee":f"{key}:{code}", "0":person["name"], "1":p.get("label", "Работа"),
+                     "2":", ".join(f'{d}: {m//60}:{m%60:02}' for d,m in p["days"].items()),
+                     "3":f'{p["minutes"]/60:g}', "4":f'{p["approved"]/60:g}'}
+                    for key, person in people.items()
+                    for code, p in [("work", person), *person["other"].items()] if p["minutes"]]
                 table.update()
             except Exception as exc:
                 table.rows = []

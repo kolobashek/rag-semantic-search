@@ -18,6 +18,7 @@ from openpyxl.worksheet.properties import PageSetupProperties
 
 from .shift_operations import describe_work_lines, trips_in_lines
 from .shift_payroll import period
+from . import shift_time
 
 
 def migrate(conn):
@@ -33,7 +34,7 @@ def _dates(month):
 
 
 _VEHICLES = """organization_id=? AND work_date BETWEEN ? AND ?
-               AND deleted=0 AND entry_type='vehicle' AND work_minutes>0"""
+               AND deleted=0 AND entry_type='vehicle' AND """ + shift_time.CUSTOMER_MINUTES + ">0"
 _ELIGIBLE = _VEHICLES + " AND status='approved'"
 
 _TEXT = {"waybill_number": 200, "equipment": 200, "registration_number": 32, "workplace": 200,
@@ -82,22 +83,37 @@ def _source(conn, org, month, partner):
     rows = []
     issuers = set()
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
-            workplace, employee_name, shift_number, work_minutes, work_lines, trip_count
+            workplace, employee_name, shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count
             FROM shifts WHERE {_ELIGIBLE} AND partner=?
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
             (org, *(day.isoformat() for day in _dates(month)), partner)):
         issuers.add(shift["organization"])
-        lines = json.loads(shift["work_lines"])
+        lines = [v for v in json.loads(shift["work_lines"]) if not shift_time.internal(v["work"])]
         trips = shift["trip_count"] or trips_in_lines(lines)
         worked = describe_work_lines(lines)
         details = register_details(conn, shift["id"])
         model, fleet = equipment_parts(shift["equipment"], shift["registration_number"])
         row = {key: shift[key] for key in ("work_date", "waybill_number", "registration_number",
                                           "workplace", "employee_name", "shift_number")}
+        payable = {v["code"]: v for v in shift_time.lines(shift) if shift_time.billable(v)}
+        if not payable:
+            continue
+        rates = shift_time.rates(conn, org, "bill", shift["work_date"], shift["equipment"], shift["workplace"])
+
+        def customer_price(code):
+            return shift_time.hour_price(rates[code]) / 100 if code in rates and code in payable else None
+
         row.update(shift_id=shift["id"], equipment=f"{model} · борт {fleet}" if fleet else model,
-                   hours=shift["work_minutes"] / 60, work=details.get("work") or worked,
+                   hours=payable["work"]["minutes"] / 60 if "work" in payable else 0,
+                   work=worked if shift_time.internal(details.get("work") or "") else details.get("work") or worked,
                    trips=trips or None, duty_hours=None, fuel_used=None,
-                   fuel_filled=None, rate_with_vat=None, duty_rate_with_vat=None)
+                   fuel_filled=None, rate_with_vat=customer_price("work"), duty_rate_with_vat=customer_price("duty"))
+        if "duty" in payable:
+            row["duty_hours"] = payable["duty"]["minutes"] / 60
+        extra = [dict(work=v["label"], hours=v["minutes"]/60, rate_with_vat=customer_price(code))
+                 for code, v in payable.items() if code not in ("work", "duty")]
+        if extra:
+            row["other_time"] = extra
         for key in ("fuel_used", "fuel_filled", "trips"):
             if details.get(key) not in (None, "") and row[key] is None:
                 try:
@@ -144,12 +160,22 @@ class WaybillRegisters:
         if not isinstance(partner, str) or not partner.strip():
             raise ValueError("Выберите контрагента.")
         with self.journal._connection() as conn:
-            return [dict(row) for row in conn.execute(f"""
+            result = []
+            for record in conn.execute(f"""
                 SELECT id, revision, work_date, shift_number, waybill_number, equipment, employee_name,
-                       work_minutes, status, organization
+                       work_minutes, time_lines, status, organization
                 FROM shifts WHERE {_VEHICLES} AND partner=?
                 ORDER BY work_date, shift_number, id""",
-                (organization_id, *(day.isoformat() for day in _dates(month)), partner))]
+                (organization_id, *(day.isoformat() for day in _dates(month)), partner)):
+                parts = [v for v in shift_time.lines(record) if shift_time.billable(v)]
+                if not parts:
+                    continue
+                row = dict(record)
+                del row["time_lines"]
+                row["work_minutes"] = next((v["minutes"] for v in parts if v["code"] == "work"), 0)
+                row["other_time"] = {v["label"]: v["minutes"] for v in parts if v["code"] != "work"}
+                result.append(row)
+            return result
 
     @staticmethod
     def _partners(conn, org, month, *, include_pending=False):
@@ -205,7 +231,14 @@ class WaybillRegisters:
             sources = {r["shift_id"]: r.get("origin_revision") for r in doc["rows"]}
             if not revision and any(row.get("origin_revision") != sources[row["shift_id"]] for row in rows):
                 raise ValueError("Исходные путевые изменились. Откройте реестр заново.")
-            cleaned = [dict(_clean(row, month), origin_revision=sources[row["shift_id"]]) for row in rows]
+            originals = {r["shift_id"]: r for r in doc["rows"]}
+            cleaned = []
+            for row in rows:
+                clean = dict(_clean(row, month), origin_revision=sources[row["shift_id"]])
+                extra = originals[row["shift_id"]].get("other_time")
+                if extra:
+                    clean["other_time"] = extra
+                cleaned.append(clean)
             return self._write(conn, doc, cleaned)
 
     def refresh(self, token, organization_id, month, partner, revision):
@@ -312,8 +345,25 @@ def _workbook(documents, *, monthly):
     return out.getvalue()
 
 
+def _service_rows(rows):
+    """Keep one shift in the editor; print extra billable services without repeating fuel or trips."""
+    for row in rows:
+        extra = row.get("other_time", [])
+        if not extra or row["hours"] or row.get("duty_hours"):
+            yield row
+            first = False
+        else:
+            first = True
+        for item in extra:
+            detail = dict(row, duty_hours=None, duty_rate_with_vat=None, **item)
+            if not first:
+                detail.update(trips=None, fuel_used=None, fuel_filled=None)
+            yield detail
+            first = False
+
+
 def _write_sheet(ws, doc):
-    rows = sorted(doc["rows"], key=lambda r: (r["equipment"].casefold(), r["registration_number"].casefold(),
+    rows = sorted(_service_rows(doc["rows"]), key=lambda r: (r["equipment"].casefold(), r["registration_number"].casefold(),
                                                r["work_date"], r["shift_number"], r["shift_id"]))
     required = {"work_date", "waybill_number", "shift_number", "equipment", "employee_name", "hours"}
     included = {key for key, _, _ in _LAYOUT if key in required or any(r.get(key) not in ("", None) for r in rows)}

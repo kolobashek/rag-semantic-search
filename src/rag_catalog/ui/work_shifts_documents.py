@@ -642,10 +642,16 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
 async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh_options, report):
     async def reload_rows():
         records = await call(store.review, *args)
-        table.rows = [dict(r, hours=round(r["work_minutes"] / 60, 2), status_label=STATUS_LABELS[r["status"]])
+        table.rows = [dict(r, hours=round(r["work_minutes"] / 60, 2), status_label=STATUS_LABELS[r["status"]],
+                           other_label="; ".join(f"{k}: {v/60:g} ч" for k,v in r["other_time"].items()))
                       for r in records]
         total = sum(r["work_minutes"] for r in records)
-        summary.set_text(f"Смен: {len(records)} · Заказчику: {total / 60:g} ч · "
+        extra = {}
+        for r in records:
+            for label, minutes in r["other_time"].items():
+                extra[label] = extra.get(label, 0) + minutes
+        detail = "".join(f"{k}: {v/60:g} ч · " for k,v in extra.items())
+        summary.set_text(f"Смен: {len(records)} · Заказчику: {total / 60:g} ч работы · {detail}"
                          f"Без подтверждения: {sum(r['status'] != 'approved' for r in records)}")
 
     async def updated():
@@ -687,7 +693,7 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
         columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
             ("actions", "Действия"), ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
             ("waybill_number", "№ п/л"), ("equipment", "Техника"), ("employee_name", "Сотрудник"),
-            ("hours", "Работа, ч"), ("organization", "Исполнитель"))]
+            ("hours", "Работа, ч"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
         table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
             "flat bordered wrap-cells")
         table.add_slot("body-cell-actions", """
@@ -743,6 +749,10 @@ def _register_editor(store, call, args, document, report):
                     if key in {"shift_number", "trips"}:
                         field.props("inputmode=numeric")
                     inputs[key] = field
+            for item in selected.get("other_time", []):
+                price = item["rate_with_vat"]
+                tariff = f"{price:g} ₽/ч" if price is not None else "Нет тарифа"
+                ui.label(f"{item['work']}: {item['hours']:g} ч · {tariff}")
             with ui.row():
                 ui.button("Применить", on_click=apply_changes)
                 ui.button("Отмена", on_click=editor.close).props("flat")
@@ -780,9 +790,14 @@ def _register_editor(store, call, args, document, report):
                        f"Реестр · {document['month']} · {document['partner']}")
         ui.label(f"{document['organization']} · {document['partner']}")
         columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left")
-                   for k in ("work_date", "waybill_number", "equipment", "registration_number", "employee_name", "hours")]
+                   for k in ("work_date", "waybill_number", "equipment", "registration_number", "employee_name", "hours", "duty_hours")]
         table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single", pagination=15,
                          on_select=lambda: change.set_enabled(bool(table.selected))).classes("w-full").props("flat bordered wrap-cells")
+        if any(r.get("other_time") for r in rows):
+            table.columns.append(dict(name="other_time", field="other_time", label="Другие работы", align="left"))
+            table.add_slot("body-cell-other_time", """
+                <q-td :props="props"><div v-for="item in props.row.other_time">
+                    {{ item.work }}: {{ +item.hours.toFixed(3) }} ч</div></q-td>""")
         with ui.row():
             change = ui.button("Изменить строку", icon="edit", on_click=edit_row)
             change.disable()

@@ -70,7 +70,9 @@ def test_internal_repair_is_not_billed_or_described_to_customer(app):
     shift(journal, day="2026-11-20", hours=0, repair_hours=6)
     row, = registers.open(*ARGS)["rows"]
     assert row["hours"] == 3 and not row["work"] and row["trips"] == 7
-    assert journal.month_sheet("dispatcher", "2026-11")["driver"]["approved"] == 17 * 60
+    person = journal.month_sheet("dispatcher", "2026-11")["driver"]
+    assert person["approved"] == 3 * 60
+    assert person["other"]["repair"]["approved"] == 14 * 60
     sheet = load_workbook(BytesIO(registers.xlsx(*ARGS))).active
     cells = [c.value for line in sheet for c in line]
     assert 3 in cells and "ремонт" not in str(cells).casefold()
