@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rag_catalog.core.work_shifts import WorkShiftJournal
+from rag_catalog.core.work_shifts import WorkShiftJournal, _minutes
 
 
 @pytest.fixture
@@ -36,6 +36,19 @@ def test_create_edit_persist_and_history(journal, payload):
     history = journal.history("alice", row["id"])
     assert [e["action"] for e in history] == ["create", "edit"]
     assert '"work_minutes": 510' in history[0]["snapshot"]
+
+
+def test_editor_round_trips_every_whole_minute():
+    for minutes in range(1441):
+        assert _minutes(minutes / 60) == minutes
+
+
+def test_edit_comment_keeps_minute_precision(journal, payload):
+    row = journal.save("admin", dict(payload, hours=610 / 60, repair_hours=20 / 60))
+    changed = journal.save("admin", dict(payload, hours=row["work_minutes"] / 60,
+                           repair_hours=row["repair_minutes"] / 60, comment="Checked"),
+                           shift_id=row["id"], revision=row["revision"])
+    assert (changed["work_minutes"], changed["repair_minutes"], changed["comment"]) == (610, 20, "Checked")
 
 
 def test_acl_covers_listing_history_export_and_writes(journal, payload):
@@ -146,6 +159,7 @@ def test_concurrent_duplicate_creates_one_row(journal, payload):
 
 @pytest.mark.parametrize("changes", [
     {"hours": -1}, {"hours": "nan"}, {"hours": "inf"}, {"hours": 25}, {"breaks": -1},
+    {"hours": 10.17}, {"hours": "0.001"}, {"repair_hours": 1.01},
     {"hours": 24, "breaks": 1}, {"shift_number": 0}, {"shift_number": True},
     {"work_date": "2026-02-30"}, {"organization": ""}, {"equipment": " "}, {"workplace": ""},
     {"comment": "a" * 2001}, {"employee": "missing"},

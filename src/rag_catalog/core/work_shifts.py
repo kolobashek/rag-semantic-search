@@ -82,10 +82,14 @@ def _day(value: str) -> str:
 def _minutes(value: Any) -> int:
     try:
         hours = Decimal(str(value))
-        minutes = hours * 60
-        if not hours.is_finite() or hours < 0 or hours > 24 or minutes != minutes.to_integral_value():
+        if not hours.is_finite() or hours < 0 or hours > 24:
             raise ValueError
-        return int(minutes)
+        # The editor sends stored minutes / 60 as a float, e.g. 610 / 60.
+        minutes = hours * 60
+        whole = minutes.to_integral_value()
+        if abs(minutes - whole) > Decimal("1e-10"):
+            raise ValueError
+        return int(whole)
     except (InvalidOperation, ValueError, TypeError):
         raise ValueError("Часы должны быть от 0 до 24 с точностью до минуты") from None
 
