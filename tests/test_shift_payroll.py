@@ -240,6 +240,53 @@ def test_only_named_platform_admin_and_owner_share_payroll(payroll):
     assert service.organizations(tokens["cloud"])
 
 
+def test_payroll_delegate_is_named_scoped_and_revocable_for_live_sessions(payroll):
+    journal, service, tokens = payroll
+    auth = journal.auth
+    auth.set_payroll_admin("admin")
+    assert auth.create_employee_organization(admin_username="admin", organization_id="west", name="West")["ok"]
+
+    def roles(org, values):
+        assert auth.set_employee_org_roles(admin_username="admin", username="both",
+                                           organization_id=org, roles=values)["ok"]
+
+    def delegate(enabled):
+        auth.set_payroll_delegate("both", organization_id="default", enabled=enabled)
+
+    with pytest.raises(ValueError):
+        delegate(True)
+    roles("default", ["dispatcher", "user"])
+    roles("west", ["dispatcher"])
+    token = tokens["both"]
+    assert set(journal.organizations(token, manage=True)) == {"default", "west"}
+    with pytest.raises(PermissionError):
+        service.organizations(token)
+    delegate(True)
+    delegate(True)
+    assert set(service.organizations(token)) == {"default"}
+    service.add_item(token, "default", "2026-10", "driver", "bonus", 100, "Test")
+    for who in ("admin", "cloud", "both"):
+        assert service.sheet(tokens[who], "default", "2026-10")["people"]["driver"]["credit"] == 10000
+    with pytest.raises(PermissionError):
+        service.sheet(token, "west", "2026-10")
+    with pytest.raises(PermissionError):
+        service.set_salary(token, "west", "2026-10", "driver", 100)
+    with pytest.raises(PermissionError):
+        service.organizations(tokens["dispatch"])
+    roles("default", ["user"])
+    with pytest.raises(PermissionError):
+        service.organizations(token)
+    delegate(False)
+    delegate(False)
+    roles("default", ["dispatcher", "user"])
+    with pytest.raises(PermissionError):
+        service.sheet(token, "default", "2026-10")
+    with auth._connect() as conn:
+        events = conn.execute("SELECT event_type FROM auth_events WHERE username='both' "
+                              "AND event_type LIKE 'local_payroll_delegate_%' ORDER BY rowid").fetchall()
+    assert [row[0] for row in events] == ["local_payroll_delegate_granted", "local_payroll_delegate_revoked"]
+
+
 def test_journal_surfaces_never_return_pay_and_drivers_only_see_their_hours(payroll):
     j,p,t = payroll
     rate = j.add_rate(t["cloud"],organization_id="default",work="Work",unit="hour",price="8765.43",since="2026-01-01")

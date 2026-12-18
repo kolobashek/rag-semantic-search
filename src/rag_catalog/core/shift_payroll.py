@@ -115,12 +115,15 @@ class MonthlyPayroll:
             raise PermissionError("Нет доступа к расчёту зарплаты")
         return user
 
+    def _organizations(self, user):
+        return {r["id"]: r["name"] for r in self.journal._directory(user) if can_use_payroll(user, r["id"])}
+
     def organizations(self, token):
-        return {r["id"]: r["name"] for r in self.journal._directory(self._payroll_user(token))}
+        return self._organizations(self._payroll_user(token))
 
     def _manager(self, token, org):
         user = self._payroll_user(token)
-        if org not in {r["id"] for r in self.journal._directory(user)}:
+        if org not in self._organizations(user):
             raise PermissionError("Организация недоступна")
         return user
 

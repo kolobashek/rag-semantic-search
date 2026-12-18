@@ -96,13 +96,16 @@ class UserAuthDB(EmployeeOnboarding):
         row = conn.execute(
             """SELECT u.roles_json, u.telegram_linked_at, m.max_user_id,
                       EXISTS(SELECT 1 FROM payroll_owner p WHERE p.user_id=u.id) AS payroll,
-                      EXISTS(SELECT 1 FROM payroll_admin p WHERE p.user_id=u.id) AS payroll_admin
+                      EXISTS(SELECT 1 FROM payroll_admin p WHERE p.user_id=u.id) AS payroll_admin,
+                      (SELECT json_group_array(p.organization_id) FROM payroll_delegates p
+                       WHERE p.user_id=u.id) AS payroll_scopes
                FROM users u LEFT JOIN max_bindings m ON m.user_id=u.id WHERE u.username=?""",
             (user["username"],),
         ).fetchone()
         user["roles_json"] = row["roles_json"] if row else ""
         user["is_payroll_owner"] = bool(row and row["payroll"])
         user["is_payroll_admin"] = bool(row and row["payroll_admin"])
+        user["payroll_scopes"] = json.loads(row["payroll_scopes"]) if row else []
         user["max_user_id"] = (row["max_user_id"] or "") if row else ""
         user["telegram_linked_at"] = row["telegram_linked_at"] if row else ""
         user["roles"] = sorted(user_roles(user))
@@ -140,6 +143,12 @@ class UserAuthDB(EmployeeOnboarding):
                     CREATE TABLE IF NOT EXISTS payroll_admin (
                         slot INTEGER PRIMARY KEY CHECK(slot=1),
                         user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS payroll_delegates (
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        organization_id TEXT NOT NULL REFERENCES employee_organizations(id) ON DELETE CASCADE,
+                        PRIMARY KEY(user_id, organization_id)
                     );
 
                     CREATE TABLE IF NOT EXISTS user_groups (
@@ -342,6 +351,35 @@ class UserAuthDB(EmployeeOnboarding):
     def set_payroll_admin(self, username: str, *, expected_previous: str | None = None) -> None:
         """Name one platform administrator without replacing the payroll owner."""
         self._set_payroll_principal(username, expected_previous, admin=True)
+
+    def set_payroll_delegate(self, username: str, *, organization_id: str, enabled: bool) -> None:
+        """Local operator only. A dispatcher role alone never grants payroll access."""
+        if not isinstance(enabled, bool):
+            raise ValueError("Укажите, выдать или отозвать доступ")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                """SELECT u.id, u.status, m.roles_json FROM users u LEFT JOIN employee_memberships m
+                   ON m.username=u.username AND m.organization_id=? WHERE u.username=?""",
+                (organization_id, username),
+            ).fetchone()
+            if not target:
+                raise ValueError("Учётная запись не найдена")
+            if enabled:
+                if target["status"] != "active" or "dispatcher" not in user_roles(dict(target)):
+                    raise ValueError("Нужна действующая учётная запись диспетчера")
+                change = conn.execute(
+                    "INSERT INTO payroll_delegates(user_id,organization_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    (target["id"], organization_id),
+                )
+            else:
+                change = conn.execute("DELETE FROM payroll_delegates WHERE user_id=? AND organization_id=?",
+                                      (target["id"], organization_id))
+            if change.rowcount:
+                action = "granted" if enabled else "revoked"
+                conn.execute("INSERT INTO auth_events(ts,username,event_type,error) VALUES(?,?,?,?)",
+                             (_utc_now(), username, f"local_payroll_delegate_{action}",
+                              json.dumps({"organization_id": organization_id})))
 
     def _set_payroll_principal(self, username: str, expected_previous: str | None, *, admin: bool) -> None:
         table = "payroll_admin" if admin else "payroll_owner"

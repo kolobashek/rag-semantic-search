@@ -53,9 +53,14 @@ def can_use_catalog(user):
     return bool(user_roles(user) & {"admin", "user"})
 
 
-def can_use_payroll(user):
-    return bool(user and user.get("status") == "active" and not user.get("must_change_password")
-                and (user.get("is_payroll_owner") or (user.get("is_payroll_admin") and user.get("is_platform_admin"))))
+def can_use_payroll(user, organization_id=None):
+    if not user or user.get("status") != "active" or user.get("must_change_password"):
+        return False
+    if user.get("is_payroll_owner") or (user.get("is_payroll_admin") and user.get("is_platform_admin")):
+        return True
+    memberships = user.get("organization_roles", {})
+    return any("dispatcher" in memberships.get(org, ()) for org in user.get("payroll_scopes", ())
+               if organization_id is None or org == organization_id)
 
 
 def can_open_screen(user, screen):

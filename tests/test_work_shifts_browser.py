@@ -351,6 +351,21 @@ def test_payroll_button_for_designated_admin_but_not_other_admin(office, pages):
     assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
 
 
+def test_personal_payroll_access_for_dispatcher(office, pages):
+    _, url, auth, password = office
+    allowed_page, denied_page = pages
+    for username in ("payroll-dispatch", "other-dispatch"):
+        assert auth.admin_create_user(username=username, password=password, roles=["user", "dispatcher"],
+                                      organization_id="north", must_change_password=False)
+    auth.set_payroll_delegate("payroll-dispatch", organization_id="north", enabled=True)
+    for page, username in [(allowed_page, "payroll-dispatch"), (denied_page, "other-dispatch")]:
+        sign_in(page, url, username, password)
+        page.get_by_role("button", name="Управление", exact=True).wait_for()
+    allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
+    allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
+    assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
+
+
 def test_company_and_date_filter_both_people_in_shift(office, pages):
     from playwright.sync_api import expect
 
