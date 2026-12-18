@@ -749,6 +749,38 @@ def test_zip_members_are_indexed_with_logical_archive_paths(tmp_path: Path) -> N
     assert any(payload.get("archive_member") == "folder/readme.txt" for payload in payloads)
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_archive_pdf_text_and_properties_use_one_open(tmp_path, monkeypatch, cached):
+    with ZipFile(tmp_path / "scans.zip", "w", ZIP_DEFLATED) as zf:
+        zf.writestr("folder/scan.pdf", b"%PDF-1.7")
+    idx = _make_indexer(tmp_path, extracted_text="")
+    del idx._extract_pdf_document  # use the real structured extractor
+    idx.skip_ocr = True
+    idx._cached_ocr_text = lambda _: "cached text"
+    opened = []
+
+    class Doc:
+        metadata = {"author": "Writer", "creationDate": "D:20260119", "subject": "unused"}
+
+        def __iter__(self):
+            return iter([SimpleNamespace(get_text=lambda: "" if cached else "text layer")])
+
+    def open_doc(path):
+        opened.append(path)
+        return nullcontext(Doc())
+
+    monkeypatch.setitem(sys.modules, "fitz", SimpleNamespace(open=open_doc))
+    stats = idx.index_directory(stage="small")
+
+    assert stats["error_files"] == 0
+    assert len(opened) == 1
+    assert idx.qdrant.points
+    for point in idx.qdrant.points:
+        assert point.payload["doc_author"] == "Writer"
+        assert point.payload["doc_created"] == "2026-01-19"
+        assert "subject" not in point.payload
+
+
 def test_archive_reader_exposes_logical_identity_to_ocr(tmp_path: Path) -> None:
     archive = tmp_path / "scans.zip"
     with ZipFile(archive, "w", ZIP_DEFLATED) as zf:

@@ -63,12 +63,13 @@ def test_external_reservation_blocks_dispatch_recovery_and_manual_launch(monkeyp
     recovery.assert_called_once_with(cfg, recovery_note="test", allow_failed_restart=True)
 
 
-@pytest.mark.parametrize("mib,source_ready", [(4096, True), (4095, True), (8192, False)])
+@pytest.mark.parametrize("mib,source_ready", [(4096, True), (4095, True), (8192, False), (8192, True)])
 def test_scheduler_respects_budget(monkeypatch, tmp_path, mib, source_ready):
     db = TelemetryDB(str(tmp_path / "telemetry.db"))
     db.save_index_schedule(stage=nightly_index.STAGE)
     db.save_index_settings({"workers": 8, "ocr_enabled": True, "recreate": True, "max_chunks": 0})
-    cfg = {"telemetry_db_path": str(db.db_path), "catalog_path": str(tmp_path if source_ready else tmp_path / "missing")}
+    cfg = {"telemetry_db_path": str(db.db_path), "catalog_path": str(tmp_path if source_ready else tmp_path / "missing"),
+           "index_read_workers": 2}
     monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: cfg)
     monkeypatch.setattr(system, "_schedules_due", lambda rows: rows)
     monkeypatch.setattr(nightly_index.psutil, "virtual_memory", lambda: SimpleNamespace(available=mib << 20))
@@ -76,7 +77,7 @@ def test_scheduler_respects_budget(monkeypatch, tmp_path, mib, source_ready):
     monkeypatch.setattr(system, "_launch_indexer", launch)
     system._run_scheduler_tick(cfg)
     if mib >= 4096 and source_ready:
-        launch.assert_called_once_with(cfg, stage=nightly_index.STAGE, workers=1, max_chunks=5,
+        launch.assert_called_once_with(cfg, stage=nightly_index.STAGE, workers=2 if mib >= 8192 else 1, max_chunks=5,
                                        skip_inline_ocr=True, force_ocr=False, recreate=False)
         assert db.list_index_schedules()[0]["last_run_at"]
     else:
@@ -85,10 +86,13 @@ def test_scheduler_respects_budget(monkeypatch, tmp_path, mib, source_ready):
         assert db.fetch_dicts("SELECT action FROM app_events ORDER BY id DESC LIMIT 1")[0]["action"] == "launch_blocked"
 
 
-def test_nightly_cli_never_requests_large_or_ocr(monkeypatch, tmp_path):
-    config = dict(index_rag.load_config(), log_file="", catalog_path=str(tmp_path), qdrant_db_path=str(tmp_path))
+@pytest.mark.parametrize("configured,mib,expected", [(0, 32000, 1), (1, 32000, 1), (2, 8191, 1),
+                                                     (2, 8192, 2), (32, 32000, 2)])
+def test_nightly_cli_never_requests_large_or_ocr(monkeypatch, tmp_path, configured, mib, expected):
+    config = dict(index_rag.load_config(), log_file="", catalog_path=str(tmp_path), qdrant_db_path=str(tmp_path),
+                  index_read_workers=configured)
     monkeypatch.setattr(index_rag, "load_config", lambda: config)
-    monkeypatch.setattr(nightly_index, "check_resources", lambda _: None)
+    monkeypatch.setattr(nightly_index, "check_resources", lambda _: mib)
     engine = Mock()
     engine.index_all_stages.return_value = {}
     engine._run_deleted_files = 0
@@ -97,7 +101,7 @@ def test_nightly_cli_never_requests_large_or_ocr(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["index_rag", "--stage", nightly_index.STAGE, "--skip-config-check"])
     index_rag.main()
     args = create.call_args.kwargs
-    assert (args["read_workers"], args["skip_ocr"], args["recreate_collection"], args["max_chunks_per_file"]) == (1, True, False, 5)
+    assert (args["read_workers"], args["skip_ocr"], args["recreate_collection"], args["max_chunks_per_file"]) == (expected, True, False, 5)
     assert engine.nightly
     engine.index_all_stages.assert_called_once_with(stages=["metadata", "small"])
     engine.index_directory.assert_not_called()
@@ -122,7 +126,7 @@ def test_fallback_os_failure_is_recorded_without_paths_and_retries(tmp_path, mon
     system._log_scheduler_event(db, "launch_blocked", ok=False, details={
         "id": slot["id"], "stage": nightly_index.STAGE, "error": nightly_index.SOURCE_UNAVAILABLE})
     monkeypatch.setattr(system, "_schedules_due", lambda rows: rows)
-    monkeypatch.setattr(nightly_index, "check_resources", lambda *_: None)
+    monkeypatch.setattr(nightly_index, "check_resources", lambda *_: 4096)
     failure = PermissionError(13, "private path")
     failure.winerror = 5
     launch = Mock(side_effect=[failure, 123])
@@ -175,10 +179,24 @@ def test_watchdog_never_relaunches_nightly_run(monkeypatch, active):
     launch.assert_not_called()
 
 
+def test_nightly_reduces_readers_before_content_stage(monkeypatch, tmp_path):
+    monkeypatch.setattr(nightly_index, "check_resources", Mock(side_effect=[16384, 6144]))
+    engine = SimpleNamespace(nightly=True, read_workers=2, catalog_path=tmp_path)
+    calls = []
+
+    def run(*, stage):
+        calls.append((stage, engine.read_workers))
+        return {}
+
+    engine.index_directory = run
+    index_rag.RAGIndexer.index_all_stages(engine, list(nightly_index.PHASES))
+    assert calls == [("metadata", 2), ("small", 1)]
+
+
 def test_nightly_does_not_start_quick_phase_under_memory_pressure(monkeypatch, tmp_path):
-    check = Mock(side_effect=[None, RuntimeError("low RAM")])
+    check = Mock(side_effect=[8192, RuntimeError("low RAM")])
     monkeypatch.setattr(nightly_index, "check_resources", check)
-    engine = SimpleNamespace(nightly=True, catalog_path=tmp_path, index_directory=Mock(return_value={}))
+    engine = SimpleNamespace(nightly=True, read_workers=2, catalog_path=tmp_path, index_directory=Mock(return_value={}))
     with pytest.raises(RuntimeError, match="low RAM"):
         index_rag.RAGIndexer.index_all_stages(engine, list(nightly_index.PHASES))
     engine.index_directory.assert_called_once_with(stage="metadata")

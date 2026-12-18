@@ -24,6 +24,7 @@ from zipfile import ZipFile
 from docx import Document
 from openpyxl import load_workbook
 
+from rag_catalog.core import pdf_reader
 from rag_catalog.core.ocr_runtime import apply_tesseract_runtime
 
 from .contract import ExtractedDocument, TextBlock, UnreadableSourceError, document_from_legacy_text
@@ -917,14 +918,8 @@ def extract_csv(filepath: Path, *, max_chars: int = 0) -> str:
 def extract_pdf(filepath: Path, *, skip_ocr: bool = False, ocr: Callable[[Path], str] | None = None) -> str:
     """Extract PDF text via pymupdf/pdfplumber, then OCR when text layer is empty."""
     try:
-        import fitz  # pymupdf
-
-        parts: list[str] = []
-        with fitz.open(str(filepath)) as doc:
-            for page_idx, page in enumerate(doc, start=1):
-                text = page.get_text()
-                if text and text.strip():
-                    parts.append(f"Страница: {page_idx}\n{text}")
+        pages, _ = pdf_reader.text_pages(filepath)
+        parts = [f"Страница: {number}\n{text}" for number, text in pages]
         full_text = "\n".join(parts).strip()
         if full_text:
             return full_text
@@ -972,21 +967,17 @@ def extract_pdf_document(
 ) -> ExtractedDocument:
     """Extract PDF text as page-level blocks, falling back to OCR legacy text."""
     try:
-        import fitz  # pymupdf
-
-        blocks: list[TextBlock] = []
-        with fitz.open(str(filepath)) as doc:
-            for page_idx, page in enumerate(doc, start=1):
-                text = page.get_text()
-                if text and text.strip():
-                    blocks.append(TextBlock(text=text.strip(), page=page_idx))
+        pages, properties = pdf_reader.text_pages(filepath)
+        meta = {"pdf_properties": _pdf_properties(properties)}
+        blocks = [TextBlock(text=text.strip(), page=number) for number, text in pages]
         if blocks:
-            return ExtractedDocument(blocks=tuple(blocks))
+            return ExtractedDocument(blocks=tuple(blocks), metadata=meta)
         if skip_ocr:
             logger.debug("Нет текстового слоя, OCR пропущен (--no-ocr): %s", filepath.name)
-            return ExtractedDocument(blocks=())
+            return ExtractedDocument(blocks=(), metadata=meta)
         logger.info("Нет текстового слоя в %s — запуск OCR…", filepath.name)
-        return document_from_legacy_text(ocr(filepath) if ocr else "")
+        scanned = document_from_legacy_text(ocr(filepath) if ocr else "")
+        return ExtractedDocument(blocks=scanned.blocks, metadata=meta)
     except ImportError:
         logger.debug("pymupdf не установлен, использую pdfplumber")
     except Exception as exc:
@@ -1413,6 +1404,15 @@ def _parse_pdf_date(raw: str) -> str:
     return ""
 
 
+def _pdf_properties(meta: dict) -> dict[str, str]:
+    return {
+        "doc_author": str(meta.get("author") or "").strip(),
+        "doc_created": _parse_pdf_date(str(meta.get("creationDate") or "")),
+        "doc_last_editor": "",
+        "doc_top_editor": "",
+    }
+
+
 def extract_doc_meta(filepath: Path) -> dict[str, str]:
     """Extract author metadata from document properties.
 
@@ -1442,11 +1442,7 @@ def extract_doc_meta(filepath: Path) -> dict[str, str]:
             logger.debug("Метаданные %s: %s", filepath.name, exc)
     elif ext == ".pdf":
         try:
-            import fitz  # noqa: PLC0415
-            with fitz.open(str(filepath)) as doc:
-                meta = doc.metadata or {}
-                out["doc_author"] = (meta.get("author") or "").strip()
-                out["doc_created"] = _parse_pdf_date(meta.get("creationDate") or "")
+            return _pdf_properties(pdf_reader.metadata(filepath))
         except Exception as exc:
             logger.debug("Метаданные PDF %s: %s", filepath.name, exc)
     return out

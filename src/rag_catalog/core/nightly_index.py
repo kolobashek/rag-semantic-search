@@ -18,7 +18,8 @@ def start_window_seconds(hour: int, minute: int) -> int:
     return START_WINDOW_SECONDS
 
 
-def check_resources(catalog: str | Path) -> None:
+def check_resources(catalog: str | Path) -> int:
+    """Validate the source and return available MiB for this stage."""
     try:
         available = psutil.virtual_memory().available // (1024 * 1024)
         accessible = bool(catalog) and Path(catalog).is_dir()
@@ -28,6 +29,12 @@ def check_resources(catalog: str | Path) -> None:
         raise RuntimeError(f"Недостаточно RAM: доступно {available} МиБ, требуется {MIN_AVAILABLE_MIB} МиБ")
     if not accessible:
         raise RuntimeError(SOURCE_UNAVAILABLE)
+    return available
+
+
+def read_workers(requested: int, available_mib: int) -> int:
+    # Auto stays conservative overnight; never use the daytime CPU-based default.
+    return 2 if requested >= 2 and available_mib >= 2 * MIN_AVAILABLE_MIB else 1
 
 
 def is_nightly_run(row: dict) -> bool:

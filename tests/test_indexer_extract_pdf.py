@@ -2,12 +2,76 @@ from __future__ import annotations
 
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from index_rag import RAGIndexer
 from rag_catalog.core.extractors import extract_pdf_document
+from rag_catalog.core.extractors.files import extract_doc_meta, extract_pdf
+from rag_catalog.core.ocr_pdfs import _estimate_ocr_work
+
+
+def test_parallel_readers_keep_all_native_pdf_calls_on_one_thread(monkeypatch, tmp_path):
+    native_threads = set()
+    start = threading.Barrier(2, timeout=5)
+
+    class Doc:
+        def __init__(self, path):
+            native_threads.add(threading.get_ident())
+            self.name = Path(path).stem
+            self.metadata = {"author": self.name}
+            self.page_count = 3
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            native_threads.add(threading.get_ident())
+
+        def __iter__(self):
+            native_threads.add(threading.get_ident())
+            return iter(types.SimpleNamespace(get_text=lambda value=t: value)
+                        for t in (self.name, " ", "last"))
+
+    monkeypatch.setitem(__import__("sys").modules, "fitz", types.SimpleNamespace(open=Doc))
+
+    def read(name):
+        path = tmp_path / f"{name}.pdf"
+        start.wait()
+        doc = extract_pdf_document(path, skip_ocr=True)
+        assert [(b.page, b.text) for b in doc.blocks] == [(1, name), (3, "last")]
+        assert extract_pdf(path, skip_ocr=True) == f"Страница: 1\n{name}\nСтраница: 3\nlast"
+        assert extract_doc_meta(path)["doc_author"] == name
+        assert _estimate_ocr_work(str(path))[0] == 3
+        return threading.get_ident()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        callers = set(pool.map(read, ["first", "second"]))
+    assert len(callers) == 2
+    assert len(native_threads) == 1
+    assert native_threads.isdisjoint(callers)
+
+
+def test_empty_pdf_releases_reader_before_ocr_callback(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    monkeypatch.setitem(__import__("sys").modules, "fitz", types.SimpleNamespace(open=lambda _: nullcontext([])))
+    gate = threading.Barrier(2, timeout=5)
+    identity = threading.local()
+
+    def callback(_):
+        gate.wait()
+        return identity.member
+
+    def read(member):
+        identity.member = member
+        return extract_pdf(tmp_path / "empty.pdf", ocr=callback)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(read, ["one", "two"])) == ["one", "two"]
 
 
 def test_extract_pdf_returns_empty_on_fitz_runtime_error(monkeypatch, tmp_path):

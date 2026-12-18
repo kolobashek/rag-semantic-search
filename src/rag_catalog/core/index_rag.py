@@ -984,7 +984,8 @@ class RAGIndexer:
         doc = extract_pdf_document(filepath, skip_ocr=self.skip_ocr, ocr=self._ocr_pdf)
         if doc.blocks or not self.skip_ocr:
             return doc
-        return document_from_legacy_text(self._cached_ocr_text(filepath))
+        cached = document_from_legacy_text(self._cached_ocr_text(filepath))
+        return ExtractedDocument(blocks=cached.blocks, metadata=doc.metadata)
 
     def _ocr_result_identity(self, filepath: Path) -> tuple[str, float]:
         """Return the stable source identity, including members extracted to temp files."""
@@ -1417,9 +1418,6 @@ class RAGIndexer:
                 return
 
         logger.info("Индексирование: %s", filepath)
-        doc_meta = extract_doc_meta(filepath)
-        payload_extra = {**(payload_extra or {}), **doc_meta}
-
         ext = filepath.suffix.lower()
         full_text = ""
         extracted_doc: Optional[ExtractedDocument] = None
@@ -1465,6 +1463,10 @@ class RAGIndexer:
         else:
             logger.debug("Неподдерживаемый формат (только метаданные): %s", ext)
 
+        doc_meta = extracted_doc.metadata.get("pdf_properties") if ext == ".pdf" and extracted_doc else None
+        if doc_meta is None:
+            doc_meta = extract_doc_meta(filepath)
+        payload_extra = {**(payload_extra or {}), **doc_meta}
         ocr_error = document_ocr_error(extracted_doc)
         if ocr_error:
             self._upsert_state_entry({
@@ -1688,7 +1690,8 @@ class RAGIndexer:
         }
         for stage in stages:
             if getattr(self, "nightly", False):
-                nightly_index.check_resources(self.catalog_path)
+                available = nightly_index.check_resources(self.catalog_path)
+                self.read_workers = nightly_index.read_workers(self.read_workers, available)
             # point_count — счётчик на сессию, сбрасываем между этапами чтобы
             # логи «итого» были понятнее.
             self.point_count = 0
@@ -2345,8 +2348,9 @@ def _run_parsed(cfg, args, parser) -> None:
         if any((args.recreate, args.force_ocr, args.cleanup, args.watch, args.metadata_only,
                 args.metadata_only_for, args.mark_stage_metadata_for, args.force_replace_for)):
             parser.error("Ночной профиль несовместим с принудительным OCR, очисткой и ручными режимами")
-        nightly_index.check_resources(args.catalog)
-        args.no_ocr, args.workers, args.max_chunks = True, 1, nightly_index.MAX_CHUNKS
+        available = nightly_index.check_resources(args.catalog)
+        args.workers = nightly_index.read_workers(args.workers, available)
+        args.no_ocr, args.max_chunks = True, nightly_index.MAX_CHUNKS
     args.no_ocr, ocr_reason = resolve_ocr_mode(cfg, no_ocr=args.no_ocr, force_ocr=args.force_ocr)
     logger.info("OCR %s (%s)", "ВЫКЛЮЧЕН" if args.no_ocr else "включён", ocr_reason)
     args.collection = resolve_embedding_collection_name(

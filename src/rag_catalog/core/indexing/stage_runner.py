@@ -1397,8 +1397,11 @@ class IndexStageRunner:
 
             stat = source_path.stat()
             logical_path_text = relative_path.as_posix()
-            if stage == "metadata":
+            if stage == "metadata" or (ext == ".pdf" and failure_error):
                 doc_meta = {}
+            elif ext == ".pdf" and extracted_doc and "pdf_properties" in extracted_doc.metadata:
+                # The text pass already opened this PDF, possibly inside an archive.
+                doc_meta = extracted_doc.metadata["pdf_properties"]
             elif item.get("archive_path") and item.get("archive_member"):
                 with tempfile.TemporaryDirectory(prefix="rag_zip_meta_") as tmp:
                     temp_path = Path(tmp) / Path(str(item.get("archive_member_display") or item["archive_member"])).name

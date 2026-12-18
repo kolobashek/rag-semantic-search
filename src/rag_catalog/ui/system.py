@@ -891,9 +891,10 @@ def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) ->
             continue
         try:
             if stage == nightly_index.STAGE:
-                nightly_index.check_resources(live_cfg.get("catalog_path") or "")
+                available = nightly_index.check_resources(live_cfg.get("catalog_path") or "")
+                readers = nightly_index.read_workers(_safe_int(live_cfg.get("index_read_workers"), 0), available)
                 pid = _launch_indexer(
-                    live_cfg, stage=stage, workers=1, max_chunks=nightly_index.MAX_CHUNKS,
+                    live_cfg, stage=stage, workers=readers, max_chunks=nightly_index.MAX_CHUNKS,
                     recreate=False, skip_inline_ocr=True, force_ocr=False,
                 )
             elif stage == "ocr":

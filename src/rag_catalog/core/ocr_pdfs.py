@@ -37,6 +37,7 @@ from ._platform_compat import apply_windows_platform_workarounds
 
 apply_windows_platform_workarounds()
 
+from . import pdf_reader
 from .embedding_collections import resolve_embedding_collection_name
 from .index_state_db import IndexStateDB
 from .log_history import install_env_log_handler
@@ -99,10 +100,7 @@ def _estimate_ocr_work(path: str) -> tuple[int, int]:
     try:
         suffix = filepath.suffix.lower()
         if suffix == ".pdf":
-            import fitz  # noqa: PLC0415
-
-            with fitz.open(filepath) as document:
-                pages = max(1, int(document.page_count))
+            pages = max(1, pdf_reader.page_count(filepath))
         elif suffix in OCR_IMAGE_EXTENSIONS:
             from PIL import Image  # noqa: PLC0415
 
