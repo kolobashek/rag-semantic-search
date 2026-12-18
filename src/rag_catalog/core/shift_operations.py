@@ -5,7 +5,8 @@ from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 
-UNITS = {"hour": "ч", "km": "км", "trip": "ходка", "ton": "т"}
+UNITS = {"hour": "ч", "km": "км", "trip": "рейс", "ton": "т"}
+TRIP_WORK = "Рейсы"
 HOURLY = {"work": "Работа", "repair": "Ремонт"}
 CATEGORIES = {
     "truck": "Грузовики",
@@ -102,6 +103,9 @@ NEW_FIELDS = {
 
 def migrate(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}
+    if "trip_count" not in cols:
+        conn.execute("""ALTER TABLE shifts ADD COLUMN trip_count INTEGER NOT NULL DEFAULT 0
+                        CHECK(trip_count BETWEEN 0 AND 9999999)""")
     if "repair_minutes" not in cols:
         # work_minutes remains the customer-facing quantity, including for older registers.
         conn.execute("""ALTER TABLE shifts ADD COLUMN repair_minutes INTEGER NOT NULL DEFAULT 0
@@ -134,6 +138,10 @@ def number(value, places, maximum, message):
         return d
     except (InvalidOperation, ValueError):
         raise ValueError(message) from None
+
+
+def trips_in_lines(lines):
+    return sum(int(Decimal(line["quantity"])) for line in lines if line["unit"] == "trip")
 
 
 def shift_times(start, end):
@@ -286,6 +294,7 @@ def printable_shift(row, status):
         ("Окончание", row["time_to"]),
         ("Работа, ч", f"{row['work_minutes'] / 60:g}"),
         ("Ремонт, ч", f"{row['repair_minutes'] / 60:g}" if row["repair_minutes"] else ""),
+        ("Рейсы", str(row["trip_count"]) if row.get("trip_count") else ""),
         ("Итого, ч", f"{(row['work_minutes'] + row['repair_minutes']) / 60:g}"),
         ("Комментарий", row["comment"]),
     ]

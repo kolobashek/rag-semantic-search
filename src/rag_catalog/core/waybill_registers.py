@@ -16,7 +16,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 
-from .shift_operations import describe_work_lines
+from .shift_operations import describe_work_lines, trips_in_lines
 from .shift_payroll import period
 
 
@@ -82,13 +82,13 @@ def _source(conn, org, month, partner):
     rows = []
     issuers = set()
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
-            workplace, employee_name, shift_number, work_minutes, work_lines
+            workplace, employee_name, shift_number, work_minutes, work_lines, trip_count
             FROM shifts WHERE {_ELIGIBLE} AND partner=?
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
             (org, *(day.isoformat() for day in _dates(month)), partner)):
         issuers.add(shift["organization"])
         lines = json.loads(shift["work_lines"])
-        trip_lines = [int(Decimal(line["quantity"])) for line in lines if line["unit"] == "trip"]
+        trips = shift["trip_count"] or trips_in_lines(lines)
         worked = describe_work_lines(lines)
         details = register_details(conn, shift["id"])
         model, fleet = equipment_parts(shift["equipment"], shift["registration_number"])
@@ -96,7 +96,7 @@ def _source(conn, org, month, partner):
                                           "workplace", "employee_name", "shift_number")}
         row.update(shift_id=shift["id"], equipment=f"{model} · борт {fleet}" if fleet else model,
                    hours=shift["work_minutes"] / 60, work=details.get("work") or worked,
-                   trips=sum(trip_lines) if trip_lines else None, duty_hours=None, fuel_used=None,
+                   trips=trips or None, duty_hours=None, fuel_used=None,
                    fuel_filled=None, rate_with_vat=None, duty_rate_with_vat=None)
         for key in ("fuel_used", "fuel_filled", "trips"):
             if details.get(key) not in (None, "") and row[key] is None:

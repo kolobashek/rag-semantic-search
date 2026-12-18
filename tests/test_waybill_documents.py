@@ -198,6 +198,16 @@ def test_preferred_template_is_scoped_to_equipment_counterparty_and_organisation
     assert "Сдельный" in store.usage("driver", "one", "truck_4s")
 
 
+def test_shift_trip_count_only_fills_completed_trips(service):
+    store, sid = service
+    store.journal.save("driver", dict(organization="Первая", work_date="2026-11-14", equipment="Экскаватор",
+                                      workplace="Карьер", hours=8, shift_number=2, trip_count=6),
+                       shift_id=sid, revision=1)
+    state = store.draft("driver", sid, "truck_4s")
+    assert state["values"]["trips"] == ""
+    assert state["values"]["actual_trips"] == "6"
+
+
 def test_4s_keeps_dispatch_assignment_apart_from_completed_trips_on_both_versions(service):
     store, sid = service
     loan = store.revise_cells("dispatcher", "one", "truck_4s", {}, copy_name="Форма карьера")

@@ -19,6 +19,12 @@ def shift_work_editor(journal, call, org, fields, row, report):
     def options():
         return {k: f'{r["work"]} · {UNITS[r["unit"]]}' for k, r in available.items()}
 
+    def update_trip_input():
+        trips = fields["trip_count"]
+        detailed = any(available.get(r.value, {}).get("unit") == "trip" for r, _ in entries)
+        trips.set_enabled(not detailed or bool(trips.value))
+        trips.set_label("Рейсы из строк работ" if detailed and not trips.value else "Рейсы")
+
     def add_line(rate_id=None, qty=None):
         with lines, ui.row().classes("w-full items-end gap-2 flex-nowrap") as block:
             rate = ui.select(options(), label="Вид работы", with_input=True, value=rate_id).classes("min-w-0 flex-1")
@@ -27,9 +33,12 @@ def shift_work_editor(journal, call, org, fields, row, report):
             def remove():
                 entries.remove((rate, quantity))
                 block.delete()
+                update_trip_input()
 
             ui.button(icon="delete_outline", on_click=remove).props('flat dense round aria-label="Убрать строку работы"')
             entries.append((rate, quantity))
+            rate.on_value_change(update_trip_input)
+            update_trip_input()
 
     async def refresh():
         nonlocal available, generation
@@ -50,6 +59,7 @@ def shift_work_editor(journal, call, org, fields, row, report):
             available.update({r["rate_id"]: r for r in original})
         for rate, _ in entries:
             rate.set_options(options(), value=rate.value if rate.value in available else None)
+        update_trip_input()
         add.set_enabled(bool(available))
 
     with ui.expansion("Выполненные работы", icon="list", value=bool(original)).classes("w-full"):
@@ -58,6 +68,7 @@ def shift_work_editor(journal, call, org, fields, row, report):
         add.disable()
         for item in original:
             add_line(item["rate_id"], float(item["quantity"]))
+    fields["trip_count"].on_value_change(update_trip_input)
     for key in ("work_date","equipment","workplace"):
         fields[key].on_value_change(refresh)
     return refresh, lambda: [dict(rate_id=r.value, quantity=q.value) for r,q in entries]

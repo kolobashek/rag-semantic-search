@@ -24,7 +24,7 @@ STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверк�
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
-                "work_minutes", "repair_minutes", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
+                "work_minutes", "repair_minutes", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 
 def _journal_row(row):
@@ -34,8 +34,10 @@ def _journal_row(row):
         result.setdefault("repair_minutes", 0)
         result["total_minutes"] = result["work_minutes"] + result["repair_minutes"]
     if "work_lines" in result:
+        lines = json.loads(result["work_lines"])
+        result["trips"] = result.get("trip_count", 0) or ops.trips_in_lines(lines)
         result["work_lines"] = json.dumps(
-            [{k: line[k] for k in ("rate_id", "work", "unit", "quantity")} for line in json.loads(result["work_lines"])],
+            [{k: line[k] for k in ("rate_id", "work", "unit", "quantity")} for line in lines],
             ensure_ascii=False,
         )
     return result
@@ -557,6 +559,14 @@ class WorkShiftJournal:
                 values["time_from"], values["time_to"] = ops.shift_times(
                     data.get("time_from",old.get("time_from")), data.get("time_to",old.get("time_to")))
                 values["work_lines"] = ops.price_lines(conn, values, old, data.get("work_lines", json.loads(old.get("work_lines","[]"))))
+                count = data.get("trip_count", old.get("trip_count", 0))
+                values["trip_count"] = 0 if count in (None, "", 0, "0") else int(
+                    ops.number(count, 0, 9999999, "Укажите целое количество рейсов от 0 до 9 999 999"))
+                if values["trip_count"]:
+                    if values["entry_type"] != "vehicle":
+                        raise ValueError("Рейсы можно указать только в смене с техникой")
+                    if ops.trips_in_lines(json.loads(values["work_lines"])):
+                        raise ValueError("Рейсы уже указаны в выполненных работах. Оставьте одно количество.")
                 if manager:
                     for kind in REFERENCE_LABELS:
                         # A free-text legacy shift must not create an employer with an empty roster.
@@ -959,11 +969,11 @@ class WorkShiftJournal:
         fields = ("id", "work_date", "shift_number", "employee_name", "organization", "equipment", "workplace",
                   "partner", "waybill_number", "hours", "breaks", "status", "comment",
                   "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to",
-                  "regular_hours","repair_hours")
+                  "regular_hours","repair_hours","trips")
         writer.writerow(("ID", "Дата", "Смена", "Фактический исполнитель", "Организация", "Фактическая техника", "Объект", "Контрагент",
                          "Путевой лист", "Отработано, ч", "Перерывы, ч", "Статус", "Комментарий",
                          "Сотрудник по назначению","Техника по назначению","Госномер фактической техники","Госномер по назначению",
-                         "Начало","Окончание","Работа, ч","Ремонт, ч"))
+                         "Начало","Окончание","Работа, ч","Ремонт, ч","Рейсы"))
         for row in data["rows"]:
             row.update(hours=row["total_minutes"] / 60, breaks=row["break_minutes"] / 60,
                        regular_hours=row["work_minutes"] / 60, repair_hours=row["repair_minutes"] / 60,

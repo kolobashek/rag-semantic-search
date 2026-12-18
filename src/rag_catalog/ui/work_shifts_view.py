@@ -222,6 +222,8 @@ def render_work_shifts(state: PageState) -> None:
                                              min=0, max=24, step=0.25)
                 inputs["repair_hours"] = ui.number("Ремонт, ч", value=row.get("repair_minutes", 0) / 60,
                                                     min=0, max=24, step=0.25)
+                inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
+                                                 min=0, max=9999999, step=1)
                 split = ui.label().classes("text-sm self-center")
 
                 def split_hours():
@@ -310,9 +312,11 @@ def render_work_shifts(state: PageState) -> None:
             def set_entry_type():
                 vehicle = inputs["entry_type"].value == "vehicle"
                 inputs["repair_hours"].set_visibility(vehicle)
+                inputs["trip_count"].set_visibility(vehicle)
                 split.set_visibility(vehicle)
                 if not vehicle:
                     inputs["repair_hours"].value = 0
+                    inputs["trip_count"].value = None
                 for key in ("equipment","assigned_equipment","waybill_number"):
                     inputs[key].set_visibility(vehicle)
                     if not vehicle:
@@ -644,7 +648,7 @@ def render_work_shifts(state: PageState) -> None:
             ("work_date", "Дата"), ("status_label", "Статус"), ("shift_number", "Смена"), ("employee_name", "Сотрудник"),
             ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"),
             ("waybill_number", "Путевой лист"), ("hours", "Всего, ч"), ("repair", "Из них ремонт, ч"),
-            ("breaks", "Перерывы"),("conflict","Пересечения"))]
+            ("trips", "Рейсы"), ("breaks", "Перерывы"),("conflict","Пересечения"))]
         table = ui.table(columns=columns, rows=[], row_key="id", selection="single", on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
         table.add_slot('body-cell-status_label', '''
             <q-td :props="props"><q-badge :color="props.row.status === 'approved' ? 'positive' : 'negative'"

@@ -7,7 +7,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
 from .roles import can_use_payroll
-from .shift_operations import HOURLY, applicable_rates, automatic_hourly, number
+from .shift_operations import HOURLY, TRIP_WORK, applicable_rates, automatic_hourly, number, trips_in_lines
+
+PAY_METHODS = {"tariff": "По тарифам", "salary": "Оклад", "hour": "За час", "trip": "За рейс"}
 
 GROUPS = {"credit": "Начисление", "debit": "Удержание", "voluntary": "Добровольный взнос", "memo": "Справочно"}
 DEFAULT_TYPES = {
@@ -49,6 +51,9 @@ def migrate(conn):
         conn.execute(ddl)
     if "basis_points" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_pay_items)")}:
         conn.execute("ALTER TABLE shift_pay_items ADD COLUMN basis_points INTEGER NOT NULL DEFAULT 0")
+    if "method" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_salaries)")}:
+        conn.execute("""ALTER TABLE shift_salaries ADD COLUMN method TEXT NOT NULL DEFAULT 'salary'
+                        CHECK(method IN ('salary','hour','trip','tariff'))""")
 
 
 def period(value):
@@ -65,13 +70,23 @@ def _cents(value):
     return int(100 * number(value, 2, 999999999, "Укажите положительную сумму в рублях с точностью до копейки"))
 
 
-def _hour_parts(row):
-    # Explicit work quantities already have their own price snapshots.
-    if row["entry_type"] == "vehicle":
-        if row["work_minutes"] and not json.loads(row["work_lines"]):
-            yield "work", row["work_minutes"]
-        if row["repair_minutes"]:
-            yield "repair", row["repair_minutes"]
+def _method(setting):
+    # Older records used a zero salary to return to the general tariffs.
+    return setting["method"] if setting and setting["cents"] else "tariff"
+
+
+def _setting(conn, org, employee, month):
+    return conn.execute("""SELECT id,method,cents FROM shift_salaries WHERE org=? AND employee=? AND since<=?
+                           ORDER BY since DESC,id DESC LIMIT 1""", (org, employee, month)).fetchone()
+
+
+def _hour_parts(row, method):
+    vehicle = row["entry_type"] == "vehicle"
+    if row["work_minutes"] and (method == "hour" or
+                               (method == "tariff" and vehicle and not json.loads(row["work_lines"]))):
+        yield "work", row["work_minutes"]
+    if vehicle and row["repair_minutes"]:
+        yield "repair", row["repair_minutes"]
 
 
 def _override(conn, shift_id, component):
@@ -81,9 +96,9 @@ def _override(conn, shift_id, component):
 
 def reset_changed_prices(conn, old, updated, actor):
     changed = any(old[k] != updated[k] for k in ("employee", "work_date", "equipment", "workplace", "organization"))
-    remaining = dict(_hour_parts(updated))
-    for component, _ in _hour_parts(old):
-        if changed or component not in remaining:
+    remaining = dict(_hour_parts(updated, "hour"))
+    for component, _ in _hour_parts(old, "hour"):
+        if changed or component not in remaining or (component == "work" and old["work_lines"] != updated["work_lines"]):
             last = _override(conn, old["id"], component)
             if last and last["kopecks"] is not None:
                 conn.execute("INSERT INTO shift_hour_prices(shift_id,component,actor) VALUES(?,?,?)",
@@ -158,15 +173,26 @@ class MonthlyPayroll:
             )
 
     def set_salary(self, token, org, month, employee, amount):
+        method = "tariff" if str(amount) in ("0", "0.0", "0.00") else "salary"
+        self.set_pay_method(token, org, month, employee, method, amount)
+
+    def set_pay_method(self, token, org, month, employee, method, amount=None, *, revision=...):
         user = self._manager(token, org)
         period(month)
-        # An explicit zero ends salary-based calculation from the chosen month.
-        cents = 0 if str(amount) in ("0", "0.0", "0.00") else _cents(amount)
+        if not isinstance(employee, str) or not employee:
+            raise ValueError("Выберите сотрудника")
+        if not isinstance(method, str) or method not in PAY_METHODS:
+            raise ValueError("Выберите способ оплаты")
+        cents = 0 if method == "tariff" else _cents(amount)
         with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             name = self._name(conn, org, employee)
+            current = _setting(conn, org, employee, month)
+            if revision is not ... and revision != (current["id"] if current else None):
+                raise ValueError("Способ оплаты уже изменён. Обновите расчёт.")
             conn.execute(
-                "INSERT INTO shift_salaries(org,employee,name,since,cents,actor) VALUES(?,?,?,?,?,?)",
-                (org, employee, name, month, cents, user["username"]),
+                "INSERT INTO shift_salaries(org,employee,name,since,cents,actor,method) VALUES(?,?,?,?,?,?,?)",
+                (org, employee, name, month, cents, user["username"], method),
             )
 
     def types(self, conn, org):
@@ -284,12 +310,13 @@ class MonthlyPayroll:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM shifts WHERE id=? AND organization_id=? AND deleted=0",
                                (shift_id, org)).fetchone()
-            if not row or row["revision"] != revision or component not in dict(_hour_parts(row)):
+            if not row or row["revision"] != revision:
                 raise ValueError("Строка смены изменилась или недоступна. Обновите расчёт.")
-            salary = conn.execute("""SELECT cents FROM shift_salaries WHERE org=? AND employee=? AND since<=?
-                ORDER BY since DESC,id DESC LIMIT 1""", (org, row["employee"], row["work_date"][:7])).fetchone()
-            if salary and salary[0]:
+            method = _method(_setting(conn, org, row["employee"], row["work_date"][:7]))
+            if method == "salary":
                 raise ValueError("Сотруднику установлен оклад на этот месяц")
+            if component not in dict(_hour_parts(row, method)):
+                raise ValueError("Для этой строки почасовая ставка недоступна. Обновите расчёт.")
             last = _override(conn, shift_id, component)
             if override_id != (last["id"] if last else None):
                 raise ValueError("Ставка уже изменена. Обновите расчёт.")
@@ -303,6 +330,7 @@ class MonthlyPayroll:
         days_count = calendar.monthrange(first.year, first.month)[1]
         people = {}
         hourly = []
+        by_trip = []
         rate_cache = {}
 
         def person(key, name):
@@ -310,7 +338,9 @@ class MonthlyPayroll:
                 key,
                 dict(
                     name=name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0,
-                    repair_minutes=0, pending_repair=0, unpriced=0
+                    repair_minutes=0, pending_repair=0, unpriced=0,
+                    method="tariff", rate=None, since="", pay_revision=None,
+                    trips=0, pending_trips=0, missing_trips=0,
                 ),
             )
 
@@ -328,10 +358,13 @@ class MonthlyPayroll:
             for r in conn.execute(
                 """SELECT * FROM shift_salaries WHERE org=? AND since<=? ORDER BY since,id""", (org, month)
             ):
-                person(r["employee"], r["name"])["salary"] = r["cents"]
+                method = _method(r)
+                person(r["employee"], r["name"]).update(
+                    method=method, rate=r["cents"] or None, since=r["since"], pay_revision=r["id"],
+                    salary=r["cents"] if method == "salary" else 0)
             for r in conn.execute(
                 """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,
-                          entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines FROM shifts
+                          entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count FROM shifts
                 WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ?
                 ORDER BY work_date,shift_number,id""",
                 (org, str(first), str(first.replace(day=days_count))),
@@ -340,19 +373,50 @@ class MonthlyPayroll:
                 approved = r["status"] == "approved"
                 p["minutes" if approved else "pending"] += r["work_minutes"] + r["repair_minutes"]
                 p["repair_minutes" if approved else "pending_repair"] += r["repair_minutes"]
-                if approved:
-                    p["piece"] += sum(line["amount"] for line in json.loads(r["work_lines"]))
+                lines = json.loads(r["work_lines"])
+                trips = r["trip_count"] or trips_in_lines(lines)
+                p["trips" if approved else "pending_trips"] += trips
+                # The personal method replaces the standard work price, not the repair line.
                 if p["salary"]:
                     continue
-                for component, minutes in _hour_parts(r):
-                    key = (r["work_date"], r["equipment"], r["workplace"])
-                    if key not in rate_cache:
-                        rate_cache[key] = {rate["work_key"]: rate for rate in applicable_rates(conn, org, *key)
-                                           if automatic_hourly(rate)}
-                    rate = rate_cache[key].get(HOURLY[component].casefold())
-                    last = _override(conn, r["id"], component)
+                if p["method"] == "tariff" and approved:
+                    p["piece"] += sum(line["amount"] for line in lines)
+                key = (r["work_date"], r["equipment"], r["workplace"])
+                if key not in rate_cache:
+                    rate_cache[key] = {(rate["work_key"], rate["unit"]): rate for rate in applicable_rates(conn, org, *key)
+                                       if automatic_hourly(rate) or rate["unit"] == "trip"}
+                rates = rate_cache[key]
+                parts = dict(_hour_parts(r, p["method"]))
+                overrides = {part: _override(conn, r["id"], part) for part in parts}
+                trip_price = None
+                if p["method"] == "trip":
+                    trip_price, since = p["rate"], p["since"]
+                elif p["method"] == "tariff" and r["trip_count"] and not lines:
+                    # Preserve a manual work price even if a dated trip tariff is added later.
+                    rate = rates.get((TRIP_WORK.casefold(), "trip"))
+                    override = overrides.get("work")
+                    if rate and not (override and override["kopecks"]):
+                        trip_price, since = rate["kopecks"], rate["since"]
+                        parts.pop("work", None)
+                if trip_price and (r["work_minutes"] or trips):
+                    amount = trips * trip_price if trips else None
+                    if approved:
+                        if amount is None:
+                            p["missing_trips"] += 1
+                        else:
+                            p["piece"] += amount
+                    by_trip.append(dict(shift_id=r["id"], name=p["name"], day=r["work_date"],
+                                        bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
+                                        trips=trips, status=r["status"], price=trip_price, amount=amount,
+                                        since=since, personal=p["method"] == "trip"))
+                for component, minutes in parts.items():
+                    rate = rates.get((HOURLY[component].casefold(), "hour"))
+                    last = overrides[component]
                     manual = last is not None and last["kopecks"] is not None
-                    price = last["kopecks"] if manual else rate["kopecks"] if rate else None
+                    personal = component == "work" and p["method"] == "hour"
+                    price = p["rate"] if personal else rate["kopecks"] if rate else None
+                    if manual:
+                        price = last["kopecks"]
                     amount = (price * minutes + 30) // 60 if price is not None else None
                     if approved:
                         if amount is None:
@@ -364,7 +428,7 @@ class MonthlyPayroll:
                                        bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
                                        minutes=minutes, status=r["status"], price=price, amount=amount,
                                        manual=manual, override_id=last["id"] if last else None,
-                                       since=rate["since"] if rate else ""))
+                                       personal=personal, since=p["since"] if personal else rate["since"] if rate else ""))
             items = [
                 dict(r)
                 for r in conn.execute(
@@ -382,7 +446,7 @@ class MonthlyPayroll:
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
         for p in people.values():
-            p["base"] = None if p["unpriced"] else p["piece"]
+            p["base"] = None if p["unpriced"] or p["missing_trips"] else p["piece"]
             p["extra_minutes"] = 0
             p["extra_cents"] = 0
             if p["salary"]:
@@ -408,4 +472,4 @@ class MonthlyPayroll:
         for p in people.values():
             p["estimate"] = None if p["base"] is None else p["base"] + p["credit"] - p["debit"] - p["voluntary"]
         return dict(people=people, items=items, days=days, norm_id=norm["id"] if norm else None,
-                    types=types, rates=rates, hourly=hourly)
+                    types=types, rates=rates, hourly=hourly, by_trip=by_trip)

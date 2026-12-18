@@ -143,6 +143,9 @@ def _suggestions(shift):
     _, fleet = equipment_parts(shift["equipment"], shift["registration_number"])
     lines = json.loads(shift["work_lines"])
     result = {"fleet_number": fleet, "work_description": describe_work_lines(lines)}
+    if shift.get("trip_count"):
+        # On form 4-S "trips" is the dispatch assignment, not the completed quantity.
+        result["actual_trips"] = str(shift["trip_count"])
     for unit, field in (("trip", "actual_trips"), ("ton", "actual_tonnes")):
         quantities = [Decimal(line["quantity"]) for line in lines if line["unit"] == unit]
         if quantities:

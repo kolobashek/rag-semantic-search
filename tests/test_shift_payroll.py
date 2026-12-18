@@ -40,6 +40,87 @@ def payroll(accounts, tmp_path):
     return journal, MonthlyPayroll(journal), tokens
 
 
+def test_employee_pay_modes_by_month_repair_overrides_and_legacy_settings(payroll):
+    j, service, tokens = payroll
+    boss, dispatch = tokens["cloud"], tokens["dispatch"]
+    org, month = "default", "2026-10"
+    args = (boss, org, month, "driver")
+
+    def person(period=month):
+        return service.sheet(boss, org, period)["people"]["driver"]
+
+    service.set_salary(boss, org, "2026-09", "driver", 50000)
+    service.set_salary(boss, org, "2026-11", "driver", 0)
+    service.set_pay_method(*args, "hour", "215,25")
+    j.add_rate(boss, organization_id=org, work="Работа", unit="hour", price=100, since="2026-01-01")
+    j.add_rate(boss, organization_id=org, work="Ремонт", unit="hour", price=200, since="2026-01-01")
+    row = j.save(dispatch, dict(data(), employee="driver", hours=3, repair_hours=8, trip_count=4))
+    assert person()["pending_trips"] == 4 and person()["estimate"] == 0
+    j.transition(dispatch, row["id"], 1, "approved")
+    assert person()["estimate"] == 3 * 21525 + 8 * 20000
+    assert person()["trips"] == 4 and person()["pending_trips"] == 0
+    service.set_hourly_price(boss, org, row["id"], "work", 300, revision=2, override_id=None)
+    assert person()["estimate"] == 3 * 30000 + 8 * 20000
+    revision = person()["pay_revision"]
+    service.set_pay_method(*args, "trip", "1321.09", revision=revision)
+    with pytest.raises(ValueError, match="уже изменён"):
+        service.set_pay_method(*args, "hour", 99, revision=revision)
+    with pytest.raises(ValueError, match="недоступна"):
+        service.set_hourly_price(boss, org, row["id"], "work", 500, revision=2, override_id=None)
+    assert person()["estimate"] == 4 * 132109 + 8 * 20000
+    assert person("2026-09")["salary"] == 5000000 and person("2026-11")["method"] == "tariff"
+    assert "132109" not in str(j.get(tokens["driver"], row["id"]))
+    assert "132109" not in str(j.history(dispatch, row["id"]))
+    service.set_pay_method(*args, "tariff")
+    assert person()["estimate"] == 3 * 30000 + 8 * 20000
+
+
+def test_trip_tariff_by_machine_beats_automatic_hours_but_not_manual_work_price(payroll):
+    j, service, t = payroll
+    boss, dispatch = t["cloud"], t["dispatch"]
+    org = "default"
+    eq = j.save_reference(dispatch, "equipment", "Truck")
+    row = j.save(dispatch, dict(data(), employee="driver", equipment=eq, hours=3, repair_hours=2, trip_count=4))
+    j.transition(dispatch, row["id"], 1, "approved")
+    for work, price, since, machine in (("Работа", 200, "2026-01-01", ""), ("Ремонт", 100, "2026-01-01", ""),
+                                       ("Рейсы", 400, "2026-01-01", ""), ("Рейсы", 550, "2026-10-07", eq),
+                                       ("Рейсы", 600, "2026-10-08", eq)):
+        j.add_rate(boss, organization_id=org, work=work, unit="trip" if work == "Рейсы" else "hour",
+                   price=price, since=since, equipment=machine)
+    sheet = service.sheet(boss, org, "2026-10")
+    assert sheet["people"]["driver"]["estimate"] == 4 * 55000 + 2 * 10000
+    assert [r["component"] for r in sheet["hourly"]] == ["repair"]
+    service.set_hourly_price(boss, org, row["id"], "work", 300, revision=2, override_id=None)
+    assert service.sheet(boss, org, "2026-10")["people"]["driver"]["estimate"] == 3 * 30000 + 2 * 10000
+
+
+def test_trip_tariff_counts_priced_lines_once_and_missing_quantity_blocks_estimate(payroll):
+    j, service, t = payroll
+    boss, dispatch = t["cloud"], t["dispatch"]
+    args = (boss, "default", "2026-10", "driver")
+    for mode, value in (("trip", -1), ("hour", "0"), ("hour", "0.001"), ("unknown", 1)):
+        with pytest.raises(ValueError):
+            service.set_pay_method(*args, mode, value)
+    service.set_pay_method(*args, "trip", "400")
+    rate = j.add_rate(boss, organization_id="default", work="Перевозка", unit="trip", price=99, since="2026-01-01")
+    values = dict(data(), employee="driver", work_lines=[dict(rate_id=rate, quantity=3)])
+    for count in (2, 1.5, -1):
+        with pytest.raises(ValueError):
+            j.save(dispatch, dict(values, trip_count=count))
+    row = j.save(dispatch, values)
+    assert row["trips"] == 3
+    j.transition(dispatch, row["id"], 1, "approved")
+    assert service.sheet(*args[:3])["people"]["driver"]["estimate"] == 120000
+    row = j.save(dispatch, dict(data(), employee="driver", work_date="2026-10-08"))
+    j.transition(dispatch, row["id"], 1, "approved")
+    sheet = service.sheet(*args[:3])
+    assert sheet["people"]["driver"]["missing_trips"] == 1
+    assert sheet["people"]["driver"]["estimate"] is None
+    assert sheet["by_trip"][-1]["amount"] is None
+    service.set_pay_method(*args, "tariff")
+    assert service.sheet(*args[:3])["people"]["driver"]["piece"] == 3 * 9900
+
+
 def test_repair_hours_dated_rates_manual_override_and_privacy(payroll):
     j, service, tokens = payroll
     boss, t = tokens["cloud"], tokens["dispatch"]
@@ -113,6 +194,7 @@ def test_owner_is_unique_and_checked_again_for_existing_sessions(accounts,tmp_pa
         tok=t[name]
         for f,args,kwargs in [
             (p.sheet,("default","2026-10"),{}), (p.employees,("default",),{}), (p.rate_options,("default",),{}),
+            (p.set_pay_method,("default","2026-10","driver","trip",500),{}),
             (p.set_salary,("default","2026-10","driver",1),{}), (p.set_norm,("default","2026-10",[]),{"revision":None}),
             (p.add_type,("default","X","credit"),{}), (p.add_item,("default","2026-10","driver","bonus",1,"X"),{}),
             (p.stop_item,("default","2026-10",1),{}), (j.add_rate,(),dict(organization_id="default",work="X",unit="hour",price=1,since="2026-01-01"))

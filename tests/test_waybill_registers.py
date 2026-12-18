@@ -66,10 +66,10 @@ def test_review_shows_unconfirmed_shifts_without_issuing_register(app):
 
 def test_internal_repair_is_not_billed_or_described_to_customer(app):
     journal, registers = app
-    shift(journal, day="2026-11-19", hours=3, repair_hours=8, comment="ремонт 8ч")
+    shift(journal, day="2026-11-19", hours=3, repair_hours=8, trip_count=7, comment="ремонт 8ч")
     shift(journal, day="2026-11-20", hours=0, repair_hours=6)
     row, = registers.open(*ARGS)["rows"]
-    assert row["hours"] == 3 and not row["work"]
+    assert row["hours"] == 3 and not row["work"] and row["trips"] == 7
     assert journal.month_sheet("dispatcher", "2026-11")["driver"]["approved"] == 17 * 60
     sheet = load_workbook(BytesIO(registers.xlsx(*ARGS))).active
     cells = [c.value for line in sheet for c in line]
