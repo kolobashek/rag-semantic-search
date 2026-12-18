@@ -370,7 +370,7 @@ class MonthlyPayroll:
                     name=name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0,
                     repair_minutes=0, pending_repair=0, unpriced=0, other_time={},
                     method="tariff", rate=None, since="", pay_revision=None,
-                    trips=0, pending_trips=0, missing_trips=0,
+                    trips=0, pending_trips=0, missing_trips=0, unpriced_trips=0,
                 ),
             )
 
@@ -394,7 +394,7 @@ class MonthlyPayroll:
                     salary=r["cents"] if method == "salary" else 0)
             for r in conn.execute(
                 """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,
-                          entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count,time_lines FROM shifts
+                          entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count,time_lines,cargo_lines FROM shifts
                 WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ?
                 ORDER BY work_date,shift_number,id""",
                 (org, str(first), str(first.replace(day=days_count))),
@@ -428,8 +428,13 @@ class MonthlyPayroll:
                 parts = dict(_hour_parts(r, p["method"]))
                 overrides = {part: _override(conn, r["id"], part) for part in parts}
                 trip_price = None
+                cargo_by_trip = bool(json.loads(r["cargo_lines"])) and p["method"] == "tariff"
                 if p["method"] == "trip":
                     trip_price, since = p["rate"], p["since"]
+                elif cargo_by_trip:
+                    parts.pop("work", None)
+                    trip_price = trip_rate["kopecks"] if trip_rate else None
+                    since = trip_rate["since"] if trip_rate else ""
                 elif p["method"] == "tariff" and r["trip_count"] and not lines:
                     # Preserve a manual work price even if a dated trip tariff is added later.
                     rate = trip_rate
@@ -437,10 +442,12 @@ class MonthlyPayroll:
                     if rate and not (override and override["kopecks"]):
                         trip_price, since = rate["kopecks"], rate["since"]
                         parts.pop("work", None)
-                if trip_price and ("work" in payable or trips):
-                    amount = trips * trip_price if trips else None
+                if (trip_price or cargo_by_trip) and ("work" in payable or trips):
+                    amount = trips * trip_price if trips and trip_price else None
                     if approved:
-                        if amount is None:
+                        if trips and not trip_price:
+                            p["unpriced_trips"] += trips
+                        elif amount is None:
                             p["missing_trips"] += 1
                         else:
                             p["piece"] += amount
@@ -492,7 +499,7 @@ class MonthlyPayroll:
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
         for p in people.values():
-            p["base"] = None if p["unpriced"] or p["missing_trips"] else p["piece"]
+            p["base"] = None if p["unpriced"] or p["missing_trips"] or p["unpriced_trips"] else p["piece"]
             p["extra_minutes"] = 0
             p["extra_cents"] = 0
             if p["salary"]:

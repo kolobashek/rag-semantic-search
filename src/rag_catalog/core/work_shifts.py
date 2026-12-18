@@ -39,6 +39,8 @@ _SORT_SQL = {
     "trips": """coalesce(nullif(trip_count,0), (SELECT sum(CAST(json_extract(value,'$.quantity') AS INTEGER))
                  FROM json_each(work_lines) WHERE json_extract(value,'$.unit')='trip'),0)""",
     "conflict": "journal_conflict(id)",
+    "tonnes": "(SELECT sum(json_extract(value,'$.kg')) FROM json_each(cargo_lines))",
+    "unloaded_tonnes": "(SELECT sum(json_extract(value,'$.unloaded_kg')) FROM json_each(cargo_lines))",
 }
 
 
@@ -74,6 +76,11 @@ def _journal_text(left, right):
 def _journal_row(row):
     """The operational journal never exports the private pricing snapshot."""
     result = dict(row)
+    if "cargo_lines" in result:
+        cargo = json.loads(result["cargo_lines"])
+        for field, column in (("kg", "tonnes"), ("unloaded_kg", "unloaded_tonnes")):
+            weights = [t[field] for t in cargo if t.get(field) is not None]
+            result[column] = sum(weights) / 1000 if weights else None
     if "work_minutes" in result:
         result.setdefault("repair_minutes", 0)
         parts = shift_time.lines(result)
@@ -632,6 +639,15 @@ class WorkShiftJournal:
                         raise ValueError("Рейсы можно указать только в смене с техникой")
                     if ops.trips_in_lines(json.loads(values["work_lines"])):
                         raise ValueError("Рейсы уже указаны в выполненных работах. Оставьте одно количество.")
+                old_cargo = json.loads(old.get("cargo_lines", "[]"))
+                cargo = ops.cargo_notes(data["cargo"]) if "cargo" in data else old_cargo
+                if cargo != old_cargo and not manager:
+                    raise PermissionError("Накладные меняет диспетчер")
+                if cargo and (values["trip_count"] != len(cargo) or values["entry_type"] != "vehicle"):
+                    raise ValueError("Техника и количество рейсов должны соответствовать накладным")
+                if cargo and json.loads(values["work_lines"]):
+                    raise ValueError("Для перевозки по ТН используется тариф за рейс, без дублирующих работ")
+                values["cargo_lines"] = json.dumps(cargo, ensure_ascii=False) if "cargo" in data else old.get("cargo_lines", "[]")
                 if manager:
                     for kind in REFERENCE_LABELS:
                         # A free-text legacy shift must not create an employer with an empty roster.
@@ -687,7 +703,8 @@ class WorkShiftJournal:
                     if status == "approved" and row["entry_type"] == "vehicle":
                         self._check_assignment(conn, row["organization_id"], row["employee"], row["equipment_key"],
                                                row["work_date"], False)
-                    if status in {"submitted", "approved"} and not shift_time.lines(row):
+                    has_cargo = row["trip_count"] > 0 and bool(json.loads(row["cargo_lines"]))
+                    if status in {"submitted", "approved"} and not shift_time.lines(row) and not has_cargo:
                         raise ValueError("Перед отправкой на проверку укажите отработанные часы")
                     if len(reason) > 2000 or (row["status"] == "approved" and not reason):
                         raise ValueError("Укажите причину исправления (до 2000 символов)")
@@ -1079,6 +1096,16 @@ class WorkShiftJournal:
                 (*params, limit, offset),
             )]
             ops.conflicts(conn, summary["rows"], scope, scope_params)
+            targets = {str(r["id"]): r for r in summary["rows"]
+                       if _manager(user, r["organization_id"]) and r["status"] != "approved"}
+            if targets:
+                for note in conn.execute("""SELECT target, organization_id, body LIKE 'Кадры:%' AS hr FROM shift_comments
+                        WHERE kind='shift' AND target IN (SELECT value FROM json_each(?))
+                        AND author LIKE 'import:%' AND (body LIKE 'Проверить:%' OR body LIKE 'Кадры:%')""",
+                        (json.dumps(list(targets)),)):
+                    row = targets[note["target"]]
+                    if row["organization_id"] == note["organization_id"]:
+                        row["hr_review" if note["hr"] else "review_required"] = True
             return summary
 
     def month_sheet(self, token, month, *, attendance_only=False):
@@ -1138,11 +1165,11 @@ class WorkShiftJournal:
         fields = ("id", "work_date", "shift_number", "employee_name", "organization", "equipment", "workplace",
                   "partner", "waybill_number", "regular_hours", "breaks", "status", "comment",
                   "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to",
-                  "repair_hours","trips","extra_time")
+                  "repair_hours","trips","extra_time","tonnes","unloaded_tonnes")
         writer.writerow(("ID", "Дата", "Смена", "Фактический исполнитель", "Организация", "Фактическая техника", "Объект", "Контрагент",
                          "Путевой лист", "Работа, ч", "Перерывы, ч", "Статус", "Комментарий",
                          "Сотрудник по назначению","Техника по назначению","Госномер фактической техники","Госномер по назначению",
-                         "Начало","Окончание","Ремонт, ч","Рейсы","Другие виды времени, ч:мин"))
+                         "Начало","Окончание","Ремонт, ч","Рейсы","Другие виды времени, ч:мин","Груз, т","Выгрузка, т"))
         for row in data["rows"]:
             row.update(breaks=row["break_minutes"] / 60,
                        regular_hours=row["work_minutes"] / 60, repair_hours=row["repair_minutes"] / 60,

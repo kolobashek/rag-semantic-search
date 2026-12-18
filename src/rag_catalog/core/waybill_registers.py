@@ -26,6 +26,15 @@ def migrate(conn):
         organization_id TEXT NOT NULL, month TEXT NOT NULL, partner TEXT NOT NULL,
         organization TEXT NOT NULL, revision INTEGER NOT NULL, rows_json TEXT NOT NULL,
         PRIMARY KEY (organization_id,month,partner))""")
+    # Original register precision is independent of the minute-based timesheet.
+    conn.execute("""CREATE TABLE IF NOT EXISTS shift_register_sources (
+        shift_id INTEGER PRIMARY KEY REFERENCES shifts(id), source_key TEXT NOT NULL,
+        hours_hundredths INTEGER, rate_kopecks INTEGER, source_total TEXT NOT NULL)""")
+
+
+def register_key(shift):
+    return json.dumps([shift[k] for k in ("organization", "partner", "work_date", "shift_number",
+        "equipment", "workplace", "waybill_number", "work_minutes", "cargo_lines")], ensure_ascii=False)
 
 
 def _dates(month):
@@ -34,12 +43,13 @@ def _dates(month):
 
 
 _VEHICLES = """organization_id=? AND work_date BETWEEN ? AND ?
-               AND deleted=0 AND entry_type='vehicle' AND """ + shift_time.CUSTOMER_MINUTES + ">0"
+               AND deleted=0 AND entry_type='vehicle' AND (cargo_lines<>'[]' OR """ + shift_time.CUSTOMER_MINUTES + ">0)"
 _ELIGIBLE = _VEHICLES + " AND status='approved'"
 
 _TEXT = {"waybill_number": 200, "equipment": 200, "registration_number": 32, "workplace": 200,
          "employee_name": 200, "work": 32767}
 _NUMBERS = {"hours": (24, 18), "duty_hours": (24, 18), "trips": (9999999, 0),
+            "tonnes": (9999999, 3), "tonne_rate": (999999999, 2),
             "fuel_used": (9999999, 3), "fuel_filled": (9999999, 3),
             "rate_with_vat": (999999999, 2), "duty_rate_with_vat": (999999999, 2)}
 _CONFLICT = "Реестр изменился. Откройте его заново перед сохранением или печатью."
@@ -83,7 +93,8 @@ def _source(conn, org, month, partner):
     rows = []
     issuers = set()
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
-            workplace, employee_name, shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count
+            workplace, employee_name, shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
+            cargo_lines, partner
             FROM shifts WHERE {_ELIGIBLE} AND partner=?
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
             (org, *(day.isoformat() for day in _dates(month)), partner)):
@@ -96,8 +107,11 @@ def _source(conn, org, month, partner):
         row = {key: shift[key] for key in ("work_date", "waybill_number", "registration_number",
                                           "workplace", "employee_name", "shift_number")}
         payable = {v["code"]: v for v in shift_time.lines(shift) if shift_time.billable(v)}
-        if not payable:
+        cargo = json.loads(shift["cargo_lines"])
+        if not payable and not cargo:
             continue
+        original = conn.execute("""SELECT hours_hundredths,rate_kopecks FROM shift_register_sources
+                                   WHERE shift_id=? AND source_key=?""", (shift["id"], register_key(shift))).fetchone()
         rates = shift_time.rates(conn, org, "bill", shift["work_date"], shift["equipment"], shift["workplace"])
 
         def customer_price(code):
@@ -114,7 +128,22 @@ def _source(conn, org, month, partner):
                  for code, v in payable.items() if code not in ("work", "duty")]
         if extra:
             row["other_time"] = extra
+        if cargo:
+            row.pop("other_time", None)
+            row.update(tonnes=sum(line["kg"] for line in cargo) / 1000,
+                       tonne_rate=original["rate_kopecks"] / 100 if original and original["rate_kopecks"] else None,
+                       work="ТН: " + ", ".join(line["number"] for line in cargo),
+                       trips=None, hours=0, rate_with_vat=None, duty_hours=None, duty_rate_with_vat=None)
+        elif original and "work" in payable:
+            if original["hours_hundredths"] is not None:
+                row["hours"] = original["hours_hundredths"] / 100
+            if original["rate_kopecks"]:
+                row["rate_with_vat"] = original["rate_kopecks"] / 100
+        if original:
+            row["source_precision"] = True
         for key in ("fuel_used", "fuel_filled", "trips"):
+            if cargo and key == "trips":
+                continue
             if details.get(key) not in (None, "") and row[key] is None:
                 try:
                     row[key] = _number(key, details[key])
@@ -163,15 +192,20 @@ class WaybillRegisters:
             result = []
             for record in conn.execute(f"""
                 SELECT id, revision, work_date, shift_number, waybill_number, equipment, employee_name,
-                       work_minutes, time_lines, status, organization
+                       work_minutes, time_lines, status, organization, cargo_lines
                 FROM shifts WHERE {_VEHICLES} AND partner=?
                 ORDER BY work_date, shift_number, id""",
                 (organization_id, *(day.isoformat() for day in _dates(month)), partner)):
                 parts = [v for v in shift_time.lines(record) if shift_time.billable(v)]
-                if not parts:
+                cargo = json.loads(record["cargo_lines"])
+                if not parts and not cargo:
                     continue
                 row = dict(record)
                 del row["time_lines"]
+                del row["cargo_lines"]
+                if cargo:
+                    parts = []
+                    row["tonnes"] = sum(line["kg"] for line in cargo) / 1000
                 row["work_minutes"] = next((v["minutes"] for v in parts if v["code"] == "work"), 0)
                 row["other_time"] = {v["label"]: v["minutes"] for v in parts if v["code"] != "work"}
                 result.append(row)
@@ -235,6 +269,14 @@ class WaybillRegisters:
             cleaned = []
             for row in rows:
                 clean = dict(_clean(row, month), origin_revision=sources[row["shift_id"]])
+                is_cargo = originals[row["shift_id"]].get("tonnes") is not None
+                if is_cargo and (not clean["tonnes"] or any(clean[k] is not None for k in
+                        ("trips", "duty_hours", "rate_with_vat", "duty_rate_with_vat")) or clean["hours"]):
+                    raise ValueError("Для перевозки укажите тонны и тариф за тонну, без часов и рейсов")
+                if not is_cargo and (clean["tonnes"] is not None or clean["tonne_rate"] is not None):
+                    raise ValueError("Для расчёта по тоннам добавьте накладные в смену")
+                if originals[row["shift_id"]].get("source_precision"):
+                    clean["source_precision"] = True
                 extra = originals[row["shift_id"]].get("other_time")
                 if extra:
                     clean["other_time"] = extra
@@ -281,6 +323,7 @@ _LAYOUT = [
     ("equipment", "Марка техники", 24), ("registration_number", "Госномер", 14),
     ("employee_name", "Водитель", 22), ("workplace", "Объект", 22), ("work", "Выполненная работа", 30),
     ("hours", "Отработано, ч", 13), ("duty_hours", "Техдежурство, ч", 14),
+    ("tonnes", "Груз, т", 13), ("tonne_rate", "Тариф за тонну с НДС, руб.", 16),
     ("trips", "Рейсы", 9), ("fuel_used", "Расход топлива, л", 13), ("fuel_filled", "Заправка, л", 13),
     ("rate_with_vat", "Тариф за час с НДС, руб.", 15), ("work_amount", "Работа с НДС, руб.", 15),
     ("duty_rate_with_vat", "Тариф техдежурства за час с НДС, руб.", 15), ("duty_amount", "Техдежурство с НДС, руб.", 15),
@@ -297,14 +340,14 @@ def _literal(cell, value):
 
 
 def _summary_row(ws, row, title, start, end, layout, letters):
-    first_quantity = next(i for i, (key, _, _) in enumerate(layout, 1) if key == "hours")
+    first_quantity = next(i for i, (key, _, _) in enumerate(layout, 1) if key in {"hours", "tonnes"})
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=first_quantity-1)
     _literal(ws.cell(row, 1), title)
     ws.cell(row, 1).alignment = Alignment(wrap_text=True, vertical="center")
     dates = f'{letters["work_date"]}{start}:{letters["work_date"]}{end}'
     for i, (key, _, _) in enumerate(layout, 1):
         cell = ws.cell(row, i)
-        if key in {"hours", "duty_hours", "trips", "fuel_used", "fuel_filled"} | _AMOUNTS:
+        if key in {"hours", "tonnes", "duty_hours", "trips", "fuel_used", "fuel_filled"} | _AMOUNTS:
             span = f"{letters[key]}{start}:{letters[key]}{end}"
             # Dates are numeric on detail rows. Subtotal labels are text and cannot be counted twice.
             summed = f'SUMIF({dates},">0",{span})'
@@ -315,8 +358,11 @@ def _summary_row(ws, row, title, start, end, layout, letters):
     ws.row_dimensions[row].height = 25
 
 
-def _charge(hours, rate):
-    return f'=IF({hours}=0,0,IF({rate}="","",ROUND({hours}*{rate},2)))'
+def _charge(quantity, rate, *, source_precision=False):
+    product = f"{quantity}*{rate}"
+    if not source_precision:
+        product = f"ROUND({product},2)"
+    return f'=IF({quantity}=0,0,IF({rate}="","",{product}))'
 
 
 def _sheet_title(partner, used):
@@ -371,6 +417,12 @@ def _write_sheet(ws, doc):
         included.update({"rate_with_vat", "amount"})
         if included & {"duty_hours", "duty_rate_with_vat"}:
             included.update({"duty_hours", "duty_rate_with_vat", "work_amount", "duty_amount"})
+    if "tonnes" in included:
+        included.update({"tonne_rate", "amount"})
+        if all(r.get("tonnes") for r in rows):
+            included.discard("hours")
+        else:
+            included.add("rate_with_vat")
     layout = [column for column in _LAYOUT if column[0] in included]
     letters = {key: get_column_letter(i) for i, (key, _, _) in enumerate(layout, 1)}
     width = len(layout)
@@ -405,23 +457,27 @@ def _write_sheet(ws, doc):
         height = 22
         for col, (key, _, size) in enumerate(layout, 1):
             cell = ws.cell(i, col)
-            if key == "amount" and "duty_amount" in included:
+            if key == "amount" and row.get("tonnes"):
+                cell.value = _charge(letters["tonnes"]+str(i), letters["tonne_rate"]+str(i),
+                                     source_precision=row.get("source_precision"))
+            elif key == "amount" and "duty_amount" in included:
                 paid, duty = letters["work_amount"]+str(i), letters["duty_amount"]+str(i)
                 cell.value = f'=IF(COUNT({paid},{duty})=2,{paid}+{duty},"")'
             elif key in {"amount", "work_amount"}:
-                cell.value = _charge(letters["hours"]+str(i), letters["rate_with_vat"]+str(i))
+                cell.value = _charge(letters["hours"]+str(i), letters["rate_with_vat"]+str(i),
+                                     source_precision=row.get("source_precision"))
             elif key == "duty_amount":
                 cell.value = _charge(letters["duty_hours"]+str(i), letters["duty_rate_with_vat"]+str(i))
             elif key == "work_date":
                 cell.value = date.fromisoformat(row[key])
                 cell.number_format = "dd.mm.yyyy"
             else:
-                value = row[key]
+                value = row.get(key)
                 _literal(cell, value)
                 if isinstance(value, str):
                     lines = sum(max(1, math.ceil(len(part) / max(1, size - 2))) for part in value.split("\n"))
                     height = max(height, 15 * lines)
-            if key in {"rate_with_vat", "duty_rate_with_vat"} | _AMOUNTS:
+            if key in {"rate_with_vat", "duty_rate_with_vat", "tonne_rate"} | _AMOUNTS:
                 cell.number_format = '#,##0.00'
             elif key in _NUMBERS and key != "trips":
                 cell.number_format = '0.###'

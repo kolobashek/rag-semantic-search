@@ -476,6 +476,26 @@ def test_driver_and_machine_filter_each_other(office,pages):
     assert not page.get_by_role("option",name="Грейдер Г-78",exact=True).is_visible()
 
 
+def test_freight_note_editor_keeps_kg_and_derives_trips(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, _, password = office
+    page, _ = pages
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Новая смена", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    dialog.get_by_text("Транспортные накладные", exact=True).click()
+    add = dialog.get_by_role("button", name="Добавить ТН", exact=True)
+    add.click()
+    dialog.get_by_label("№ ТН", exact=True).fill("584")
+    dialog.get_by_label("Груз, кг", exact=True).fill("35150")
+    add.click()
+    expect(dialog.get_by_label("Рейсы", exact=True)).to_have_value("2")
+    dialog.get_by_role("button", name="Убрать ТН").last.click()
+    expect(dialog.get_by_label("Рейсы", exact=True)).to_have_value("1")
+    expect(dialog.get_by_label("Груз, кг", exact=True)).to_have_value("35150")
+
+
 def test_journal_sort_group_and_approve_many(office, pages):
     from playwright.sync_api import expect
 

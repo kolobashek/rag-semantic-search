@@ -537,6 +537,7 @@ REGISTER_FIELDS = {
     "duty_hours": "Техдежурство, ч", "trips": "Рейсы", "fuel_used": "Расход топлива, л",
     "fuel_filled": "Заправка, л", "rate_with_vat": "Договорный тариф за час с НДС, ₽",
     "duty_rate_with_vat": "Тариф техдежурства за час с НДС, ₽",
+    "tonnes": "Груз, т", "tonne_rate": "Тариф за тонну с НДС, ₽",
 }
 
 
@@ -651,6 +652,9 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
             for label, minutes in r["other_time"].items():
                 extra[label] = extra.get(label, 0) + minutes
         detail = "".join(f"{k}: {v/60:g} ч · " for k,v in extra.items())
+        tonnes = sum(r.get("tonnes", 0) for r in records)
+        if tonnes:
+            detail += f"Груз: {round(tonnes, 3)} т · "
         summary.set_text(f"Смен: {len(records)} · Заказчику: {total / 60:g} ч работы · {detail}"
                          f"Без подтверждения: {sum(r['status'] != 'approved' for r in records)}")
 
@@ -693,7 +697,7 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
         columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
             ("actions", "Действия"), ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
             ("waybill_number", "№ п/л"), ("equipment", "Техника"), ("employee_name", "Сотрудник"),
-            ("hours", "Работа, ч"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
+            ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
         table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
             "flat bordered wrap-cells")
         table.add_slot("body-cell-actions", """
@@ -740,11 +744,17 @@ def _register_editor(store, call, args, document, report):
             inputs = {}
             with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-2 w-full overflow-auto").style("max-height: 56vh"):
                 for key, label in REGISTER_FIELDS.items():
+                    if selected.get("tonnes") is not None:
+                        if key in {"hours", "duty_hours", "rate_with_vat", "duty_rate_with_vat", "trips"}:
+                            continue
+                    elif key in {"tonnes", "tonne_rate"}:
+                        continue
                     value = selected.get(key)
                     field = ui.input(label, value="" if value is None else str(value)).classes("w-full")
                     if key == "work_date":
                         field.props("type=date")
-                    if key in {"hours", "duty_hours", "fuel_used", "fuel_filled", "rate_with_vat", "duty_rate_with_vat"}:
+                    if key in {"hours", "duty_hours", "fuel_used", "fuel_filled", "rate_with_vat", "duty_rate_with_vat",
+                               "tonnes", "tonne_rate"}:
                         field.props("inputmode=decimal")
                     if key in {"shift_number", "trips"}:
                         field.props("inputmode=numeric")
@@ -789,8 +799,12 @@ def _register_editor(store, call, args, document, report):
         comment_button(store.journal, call, report, args[0], "register", args[1:],
                        f"Реестр · {document['month']} · {document['partner']}")
         ui.label(f"{document['organization']} · {document['partner']}")
-        columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left")
-                   for k in ("work_date", "waybill_number", "equipment", "registration_number", "employee_name", "hours", "duty_hours")]
+        fields = ["work_date", "waybill_number", "equipment", "registration_number", "employee_name"]
+        if any(r.get("tonnes") is None for r in rows):
+            fields += ["hours", "duty_hours"]
+        if any(r.get("tonnes") for r in rows):
+            fields += ["tonnes", "tonne_rate"]
+        columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left") for k in fields]
         table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single", pagination=15,
                          on_select=lambda: change.set_enabled(bool(table.selected))).classes("w-full").props("flat bordered wrap-cells")
         if any(r.get("other_time") for r in rows):

@@ -28,6 +28,42 @@ from .work_shifts_pay import shift_work_editor
 logger = logging.getLogger(__name__)
 
 
+def _cargo_editor(notes, trips):
+    fields = []
+    with ui.expansion("Транспортные накладные", icon="local_shipping", value=bool(notes)).classes(
+            "col-span-full w-full") as panel:
+        container = ui.column().classes("w-full gap-2")
+
+        def sync_count():
+            trips.set_enabled(not fields)
+            trips.value = len(fields) or None
+
+        def add(note=None):
+            note = note or {}
+            with container, ui.row().classes("w-full items-center gap-2") as line:
+                num = ui.input("№ ТН", value=note.get("number", "")).props("maxlength=60").classes("w-28")
+                kg = ui.number("Груз, кг", value=note.get("kg"), min=1, step=1).classes("w-28")
+                unloaded = ui.number("Выгрузка, кг", value=note.get("unloaded_kg"), min=1, step=1).classes("w-32")
+                entry = (num, kg, unloaded)
+                fields.append(entry)
+
+                def remove():
+                    fields.remove(entry)
+                    line.delete()
+                    sync_count()
+
+                ui.button(icon="close", on_click=remove).props('flat round aria-label="Убрать ТН"').tooltip("Убрать ТН")
+            sync_count()
+
+        for item in notes:
+            add(item)
+        ui.button("Добавить ТН", icon="add", on_click=lambda: add()).props("flat no-caps")
+
+    def read():
+        return [dict(number=num.value, kg=kg.value, unloaded_kg=unloaded.value) for num, kg, unloaded in fields]
+    return panel, read
+
+
 def render_work_shifts(state: PageState) -> None:
     journal = None
     users = {}
@@ -335,6 +371,8 @@ def render_work_shifts(state: PageState) -> None:
                 repair_row = duration("repair", "Ремонт", row.get("repair_minutes", 0))
                 inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
                                                  min=0, max=9999999, step=1)
+                cargo = json.loads(row.get("cargo_lines", "[]"))
+                cargo_panel, read_cargo = _cargo_editor(cargo, inputs["trip_count"])
                 extra_fields = ui.element("div").classes("col-span-full grid grid-cols-1 sm:grid-cols-2 w-full gap-3")
                 split = ui.label().classes("col-span-full text-sm whitespace-pre-line")
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
@@ -382,6 +420,8 @@ def render_work_shifts(state: PageState) -> None:
                     if not inputs["employee"].value:
                         raise ValueError("Выберите фактического исполнителя")
                     values = {key: field.value for key, field in inputs.items()}
+                    if org.value in managed_orgs:
+                        values["cargo"] = read_cargo()
                     times = read_time()
                     values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
                                   extra_minutes={k: v for k, v in times.items() if v})
@@ -419,6 +459,7 @@ def render_work_shifts(state: PageState) -> None:
                 vehicle = inputs["entry_type"].value == "vehicle"
                 repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
+                cargo_panel.set_visibility(vehicle and org.value in managed_orgs)
                 if not vehicle:
                     for field in clock["repair"]:
                         field.value = 0
@@ -597,6 +638,10 @@ def render_work_shifts(state: PageState) -> None:
                              f"{row['workplace']} · {row['hours']} ч").classes("break-words")
                     if row.get("conflict"):
                         ui.label(f"Пересечения: {row['conflict']}").classes("text-negative")
+                    if row.get("review_required"):
+                        ui.label("Проверить: есть замечания к импорту в комментариях смены").classes("text-warning")
+                    elif row.get("hr_review"):
+                        ui.label("Кадры: нет периода работы у указанного работодателя").classes("text-sm")
             reason = ui.textarea("Причина исправления").classes("w-full").props("maxlength=2000")
             reason.set_visibility(action != "delete" and any(r["status"] == "approved" for r in rows))
 
@@ -718,6 +763,9 @@ def render_work_shifts(state: PageState) -> None:
     async def issue_waybill():
         row = selected()
         if row and journal:
+            table.selected = []
+            table.update()
+            update_actions()
             await show_shift_waybill(journal, call, row, edit, row["organization_id"] in managed_orgs, refresh, error)
 
     async def export():
@@ -806,7 +854,8 @@ def render_work_shifts(state: PageState) -> None:
             ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"), ("partner", "Контрагент"),
             ("waybill_number", "Путевой лист"), ("hours", "Работа, ч"), ("repair", "Ремонт, ч"),
             ("extra_time", "Другие виды, ч:мин"),
-            ("trips", "Рейсы"), ("breaks", "Перерывы"),("conflict","Пересечения"))]
+            ("trips", "Рейсы"), ("tonnes", "Груз, т"), ("unloaded_tonnes", "Выгрузка, т"),
+            ("breaks", "Перерывы"),("conflict","Пересечения"))]
         column_labels = {c["name"]: c["label"] for c in columns}
         sort_controls()
         selected_total = ui.label().classes("text-sm font-medium")
@@ -825,7 +874,13 @@ def render_work_shifts(state: PageState) -> None:
         table.on("ordercolumn", lambda event: sort_column(event.args))
         table.add_slot('body-cell-status_label', '''
             <q-td :props="props"><q-badge :color="props.row.status === 'approved' ? 'positive' : 'negative'"
-            :label="props.row.status_label" /></q-td>''')
+            :label="props.row.status_label" />
+            <q-badge v-if="props.row.review_required" color="amber" text-color="black" label="Проверить">
+              <q-tooltip>Замечания в комментариях смены</q-tooltip>
+            </q-badge>
+            <q-badge v-else-if="props.row.hr_review" outline color="grey" label="Кадры">
+              <q-tooltip>Нет периода работы у указанного работодателя</q-tooltip>
+            </q-badge></q-td>''')
         table.add_slot("body-cell-conflict", """<q-td :props="props"><q-badge v-if="props.row.conflict"
             color="negative" :label="props.row.conflict" /></q-td>""")
         with ui.row().classes("w-full flex-wrap items-center"):

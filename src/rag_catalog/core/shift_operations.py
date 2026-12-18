@@ -97,6 +97,7 @@ NEW_FIELDS = {
     "time_from": "",
     "time_to": "",
     "work_lines": "[]",
+    "cargo_lines": "[]",
     "entry_type": "vehicle",
 }
 
@@ -142,6 +143,30 @@ def number(value, places, maximum, message):
 
 def trips_in_lines(lines):
     return sum(int(Decimal(line["quantity"])) for line in lines if line["unit"] == "trip")
+
+
+def cargo_notes(notes):
+    """Keep weights in integer kg and prices outside operational shift data."""
+    if not isinstance(notes, list) or len(notes) > 100:
+        raise ValueError("Допускается до 100 накладных")
+    seen = set()
+    result = []
+    for note in notes:
+        if not isinstance(note, dict) or not isinstance(note.get("number"), str):
+            raise ValueError("Укажите номер ТН")
+        key = note["number"].strip()
+        if not key or len(key) > 60 or not key.isprintable() or key.casefold() in seen:
+            raise ValueError("Проверьте номера ТН: нужны разные номера до 60 символов")
+        seen.add(key.casefold())
+        line = {"number": key}
+        for field in ("kg", "unloaded_kg"):
+            if field == "unloaded_kg" and note.get(field) is None:
+                continue
+            line[field] = int(number(note.get(field), 0, 9999999, "Укажите вес в целых килограммах"))
+        result.append(line)
+    if len({"unloaded_kg" in line for line in result}) > 1:
+        raise ValueError("Заполните вес выгрузки для всех ТН или оставьте его пустым")
+    return result
 
 
 def shift_times(start, end):

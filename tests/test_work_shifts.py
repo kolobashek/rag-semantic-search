@@ -70,6 +70,26 @@ def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
     assert all(journal.history("admin", r["id"])[-1]["reason"] == "Сверка" for r in rows)
 
 
+def test_imported_cargo_and_review_visibility(journal, payload):
+    data = dict(payload, hours=0, breaks=0, employee="alice", trip_count=2)
+    row = journal.save("dispatcher", data)
+    cargo = '[{"number":"1","kg":34900,"unloaded_kg":35300},{"number":"2","kg":37100,"unloaded_kg":37200}]'
+    with journal._connection() as conn:
+        conn.execute("UPDATE shifts SET cargo_lines=? WHERE id=?", (cargo, row["id"]))
+        conn.execute("""INSERT INTO shift_comments(organization_id,kind,target,author,author_name,created_at,body)
+                     VALUES ('default','shift',?,'import:test','Импорт','2026-10-10','Проверить: ТН')""", (str(row["id"]),))
+    result = listing(journal, "admin", sort_by=("-tonnes", "unloaded_tonnes"))["rows"][0]
+    assert result["review_required"] and result["trips"] == 2 and result["work_minutes"] == 0
+    assert result["tonnes"] == 72 and result["unloaded_tonnes"] == 72.5
+    assert "review_required" not in listing(journal)["rows"][0]
+    export = journal.export_csv("admin", date_from="2026-10-01", date_to="2026-10-31").decode("utf-8-sig")
+    assert "72.5" in export and "Проверить" not in export
+    with pytest.raises(ValueError, match="накладным"):
+        journal.save("dispatcher", dict(data, trip_count=1), shift_id=row["id"], revision=1)
+    edited = journal.save("dispatcher", dict(data, hours=6), shift_id=row["id"], revision=1)
+    assert edited["cargo_lines"] == cargo
+
+
 def test_create_edit_persist_and_history(journal, payload):
     row = journal.save("alice", payload)
     assert row["work_minutes"] == 510

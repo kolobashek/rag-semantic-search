@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import load_workbook
 
-from rag_catalog.core.waybill_registers import WaybillRegisters
+from rag_catalog.core.waybill_registers import WaybillRegisters, register_key
 from rag_catalog.core.work_shifts import WorkShiftJournal
 
 
@@ -36,6 +36,53 @@ def shift(journal, *, day="2026-11-03", approved=True, partner="Заказчик
 
 
 ARGS = ("dispatcher", "north", "2026-11", "Заказчик")
+
+
+def test_original_decimal_hours_are_only_used_for_the_matching_customer_row(app):
+    journal, regs = app
+    sid = shift(journal, hours=650 / 60)
+    original = journal.get("dispatcher", sid)
+    with journal._connection() as conn:
+        conn.execute("INSERT INTO shift_register_sources VALUES (?,?,?,?,?)",
+                     (sid, register_key(original), 1083, 263886, "28578.8538"))
+    row, = regs.open(*ARGS)["rows"]
+    assert row["hours"] == 10.83 and row["rate_with_vat"] == 2638.86
+    assert journal.get("driver", sid)["work_minutes"] == 650
+    assert not {"rate_kopecks", "rate_with_vat", "source_total"} & journal.get("driver", sid).keys()
+    sheet = load_workbook(BytesIO(regs.xlsx(*ARGS))).active
+    assert "ROUND(" not in sheet.cell(6, sheet.max_column).value
+    with journal._connection() as conn:
+        conn.execute("UPDATE shifts SET work_minutes=600,time_lines='[]' WHERE id=?", (sid,))
+    changed, = regs.open(*ARGS)["rows"]
+    assert changed["hours"] == 10 and changed["rate_with_vat"] is None
+
+
+def test_tonnage_register_excludes_driver_trips_time_and_repairs(app):
+    journal, regs = app
+    data = dict(work_date="2026-11-09", employee="driver", organization_id="north", organization="Север",
+                workplace="Склад", equipment="Грузовик", shift_number=1, partner="Заказчик", hours=0,
+                trip_count=2, cargo=[dict(number="123", kg=35150, unloaded_kg=35450),
+                                     dict(number="124", kg=36000, unloaded_kg=36200)])
+    with pytest.raises(PermissionError):
+        journal.save("driver", data)
+    with pytest.raises(ValueError):
+        journal.save("dispatcher", dict(data, cargo=data["cargo"][:1] * 2))
+    row = journal.save("dispatcher", data)
+    assert regs.review(*ARGS)[0]["tonnes"] == 71.15
+    journal.transition("dispatcher", row["id"], 1, "approved")
+    lines = regs.open(*ARGS)["rows"]
+    assert lines[0]["tonnes"] == 71.15 and lines[0]["trips"] is None
+    with pytest.raises(ValueError):
+        regs.save(*ARGS, 0, [dict(lines[0], hours=2)])
+    lines[0]["tonne_rate"] = "367,50"
+    regs.save(*ARGS, 0, lines)
+    sheet = load_workbook(BytesIO(regs.xlsx(*ARGS))).active
+    cols = {cell.value: cell.column_letter for cell in sheet[5]}
+    assert "Рейсы" not in cols and "Отработано, ч" not in cols
+    assert sheet[cols["Груз, т"]+"6"].value == 71.15
+    rate = cols["Тариф за тонну с НДС, руб."]+"6"
+    assert sheet[rate].value == 367.5
+    assert rate in sheet[cols["Стоимость с НДС, руб."]+"6"].value
 
 
 def test_review_shows_unconfirmed_shifts_without_issuing_register(app):

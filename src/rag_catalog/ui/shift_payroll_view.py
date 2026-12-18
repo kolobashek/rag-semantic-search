@@ -82,7 +82,8 @@ async def open_payroll(journal, call, report):
                                     name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
                                     kind="Рейсы", quantity=str(r["trips"]) if r["trips"] else "Не указаны",
                                     status=STATUS_LABELS[r["status"]], price=rub(r["price"]), amount=rub(r["amount"]),
-                                    source=("Личная с " if r["personal"] else "С ") + r["since"]))
+                                    source=(("Личная с " if r["personal"] else "С ") + r["since"])
+                                    if r["price"] else "Нет тарифа за рейс"))
             hourly.rows = sorted(details, key=lambda row: (row["day"], row["name"], row["bill"]))
             hourly.update()
             unpaid = {}
@@ -95,6 +96,9 @@ async def open_payroll(journal, call, report):
                 warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k,v in unpaid.items()))
             if incomplete:
                 warnings.append(f"Смен без числа рейсов: {incomplete}")
+            missing_rate = sum(r["trips"] for r in data["by_trip"] if not r["price"])
+            if missing_rate:
+                warnings.append(f"Рейсов без тарифа: {missing_rate}")
             missing.set_text(" · ".join(warnings + ["включая черновики"]) if warnings else "")
             n = sum(data["days"])
             norm_text.set_text(
@@ -119,7 +123,8 @@ async def open_payroll(journal, call, report):
                     credit=rub(p["credit"]),
                     debit=rub(p["debit"]),
                     voluntary=rub(p["voluntary"]),
-                    estimate="Не указаны рейсы" if p["missing_trips"] else "Нет тарифа" if p["unpriced"] else rub(p["estimate"]),
+                    estimate="Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
+                    else "Нет тарифа" if p["unpriced"] else rub(p["estimate"]),
                     delta=f"{(p['minutes'] - n) / 60:+g}" if data["norm_id"] and p["salary"] else "—",
                     extra=rub(p["extra_cents"]),
                 )

@@ -75,6 +75,27 @@ def test_employee_pay_modes_by_month_repair_overrides_and_legacy_settings(payrol
     assert person()["estimate"] == 3 * 30000 + 8 * 20000
 
 
+def test_freight_pay_is_per_trip_not_per_tonne_or_hour(payroll):
+    j, service, t = payroll
+    dispatch, boss = t["dispatch"], t["cloud"]
+    row = j.save(dispatch, dict(data(), employee="driver", hours=0, trip_count=2, cargo=[
+        dict(number="123", kg=35000), dict(number="124", kg=37000)]))
+    month = (boss, "default", "2026-10")
+    assert service.sheet(*month)["people"]["driver"]["pending_trips"] == 2
+    j.transition(dispatch, row["id"], 1, "approved")
+    missing = service.sheet(*month)
+    assert missing["people"]["driver"]["estimate"] is None
+    assert missing["people"]["driver"]["unpriced_trips"] == 2
+    assert missing["by_trip"][0]["price"] is None
+    for machine, site, day, price in (("", "", "01", 100), ("Truck", "", "01", 150),
+                                       ("Truck", "Site", "06", 250), ("Truck", "Site", "08", 500)):
+        j.add_rate(boss, organization_id="default", work="Рейсы", unit="trip", price=price,
+                   equipment=machine, workplace=site, since="2026-10-" + day)
+    result = service.sheet(*month)
+    assert result["people"]["driver"]["estimate"] == 2 * 25000
+    assert not result["hourly"]
+
+
 def test_trip_tariff_by_machine_beats_automatic_hours_but_not_manual_work_price(payroll):
     j, service, t = payroll
     boss, dispatch = t["cloud"], t["dispatch"]
