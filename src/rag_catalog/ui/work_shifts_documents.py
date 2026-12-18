@@ -1,5 +1,6 @@
 """Excel forms and monthly reconciliation registers in the shift journal."""
 
+import asyncio
 import base64
 import json
 from datetime import date
@@ -9,6 +10,7 @@ from nicegui import run, ui
 
 from rag_catalog.core.waybill_documents import WAYBILL_METRIC_FIELDS, WAYBILL_SHIFT_FIELDS, WaybillDocuments, print_pdf
 from rag_catalog.core.waybill_registers import WaybillRegisters
+from rag_catalog.core.work_shifts import STATUS_LABELS
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -426,13 +428,19 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
 def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requisites, refresh_journal, report):
     manual = {}
     fields = {}
-    busy = False
+    lock = asyncio.Lock()
+
+    def set_busy(active):
+        progress.set_visibility(active)
+        for control in actions:
+            control.set_enabled(not active)
 
     async def edit_record():
-        nonlocal draft, busy
-        if busy:
+        nonlocal draft
+        if lock.locked():
             return
-        busy = True
+        await lock.acquire()
+        set_busy(True)
         try:
             saved = await edit_requisites(draft["shift_revision"])
             if saved is None:
@@ -447,13 +455,14 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
         except Exception as exc:
             report(exc)
         finally:
-            busy = False
+            lock.release()
+            set_busy(False)
 
     async def act(output=None):
-        nonlocal draft, busy
-        if busy:
-            return
-        busy = True
+        nonlocal draft
+        # A download can arrive just after Save, before disabled buttons reach the browser.
+        await lock.acquire()
+        set_busy(True)
         try:
             values = {k: field.value or "" for k, field in manual.items()}
             if output == "preview":
@@ -462,6 +471,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
                 return
             if not draft["revision"] or any(value != draft["values"].get(k, "") for k, value in values.items()):
                 draft = await call(store.save, shift_id, key, values, draft["revision"], draft["shift_revision"])
+                saved_status.set_text(f"Сохранено · версия {draft['revision']}")
                 await refresh_journal()
             if output:
                 workbook = await call(store.export, shift_id, key, draft["revision"], draft["shift_revision"])
@@ -471,25 +481,37 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
         except Exception as exc:
             report(exc)
         finally:
-            busy = False
+            lock.release()
+            set_busy(False)
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl"):
         ui.label(f"{title} · смена №{shift_id}").classes("text-lg font-semibold")
-        ui.button("Изменить данные смены", icon="edit", on_click=edit_record).props("flat")
+        with ui.row().classes("w-full items-center"):
+            actions = [ui.button("Изменить данные смены", icon="edit", on_click=edit_record).props("flat")]
+            saved_status = ui.label(f"Версия {draft['revision']}" if draft["revision"] else "Новый бланк").props("role=status")
+        progress = ui.linear_progress().props("indeterminate")
+        progress.set_visibility(False)
         with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-2 w-full overflow-auto").style("max-height: 52vh"):
             for k, label in labels.items():
                 field = ui.input(label, value=draft["values"].get(k, "")).classes("w-full")
                 fields[k] = field
                 if k in WAYBILL_SHIFT_FIELDS:
                     field.props("readonly")
+                    with field.add_slot("append"):
+                        edit_button = ui.button(icon="edit", on_click=edit_record).props("flat dense round")
+                        edit_button.tooltip("Изменить в карточке смены")
+                        actions.append(edit_button)
                 else:
                     manual[k] = field
+                    field.on_value_change(lambda: saved_status.set_text("Есть несохранённые изменения"))
         with ui.row():
-            ui.button("Сохранить", icon="save", on_click=lambda: act())
-            ui.button("Предпросмотр", icon="visibility", on_click=lambda: act("preview")).props("flat")
-            ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat")
-            ui.button("Сохранить и распечатать", icon="print", on_click=lambda: act("print")).props("flat")
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
+            actions.extend([
+                ui.button("Сохранить", icon="save", on_click=lambda: act()),
+                ui.button("Предпросмотр", icon="visibility", on_click=lambda: act("preview")).props("flat"),
+                ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat"),
+                ui.button("Сохранить и распечатать", icon="print", on_click=lambda: act("print")).props("flat"),
+                ui.button("Закрыть", on_click=dialog.close).props("flat"),
+            ])
     dialog.open()
 
 
@@ -503,29 +525,53 @@ REGISTER_FIELDS = {
 }
 
 
-async def show_waybill_registers(journal, call, managed_orgs, report):
+async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift, refresh_journal, initial_month):
     try:
         store = await run.io_bound(WaybillRegisters, journal)
     except Exception as exc:
         report(exc)
         return
 
+    overview = {}
+
+    def update_actions():
+        info = overview.get(partner.value)
+        button.set_enabled(bool(info and info["ready"]))
+        review_button.set_enabled(bool(info and (info["approved"] or info["pending"])))
+        if info:
+            status.set_text(f'Подтверждено: {info["approved"]} · Без подтверждения: {info["pending"]}'
+                            + (" · В итоговый реестр входят только подтверждённые смены." if info["pending"] else ""))
+        elif overview:
+            status.set_text("Выберите контрагента.")
+
     async def refresh():
+        nonlocal overview
         scope, period = organization.value, month.value
+        previous = partner.value
+        overview = {}
         partner.set_options([], value=None)
+        partner.disable()
+        update_actions()
         month_book.disable()
-        status.set_text("")
+        status.set_text("Выберите организацию и месяц.")
         if not scope or not period:
             return
+        status.set_text("Загрузка смен…")
         try:
-            options = await call(store.partners, scope, period)
+            result = await call(store.overview, scope, period)
             if (scope, period) != (organization.value, month.value):
                 return
-            partner.set_options(options, value=options[0] if len(options) == 1 else None)
-            month_book.set_enabled(bool(options))
+            overview = result
+            options = list(result)
+            selected = previous if previous in options else options[0] if len(options) == 1 else None
+            partner.set_options(options, value=selected)
+            partner.set_enabled(bool(options))
+            month_book.set_enabled(any(info["ready"] for info in overview.values()))
+            update_actions()
             if not options:
-                status.set_text("За этот месяц нет реестров и подтверждённых смен с контрагентом.")
+                status.set_text("За этот месяц нет реестров или смен с контрагентом и рабочими часами техники.")
         except Exception as exc:
+            status.set_text("Не удалось загрузить список смен.")
             report(exc)
 
     async def download_month():
@@ -546,22 +592,99 @@ async def show_waybill_registers(journal, call, managed_orgs, report):
         except Exception as exc:
             report(exc)
 
+    async def review():
+        args = (organization.value, month.value, partner.value)
+        if all(args):
+            await _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh, report)
+
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
         ui.label("Реестры путевых листов").classes("text-lg font-semibold")
         organization = _organization_selector(managed_orgs)
-        month = ui.input("Месяц", value=date.today().strftime("%Y-%m")).props("type=month")
+        organization.set_visibility(len(managed_orgs) > 1)
+        month = ui.input("Месяц", value=initial_month or date.today().strftime("%Y-%m")).props("type=month")
         partner = ui.select([], label="Контрагент", with_input=True).classes("w-full")
         status = ui.label().props("role=status")
         with ui.row():
+            review_button = ui.button("Проверить смены", icon="fact_check", on_click=review)
             button = ui.button("Открыть реестр", on_click=open_register)
-            button.bind_enabled_from(partner, "value", backward=bool)
             month_book = ui.button("Книга реестров за месяц", icon="library_books",
                                    on_click=download_month).props("flat").tooltip("Книга по всем контрагентам организации")
             ui.button("Закрыть", on_click=dialog.close).props("flat")
         organization.on_value_change(refresh)
         month.on_value_change(refresh)
+        partner.on_value_change(update_actions)
     dialog.open()
     await refresh()
+
+
+async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh_options, report):
+    async def reload_rows():
+        records = await call(store.review, *args)
+        table.rows = [dict(r, hours=round(r["work_minutes"] / 60, 2), status_label=STATUS_LABELS[r["status"]])
+                      for r in records]
+        total = sum(r["work_minutes"] for r in records)
+        summary.set_text(f"Смен: {len(records)} · Заказчику: {total / 60:g} ч · "
+                         f"Без подтверждения: {sum(r['status'] != 'approved' for r in records)}")
+
+    async def updated():
+        await refresh_journal()
+        await reload_rows()
+        await refresh_options()
+
+    async def open_row(event):
+        row = next((r for r in table.rows if r["id"] == event.args), None)
+        if not row:
+            return
+        try:
+            shift = await call(journal.get, row["id"])
+            if shift["revision"] != row["revision"] or shift["organization_id"] != args[0]:
+                await reload_rows()
+                raise ValueError("Смена изменилась. Выберите строку заново.")
+            await show_shift_waybill(journal, call, shift, edit_from_review, True, updated, report)
+        except Exception as exc:
+            report(exc)
+
+    async def edit_from_review(**kwargs):
+        saved = await edit_shift(**kwargs)
+        if saved:
+            await reload_rows()
+            await refresh_options()
+        return saved
+
+    async def edit_row(event):
+        row = next((r for r in table.rows if r["id"] == event.args), None)
+        if row:
+            try:
+                await edit_from_review(shift_id=row["id"], expected_revision=row["revision"])
+            except Exception as exc:
+                report(exc)
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl"):
+        ui.label(f"Предварительный реестр · {args[1]} · {args[2]}").classes("text-lg font-semibold")
+        summary = ui.label("Загрузка смен…").props("role=status")
+        columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
+            ("actions", "Действия"), ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
+            ("waybill_number", "№ п/л"), ("equipment", "Техника"), ("employee_name", "Сотрудник"),
+            ("hours", "Работа, ч"), ("organization", "Исполнитель"))]
+        table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
+            "flat bordered wrap-cells")
+        table.add_slot("body-cell-actions", """
+            <q-td :props="props"><div class="row no-wrap">
+              <q-btn flat dense round color="primary" icon="description" aria-label="Открыть путевой лист"
+                @click="$parent.$emit('waybill', props.row.id)"><q-tooltip>Открыть путевой лист</q-tooltip></q-btn>
+              <q-btn flat dense round color="primary" icon="edit" aria-label="Изменить смену"
+                @click="$parent.$emit('editshift', props.row.id)"><q-tooltip>Изменить смену</q-tooltip></q-btn>
+            </div></q-td>""")
+        table.on("waybill", open_row)
+        table.on("editshift", edit_row)
+        ui.button("Закрыть", on_click=dialog.close).props("flat")
+    dialog.on("hide", dialog.delete)
+    dialog.open()
+    try:
+        await reload_rows()
+    except Exception as exc:
+        dialog.close()
+        report(exc)
 
 
 def _register_editor(store, call, args, document, report):

@@ -32,8 +32,9 @@ def _dates(month):
     return first, first.replace(day=calendar.monthrange(first.year, first.month)[1])
 
 
-_ELIGIBLE = """organization_id=? AND work_date BETWEEN ? AND ?
-               AND deleted=0 AND status='approved' AND entry_type='vehicle' AND work_minutes>0"""
+_VEHICLES = """organization_id=? AND work_date BETWEEN ? AND ?
+               AND deleted=0 AND entry_type='vehicle' AND work_minutes>0"""
+_ELIGIBLE = _VEHICLES + " AND status='approved'"
 
 _TEXT = {"waybill_number": 200, "equipment": 200, "registration_number": 32, "workplace": 200,
          "employee_name": 200, "work": 32767}
@@ -123,6 +124,32 @@ class WaybillRegisters:
         self._authorize(token, organization_id)
         with self.journal._connection() as conn:
             return self._partners(conn, organization_id, month)
+
+    def overview(self, token, organization_id, month):
+        """Include unfinished shifts for review only, never for a customer workbook."""
+        self._authorize(token, organization_id)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN")
+            result = {name: dict(ready=True, approved=0, pending=0)
+                      for name in self._partners(conn, organization_id, month)}
+            for name, approved, pending in conn.execute(f"""
+                    SELECT partner, sum(status='approved'), sum(status<>'approved')
+                    FROM shifts WHERE {_VEHICLES} AND partner<>'' GROUP BY partner""",
+                    (organization_id, *(day.isoformat() for day in _dates(month)))):
+                result.setdefault(name, dict(ready=False)).update(approved=approved, pending=pending)
+            return {key: result[key] for key in sorted(result, key=str.casefold)}
+
+    def review(self, token, organization_id, month, partner):
+        self._authorize(token, organization_id)
+        if not isinstance(partner, str) or not partner.strip():
+            raise ValueError("Выберите контрагента.")
+        with self.journal._connection() as conn:
+            return [dict(row) for row in conn.execute(f"""
+                SELECT id, revision, work_date, shift_number, waybill_number, equipment, employee_name,
+                       work_minutes, status, organization
+                FROM shifts WHERE {_VEHICLES} AND partner=?
+                ORDER BY work_date, shift_number, id""",
+                (organization_id, *(day.isoformat() for day in _dates(month)), partner))]
 
     @staticmethod
     def _partners(conn, org, month):

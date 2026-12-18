@@ -163,6 +163,57 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
     assert any(cell.value == "ПЛ-75/1" for row in book["Заказчик 75"] for cell in row)
 
 
+def test_review_draft_month_edit_and_reopen_waybill(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    store = WaybillDocuments(journal)
+    key = store.create_template(token, "north", "Рейсовый", ["waybill_number", "hours"], ["Маршрут"])
+    shift = journal.save(token, dict(organization_id="north", organization=ORG, employee=ADMIN,
+        work_date="2025-11-19", shift_number=1, equipment="Т25", workplace="Карьер",
+        partner="Заказчик 38", waybill_number="ПЛ-38", hours=3, repair_hours=8))
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
+    select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
+    select.get_by_label("Месяц", exact=True).fill("2025-11")
+    expect(select.get_by_label("Контрагент", exact=True)).to_have_value("Заказчик 38")
+    expect(select.get_by_role("button", name="Открыть реестр")).to_be_disabled()
+    expect(select.get_by_role("button", name="Книга реестров за месяц")).to_be_disabled()
+    select.get_by_role("button", name="Проверить смены").click()
+    preview = page.get_by_role("dialog").filter(has_text="Предварительный реестр")
+    expect(preview.get_by_text("Черновик", exact=True)).to_be_visible()
+    expect(preview.get_by_text("Заказчику: 3 ч", exact=False)).to_be_visible()
+    preview.get_by_role("button", name="Открыть путевой лист").click()
+    choice = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Открыть бланк"))
+    choice.get_by_label("Бланк", exact=True).click()
+    page.get_by_role("option", name="Рейсовый", exact=True).click()
+    choice.get_by_role("button", name="Открыть бланк").click()
+    editor = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Изменить данные смены"))
+    editor.get_by_label("Маршрут", exact=True).fill("Карьер 38")
+    editor.get_by_role("button", name="Изменить данные смены").click()
+    form = page.get_by_role("dialog").filter(has=page.get_by_text(f"Смена №{shift['id']}", exact=True))
+    form.get_by_label("Номер путевого листа", exact=True).fill("ПЛ-38а")
+    form.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(editor.get_by_label("Номер путевого листа", exact=True)).to_have_value("ПЛ-38а")
+    expect(editor.get_by_label("Маршрут", exact=True)).to_have_value("Карьер 38")
+    editor.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(page.get_by_text("Путевой лист сохранён", exact=True)).to_be_visible()
+    editor.get_by_role("button", name="Закрыть").click()
+    choice.get_by_role("button", name="Открыть бланк").click()
+    expect(editor.get_by_label("Маршрут", exact=True)).to_have_value("Карьер 38")
+    editor.get_by_label("Маршрут", exact=True).fill("Карьер 39")
+    editor.get_by_role("button", name="Сохранить", exact=True).click()
+    with page.expect_download() as downloaded:
+        editor.get_by_role("button", name="Скачать Excel").click()
+    expect(editor.get_by_text("Сохранено · версия 2", exact=True)).to_be_visible()
+    assert "Карьер 39" in {cell.value for row in downloaded_book(downloaded).active for cell in row}
+    assert store.draft(token, shift["id"], key)["revision"] == 2
+    assert journal.get(token, shift["id"])["status"] == "draft"
+
+
 def test_edit_shift_from_waybill_keeps_manual_input_and_uses_employee_and_partner_lists(office, pages):
     from playwright.sync_api import expect
 

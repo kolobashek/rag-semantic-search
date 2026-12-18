@@ -620,7 +620,8 @@ def render_work_shifts(state: PageState) -> None:
                 export_button.disable()
                 if admin:
                     registers_button = ui.button("Реестры путевых листов", icon="summarize",
-                                                 on_click=lambda: show_waybill_registers(journal, call, managed_orgs, error))
+                                                 on_click=lambda: show_waybill_registers(
+                                                     journal, call, managed_orgs, error, edit, refresh, (start.value or "")[:7]))
                     registers_button.disable()
                     manage_button = ui.button("Управление", icon="manage_accounts", on_click=lambda: show_shift_administration(state, journal))
                     sheet_button = ui.button("Табель",icon="calendar_month", on_click=lambda: show_month_sheet(journal,call,error))

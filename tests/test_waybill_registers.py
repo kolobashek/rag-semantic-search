@@ -38,6 +38,32 @@ def shift(journal, *, day="2026-11-03", approved=True, partner="Заказчик
 ARGS = ("dispatcher", "north", "2026-11", "Заказчик")
 
 
+def test_review_shows_unconfirmed_shifts_without_issuing_register(app):
+    journal, registers = app
+    sid = shift(journal, approved=False, hours=3, repair_hours=8)
+    journal.transition("dispatcher", sid, journal.get("dispatcher", sid)["revision"], "draft")
+    shift(journal, approved=False, org="south")
+    shift(journal, day="2026-11-05", approved=False, hours=0, repair_hours=2)
+    shift(journal, day="2026-12-01", approved=False)
+    assert registers.overview(*ARGS[:3]) == {"Заказчик": dict(ready=False, pending=1, approved=0)}
+    row, = registers.review(*ARGS)
+    assert (row["id"], row["status"], row["work_minutes"]) == (sid, "draft", 180)
+    assert "work_lines" not in row and "repair_minutes" not in row
+    for token in ("driver", "south-dispatcher"):
+        with pytest.raises(PermissionError):
+            registers.review(token, *ARGS[1:])
+        with pytest.raises(PermissionError):
+            registers.overview(token, *ARGS[1:3])
+    with pytest.raises(ValueError):
+        registers.month_book(*ARGS[:3])
+    with pytest.raises(ValueError):
+        registers.open(*ARGS)
+    shift(journal, day="2026-11-04")
+    assert registers.overview(*ARGS[:3])["Заказчик"] == dict(ready=True, pending=1, approved=1)
+    assert len(registers.review(*ARGS)) == 2
+    assert len(registers.open(*ARGS)["rows"]) == 1
+
+
 def test_internal_repair_is_not_billed_or_described_to_customer(app):
     journal, registers = app
     shift(journal, day="2026-11-19", hours=3, repair_hours=8, comment="ремонт 8ч")
