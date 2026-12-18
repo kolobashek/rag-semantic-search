@@ -473,3 +473,38 @@ def test_driver_and_machine_filter_each_other(office,pages):
     form.get_by_label("Техника / госномер",exact=True).click()
     page.get_by_role("option",name="Легковой Б-78",exact=True).wait_for()
     assert not page.get_by_role("option",name="Грейдер Г-78",exact=True).is_visible()
+
+
+def test_search_employee_in_journal_by_partial_name(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for i, name in enumerate(("Шумилов Андрей Петрович", "Шумилов Виктор Семёнович")):
+        key = journal.save_employee(token, organization_id="north", create=True, offline=True, display_name=name)
+        journal.save(token, dict(organization_id="north", organization=ORG, work_date=date.today().isoformat(),
+                                 shift_number=1, employee=key, equipment="Тест", workplace="Объект",
+                                 hours=3, waybill_number=f"LOOKUP-{i}"))
+    sign_in(page, url, ADMIN, password)
+    rows = page.get_by_role("row").filter(has_text="LOOKUP-")
+    expect(rows).to_have_count(2)
+    search = page.get_by_label("Сотрудник", exact=True)
+    search.fill("шУмиЛ")
+    options = page.get_by_role("option").filter(has_text="Шумилов")
+    expect(options).to_have_count(2)
+    expect(options.first).to_contain_text("Андрей")
+    search.fill("викт")
+    expect(options).to_have_count(1)
+    options.first.click()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("LOOKUP-1")
+    search.fill("петров")
+    page.get_by_role("option").filter(has_text="Шумилов Андрей").click()
+    expect(rows).to_contain_text("LOOKUP-0")
+    search.fill("несуществующий")
+    expect(page.get_by_text("Сотрудник не найден", exact=True)).to_be_visible()
+    search.press("Escape")
+    search.locator("xpath=ancestor::label").locator(".q-field__focusable-action").click()
+    expect(rows).to_have_count(2)

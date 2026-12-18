@@ -76,6 +76,10 @@ def render_work_shifts(state: PageState) -> None:
         return dict(date_from=start.value or "", date_to=end.value or "",
                     employee=employee_filter.value or "", status=status_filter.value or "")
 
+    def update_employee_options():
+        ordered = sorted(users.items(), key=lambda item: item[1].casefold().replace("ё", "е"))
+        employee_filter.set_options({"": "Все сотрудники", **dict(ordered)})
+
     async def refresh(reset=False):
         nonlocal offset, total, busy
         if journal is None or busy:
@@ -85,11 +89,17 @@ def render_work_shifts(state: PageState) -> None:
         if reset:
             offset = 0
         try:
-            result = await call(journal.list, **filters(), offset=offset)
-            total = result["count"]
-            if offset and offset >= total:
+            while True:
+                requested = filters()
+                result = await call(journal.list, **requested, offset=offset)
+                # Discard stale rows if another employee was selected during the read.
+                if requested["employee"] != (employee_filter.value or ""):
+                    offset = 0
+                    continue
+                total = result["count"]
+                if not offset or offset < total:
+                    break
                 offset = max(0, ((total - 1) // 50) * 50)
-                result = await call(journal.list, **filters(), offset=offset)
             table.rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
                                repair=round(row["repair_minutes"] / 60, 2) or "",
                                breaks=round(row["break_minutes"] / 60, 2),
@@ -189,7 +199,7 @@ def render_work_shifts(state: PageState) -> None:
                                 if org.value == saved_org:
                                     category.value = None
                                     users.update(people)
-                                    employee_filter.set_options({"": "Все сотрудники", **users})
+                                    update_employee_options()
                                     await refresh_people(select=value)
                             else:
                                 refs = await call(journal.references)
@@ -701,7 +711,13 @@ def render_work_shifts(state: PageState) -> None:
         with ui.row().classes("w-full items-end gap-3"):
             start = ui.input("С", value=date.today().replace(day=1).isoformat()).props("type=date")
             end = ui.input("По", value=date.today().isoformat()).props("type=date")
-            employee_filter = ui.select({"": "Все сотрудники"}, value="", label="Сотрудник").classes("w-60")
+            employee_filter = ui.select(
+                {}, label="Сотрудник", with_input=True, clearable=True, on_change=lambda: refresh(True),
+            ).props('stack-label placeholder="Все сотрудники" behavior=menu').classes("w-80 max-w-full")
+            with employee_filter.add_slot("prepend"):
+                ui.icon("search").tooltip("Поиск по фамилии, имени или отчеству")
+            with employee_filter.add_slot("no-option"):
+                ui.label("Сотрудник не найден").classes("px-4 py-2 text-sm")
             employee_filter.set_visibility(admin)
             status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус").classes("w-48")
             ui.button(icon="refresh", on_click=lambda: refresh(True)).props('flat aria-label="Применить фильтры"').tooltip("Применить фильтры")
@@ -755,7 +771,7 @@ def render_work_shifts(state: PageState) -> None:
                 registers_button.set_enabled(bool(managed_orgs))
                 manage_button.set_enabled(bool(managed_orgs))
                 sheet_button.set_enabled(bool(managed_orgs))
-            employee_filter.set_options({"": "Все сотрудники", **users})
+            update_employee_options()
             new_button.enable()
             await refresh()
         except Exception as exc:
