@@ -1,5 +1,6 @@
 """Check the shift editor against the organization permissions used by the journal."""
 
+import re
 from datetime import date
 from pathlib import Path
 
@@ -473,6 +474,47 @@ def test_driver_and_machine_filter_each_other(office,pages):
     form.get_by_label("Техника / госномер",exact=True).click()
     page.get_by_role("option",name="Легковой Б-78",exact=True).wait_for()
     assert not page.get_by_role("option",name="Грейдер Г-78",exact=True).is_visible()
+
+
+def test_journal_sort_group_and_approve_many(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    keys = [journal.save_employee(token, organization_id="north", create=True, offline=True, display_name=name)
+            for name in ("Яшин Иван", "Абрамов Пётр")]
+    for i, (driver, place) in enumerate([(0, "Участок 2"), (1, "Участок 2"), (1, "Участок 10")]):
+        journal.save(token, dict(organization_id="north", organization=ORG, work_date=date.today().isoformat(),
+                     shift_number=1, employee=keys[driver], equipment=f"Тест-{i}", workplace=place,
+                     hours=i + 1, repair_hours=1, waybill_number=f"BULK-{i}"))
+    sign_in(page, url, ADMIN, password)
+    rows = page.get_by_role("row").filter(has_text="BULK-")
+    expect(rows).to_have_count(3)
+    for key in ("Объект", "Сотрудник"):
+        page.get_by_role("button", name="Сортировать: " + key, exact=True).click()
+        expect(page.get_by_role("button", name="Убрать сортировку: " + key, exact=True)).to_be_visible()
+    expect(rows).to_have_text([re.compile(f"BULK-{i}") for i in (1, 0, 2)])
+    page.get_by_role("button", name="Сортировать: Сотрудник", exact=True).click()
+    expect(rows.first).to_contain_text("BULK-0")
+    page.get_by_label("Фильтр по объекту", exact=True).fill("Участок 2")
+    page.get_by_role("option", name="Участок 2", exact=True).click()
+    expect(rows).to_have_count(2)
+    page.get_by_text("Часы по объектам и сотрудникам", exact=True).click()
+    expect(page.get_by_role("row").filter(has_text="Участок 2")).to_have_count(4)
+    for i in (0, 1):
+        rows.nth(i).get_by_role("checkbox").click()
+    expect(page.get_by_text("Выбрано: 2 · Работа: 3 ч · Ремонт: 2 ч", exact=True)).to_be_visible()
+    for name in ("Удалить смену", "Изменить смену", "Оформить путевой лист"):
+        expect(page.get_by_role("button", name=name, exact=True)).to_be_disabled()
+    page.get_by_role("button", name="Подтвердить", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("Подтвердить выбранные смены? (2)")
+    dialog.get_by_role("button", name="Подтвердить", exact=True).click()
+    expect(rows.filter(has_text="Подтверждено")).to_have_count(2)
+    page.get_by_role("button", name="Сбросить сортировку", exact=True).click()
+    expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
 
 
 def test_search_employee_in_journal_by_partial_name(office, pages):

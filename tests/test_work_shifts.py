@@ -26,6 +26,50 @@ def listing(journal, token="alice", **kwargs):
     return journal.list(token, date_from="2026-10-01", date_to="2026-10-31", **kwargs)
 
 
+def test_journal_global_multi_sort_filter_and_totals(journal, payload):
+    for driver, place, bill, hours in [
+        ("alice", "Яма", "11", 2), ("alice", "Ёлка", "10", 4),
+        ("bob", "Ёлка", "1", 1), ("alice", "Ёлка", "2", 12),
+    ]:
+        journal.save("dispatcher", dict(payload, employee=driver, equipment="Т-" + bill,
+                     workplace=place, waybill_number=bill, hours=hours, repair_hours=1))
+    order = ("workplace", "-employee_name", "waybill_number")
+    pages = [listing(journal, "admin", offset=i, limit=2, sort_by=order) for i in (0, 2)]
+    assert [r["waybill_number"] for p in pages for r in p["rows"]] == ["1", "2", "10", "11"]
+    result = listing(journal, "dispatcher", breakdown=True, workplace="Ёлка", limit=1)
+    assert result["count"] == 3 and result["workplaces"] == ["Ёлка", "Яма"]
+    assert [(r["employee"], r["count"], r["work_minutes"], r["repair_minutes"])
+            for r in result["groups"]] == [("alice", 2, 960, 120), ("bob", 1, 60, 60)]
+    assert listing(journal, "bob", breakdown=True)["workplaces"] == ["Ёлка"]
+    for key in ("work_date", "status_label", "shift_number", "organization", "equipment", "partner",
+                "hours", "repair", "breaks", "extra_time", "trips", "conflict"):
+        assert len(listing(journal, "admin", sort_by=("-" + key,))["rows"]) == 4
+    csv = journal.export_csv("dispatcher", date_from="2026-10-01", date_to="2026-10-31",
+                             workplace="Ёлка", employee="alice", sort_by=("-hours",)).decode("utf-8-sig")
+    assert "Яма" not in csv and csv.index("Т-2") < csv.index("Т-10")
+    for bad in [("work_date", "-work_date"), ("id DESC",), ("-salary",)]:
+        with pytest.raises(ValueError):
+            listing(journal, "admin", sort_by=bad)
+
+
+def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
+    rows = [journal.save("admin", dict(payload, employee=name)) for name in ("alice", "bob")]
+    first, second = versions = [(row["id"], 1) for row in rows]
+    with pytest.raises(PermissionError):
+        journal.transition_many("alice", versions, "approved")
+    for invalid in [[], [first, first], [first, (second[0], 2)], [(i, 1) for i in range(51)]]:
+        with pytest.raises(ValueError):
+            journal.transition_many("dispatcher", invalid, "approved")
+    assert all(len(journal.history("admin", r["id"])) == 1 for r in rows)
+    approved = journal.transition_many("dispatcher", versions, "approved")
+    assert all(r["status"] == "approved" and r["revision"] == 2 for r in approved)
+    reopen = [(r["id"], 2) for r in approved]
+    with pytest.raises(ValueError):
+        journal.transition_many("dispatcher", reopen, "draft")
+    journal.transition_many("dispatcher", reopen, "draft", "Сверка")
+    assert all(journal.history("admin", r["id"])[-1]["reason"] == "Сверка" for r in rows)
+
+
 def test_create_edit_persist_and_history(journal, payload):
     row = journal.save("alice", payload)
     assert row["work_minutes"] == 510

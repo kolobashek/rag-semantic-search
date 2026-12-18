@@ -6,6 +6,7 @@ import calendar
 import csv
 import io
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -26,6 +27,48 @@ TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_num
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
                 "work_minutes", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
+
+_SORT_SQL = {
+    "work_date": "work_date", "shift_number": "shift_number",
+    "status_label": "CASE status WHEN 'submitted' THEN 1 WHEN 'approved' THEN 2 ELSE 3 END",
+    **{field: f"{field} COLLATE journal_text" for field in
+       ("employee_name", "organization", "equipment", "workplace", "partner", "waybill_number")},
+    "hours": "work_minutes", "repair": "repair_minutes", "breaks": "break_minutes",
+    "extra_time": """(SELECT coalesce(sum(json_extract(value,'$.minutes')),0) FROM json_each(time_lines)
+                      WHERE json_extract(value,'$.code') NOT IN ('work','repair'))""",
+    "trips": """coalesce(nullif(trip_count,0), (SELECT sum(CAST(json_extract(value,'$.quantity') AS INTEGER))
+                 FROM json_each(work_lines) WHERE json_extract(value,'$.unit')='trip'),0)""",
+    "conflict": "journal_conflict(id)",
+}
+
+
+def _journal_order(conn, sort_by, where, params, scope, scope_params):
+    # Build ORDER BY from fixed expressions only. Apply it before LIMIT, including derived columns.
+    seen = set()
+    order = []
+    for spec in sort_by:
+        key = spec.removeprefix("-") if isinstance(spec, str) else None
+        if key not in _SORT_SQL or key in seen:
+            raise ValueError("Некорректная сортировка журнала")
+        seen.add(key)
+        order.append(_SORT_SQL[key] + (" DESC" if spec.startswith("-") else " ASC"))
+    if "conflict" in seen:
+        matches = [dict(r) for r in conn.execute(
+            f"""SELECT id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
+            equipment,assigned_equipment,registration_number,assigned_registration_number FROM shifts WHERE {where}""",
+            params)]
+        ops.conflicts(conn, matches, scope, scope_params)
+        warnings = {r["id"]: r["conflict"] for r in matches}
+        conn.create_function("journal_conflict", 1, warnings.get)
+    return ", ".join([*order, "work_date DESC", "shift_number", "id DESC"])
+
+
+def _journal_text(left, right):
+    def key(value):
+        return tuple(int(part) if i % 2 else part for i, part in
+                     enumerate(re.split(r"([0-9]+)", value.casefold().replace("ё", "е"))))
+    a, b = key(left), key(right)
+    return (a > b) - (a < b)
 
 
 def _journal_row(row):
@@ -623,30 +666,41 @@ class WorkShiftJournal:
             raise ValueError("Для сотрудника, даты, номера смены и техники уже существует запись") from None
 
     def transition(self, token: str, shift_id: int, revision: int, status: str, reason: str = "") -> dict:
+        return self.transition_many(token, [(shift_id, revision)], status, reason)[0]
+
+    def transition_many(self, token: str, selections: list[tuple[int, int]], status: str, reason: str = "") -> list[dict]:
+        """A page of selected shifts is one decision, including its audit trail."""
         user = self._user(token)
-        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        if not 1 <= len(selections) <= 50 or len({key for key, _ in selections}) != len(selections):
+            raise ValueError("Выберите от 1 до 50 разных смен")
+        if any(type(rev) is not int or rev < 1 for _, rev in selections):
             raise ValueError("Не указана версия смены")
+        reason = str(reason).strip()
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = self._row(conn, user, shift_id, revision)
-            edge = (row["status"], status)
-            allowed = set()
-            if _manager(user, row["organization_id"]):
-                allowed = {(before, after) for before in STATUS_LABELS for after in STATUS_LABELS if before != after}
-            if edge not in allowed:
-                raise PermissionError("Этот переход статуса недоступен")
-            if status=="approved" and row["entry_type"]=="vehicle":
-                self._check_assignment(conn,row["organization_id"],row["employee"],row["equipment_key"],row["work_date"],False)
-            if status in {"submitted", "approved"} and not shift_time.lines(row):
-                raise ValueError("Перед отправкой на проверку укажите отработанные часы")
-            reason = str(reason).strip()
-            if len(reason) > 2000 or (row["status"] == "approved" and not reason):
-                raise ValueError("Укажите причину исправления (до 2000 символов)")
-            conn.execute(
-                "UPDATE shifts SET status=?, revision=revision+1, updated_at=? WHERE id=?",
-                (status, datetime.now(timezone.utc).isoformat(), shift_id),
-            )
-            return self._event(conn, shift_id, user, status, reason)
+            results = []
+            for shift_id, revision in selections:
+                try:
+                    row = self._row(conn, user, shift_id, revision)
+                    if not _manager(user, row["organization_id"]) or status not in STATUS_LABELS or row["status"] == status:
+                        raise PermissionError("Этот переход статуса недоступен")
+                    if status == "approved" and row["entry_type"] == "vehicle":
+                        self._check_assignment(conn, row["organization_id"], row["employee"], row["equipment_key"],
+                                               row["work_date"], False)
+                    if status in {"submitted", "approved"} and not shift_time.lines(row):
+                        raise ValueError("Перед отправкой на проверку укажите отработанные часы")
+                    if len(reason) > 2000 or (row["status"] == "approved" and not reason):
+                        raise ValueError("Укажите причину исправления (до 2000 символов)")
+                except ValueError as exc:
+                    if len(selections) == 1:
+                        raise
+                    raise ValueError(f"Смена №{shift_id}: {exc}. Статусы не изменены.") from exc
+                conn.execute(
+                    "UPDATE shifts SET status=?, revision=revision+1, updated_at=? WHERE id=?",
+                    (status, datetime.now(timezone.utc).isoformat(), shift_id),
+                )
+                results.append(self._event(conn, shift_id, user, status, reason))
+            return results
 
     def delete(self, token: str, shift_id: int, revision: int) -> None:
         user = self._user(token)
@@ -976,6 +1030,7 @@ class WorkShiftJournal:
         return name
 
     def list(self, token: str, *, date_from: str, date_to: str, employee: str = "", status: str = "",
+             workplace: str | None = None, sort_by: tuple[str, ...] = (), breakdown: bool = False,
              offset: int = 0, limit: int = 50) -> dict:
         user = self._user(token)
         _day(date_from)
@@ -995,16 +1050,32 @@ class WorkShiftJournal:
         if status:
             conditions.append("status=?")
             params.append(status)
-        where = " AND ".join(conditions)
         with self._connection() as conn:
             conn.execute("BEGIN")
+            conn.create_collation("journal_text", _journal_text)
+            where = " AND ".join(conditions)
+            if breakdown:
+                options = [r[0] for r in conn.execute(
+                    f"SELECT DISTINCT workplace FROM shifts WHERE {where} ORDER BY workplace COLLATE journal_text", params)]
+            if workplace is not None:
+                where += " AND workplace=?"
+                params.append(workplace)
+            order = _journal_order(conn, sort_by, where, params, scope, scope_params)
             summary = dict(conn.execute(
                 f"SELECT count(*) AS count, coalesce(sum(work_minutes),0) AS work_minutes, "
                 f"coalesce(sum(repair_minutes),0) AS repair_minutes, "
                 f"coalesce(sum(break_minutes),0) AS break_minutes FROM shifts WHERE {where}", params,
             ).fetchone())
+            if breakdown:
+                summary["workplaces"] = options
+                summary["groups"] = [dict(row) for row in conn.execute(
+                    f"""SELECT workplace, employee, max(employee_name) AS employee_name, count(*) AS count,
+                        sum(work_minutes) AS work_minutes, sum(repair_minutes) AS repair_minutes,
+                        sum(break_minutes) AS break_minutes FROM shifts WHERE {where}
+                        GROUP BY workplace, employee
+                        ORDER BY workplace COLLATE journal_text, employee_name COLLATE journal_text, employee""", params)]
             summary["rows"] = [_journal_row(row) for row in conn.execute(
-                f"SELECT * FROM shifts WHERE {where} ORDER BY work_date DESC,shift_number,id DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM shifts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )]
             ops.conflicts(conn, summary["rows"], scope, scope_params)

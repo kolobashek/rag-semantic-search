@@ -37,21 +37,32 @@ def render_work_shifts(state: PageState) -> None:
     action_buttons = {}
     admin = can_manage_shifts(state.current_user)
     managed_orgs = {}
+    sort_by = []
+
+    def selection():
+        ids = {row["id"] for row in table.selected}
+        return [row for row in table.rows if row["id"] in ids]
 
     def update_actions():
-        row = table.selected[0] if table.selected else {}
+        rows = selection()
+        row = rows[0] if len(rows) == 1 else {}
         status = row.get("status")
         manager = row.get("organization_id") in managed_orgs
+        states = {r["status"] for r in rows}
+        can_change = bool(rows) and all(r["organization_id"] in managed_orgs for r in rows)
         allowed = {
-            "edit": status is not None, "submitted": manager and status == "draft", "delete": manager and status is not None,
-            "approved": manager and status in {"draft", "submitted"}, "history": status is not None,
+            "edit": status is not None, "submitted": can_change and states == {"draft"}, "delete": manager and status is not None,
+            "approved": can_change and states <= {"draft", "submitted"}, "history": status is not None,
             "attachments": status is not None, "comments": manager and status is not None,
             "waybill": status is not None and row.get("entry_type", "vehicle") == "vehicle",
             "print": status is not None,
-            "draft": manager and status in {"submitted", "approved"},
+            "draft": can_change and states <= {"submitted", "approved"},
         }
         for key, button in action_buttons.items():
-            button.set_enabled(allowed[key])
+            button.set_enabled(not busy and allowed[key])
+        selected_total.set_visibility(bool(rows))
+        selected_total.set_text(f"Выбрано: {len(rows)} · Работа: {sum(r['work_minutes'] for r in rows) / 60:g} ч · "
+                                f"Ремонт: {sum(r['repair_minutes'] for r in rows) / 60:g} ч")
 
     async def call(method, *args, **kwargs):
         started = time.perf_counter()
@@ -74,7 +85,40 @@ def render_work_shifts(state: PageState) -> None:
 
     def filters():
         return dict(date_from=start.value or "", date_to=end.value or "",
+                    workplace=place_filter.value, sort_by=tuple(sort_by),
                     employee=employee_filter.value or "", status=status_filter.value or "")
+
+    async def sort_column(key, *, remove=False):
+        if key is None:
+            sort_by.clear()
+        elif key in column_labels:
+            current = "-" + key if "-" + key in sort_by else key
+            if remove:
+                if current in sort_by:
+                    sort_by.remove(current)
+            elif current in sort_by:
+                sort_by[sort_by.index(current)] = key if current.startswith("-") else "-" + key
+            else:
+                sort_by.append(key)
+        sort_controls.refresh()
+        await refresh(True)
+
+    @ui.refreshable
+    def sort_controls():
+        if not sort_by:
+            return
+        with ui.row().classes("w-full items-center gap-1"):
+            ui.label("Сортировка").classes("text-sm")
+            for index, field in enumerate(sort_by, 1):
+                key = field.removeprefix("-")
+                title = column_labels[key]
+                with ui.row().classes("items-center gap-0 border rounded"):
+                    ui.button(f"{index}. {title}", icon="arrow_downward" if field.startswith("-") else "arrow_upward",
+                              on_click=lambda k=key: sort_column(k)).props("flat dense no-caps").tooltip("Изменить направление")
+                    ui.button(icon="close", on_click=lambda k=key: sort_column(k, remove=True)).props(
+                        f'flat dense round size=sm aria-label="Убрать сортировку: {title}"').tooltip("Убрать из сортировки")
+            ui.button(icon="restart_alt", on_click=lambda: sort_column(None)).props(
+                'flat dense round aria-label="Сбросить сортировку"').tooltip("Сбросить сортировку")
 
     def update_employee_options():
         ordered = sorted(users.items(), key=lambda item: item[1].casefold().replace("ё", "е"))
@@ -85,21 +129,33 @@ def render_work_shifts(state: PageState) -> None:
         if journal is None or busy:
             return
         busy = True
+        update_actions()
         progress.set_visibility(True)
         if reset:
             offset = 0
         try:
             while True:
                 requested = filters()
-                result = await call(journal.list, **requested, offset=offset)
-                # Discard stale rows if another employee was selected during the read.
-                if requested["employee"] != (employee_filter.value or ""):
+                result = await call(journal.list, **requested, offset=offset, breakdown=True)
+                if requested != filters():
                     offset = 0
                     continue
                 total = result["count"]
                 if not offset or offset < total:
                     break
                 offset = max(0, ((total - 1) // 50) * 50)
+            places = dict.fromkeys(result["workplaces"])
+            if requested["workplace"] is not None:
+                places[requested["workplace"]] = None
+            place_filter.set_options({key: key or "Без объекта" for key in places}, value=requested["workplace"])
+            groups.rows = [dict(r, key=i, workplace=r["workplace"] or "Без объекта",
+                                hours=round(r["work_minutes"] / 60, 2), repair=round(r["repair_minutes"] / 60, 2),
+                                breaks=round(r["break_minutes"] / 60, 2)) for i, r in enumerate(result["groups"])]
+            groups.pagination = {**groups.pagination, "page": 1}
+            groups.update()
+            levels = {spec.removeprefix("-"): (i, spec.startswith("-")) for i, spec in enumerate(sort_by, 1)}
+            for column in table.columns:
+                column["level"], column["reverse"] = levels.get(column["name"], (0, False))
             table.rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
                                repair=round(row["repair_minutes"] / 60, 2) or "",
                                breaks=round(row["break_minutes"] / 60, 2),
@@ -113,6 +169,7 @@ def render_work_shifts(state: PageState) -> None:
             previous.set_enabled(offset > 0)
             following.set_enabled(offset + 50 < total)
         except Exception as exc:
+            groups.update_rows([])
             table.rows = []
             table.selected = []
             table.update()
@@ -124,10 +181,11 @@ def render_work_shifts(state: PageState) -> None:
             update_actions()
 
     def selected():
-        if not table.selected:
-            ui.notify("Выберите смену", type="warning")
+        rows = selection()
+        if len(rows) != 1:
+            ui.notify("Выберите одну смену", type="warning")
             return None
-        return dict(table.selected[0])
+        return dict(rows[0])
 
     async def edit(new=False, *, shift_id=None, expected_revision=None):
         if journal is None:
@@ -521,24 +579,34 @@ def render_work_shifts(state: PageState) -> None:
         return await dialog
 
     async def change(action):
-        row = selected()
-        if row is None or journal is None:
+        rows = selection()
+        if not rows or journal is None or busy or (action == "delete" and len(rows) != 1):
             return
+        versions = [(r["id"], r["revision"]) for r in rows]
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg").style("background: var(--rag-surface-strong)"):
             title = {"delete": "Удалить смену?", "draft": "Вернуть в черновик?",
                      "submitted": "Отправить на проверку?", "approved": "Подтвердить смену?"}[action]
+            if len(rows) > 1:
+                title = {"draft": "Вернуть выбранные смены в черновики?", "submitted": "Отправить смены на проверку?",
+                         "approved": "Подтвердить выбранные смены?"}[action]
+                title += f" ({len(rows)})"
             ui.label(title).classes("text-lg font-semibold")
-            ui.label(f"{row['work_date']} · {row['employee_name']} · {row['equipment']}").classes("break-words")
+            with ui.column().classes("w-full gap-2 overflow-y-auto").style("max-height: 40vh"):
+                for row in rows:
+                    ui.label(f"№{row['id']} · {row['work_date']} · {row['employee_name']} · {row['equipment']} · "
+                             f"{row['workplace']} · {row['hours']} ч").classes("break-words")
+                    if row.get("conflict"):
+                        ui.label(f"Пересечения: {row['conflict']}").classes("text-negative")
             reason = ui.textarea("Причина исправления").classes("w-full").props("maxlength=2000")
-            reason.set_visibility(row["status"] == "approved" and action != "delete")
+            reason.set_visibility(action != "delete" and any(r["status"] == "approved" for r in rows))
 
             async def execute():
                 confirm.disable()
                 try:
                     if action == "delete":
-                        await call(journal.delete, row["id"], row["revision"])
+                        await call(journal.delete, *versions[0])
                     else:
-                        await call(journal.transition, row["id"], row["revision"], action, reason.value or "")
+                        await call(journal.transition_many, versions, action, reason.value or "")
                     dialog.close()
                     await refresh()
                 except Exception as exc:
@@ -719,17 +787,42 @@ def render_work_shifts(state: PageState) -> None:
             with employee_filter.add_slot("no-option"):
                 ui.label("Сотрудник не найден").classes("px-4 py-2 text-sm")
             employee_filter.set_visibility(admin)
-            status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус").classes("w-48")
+            place_filter = ui.select({}, label="Фильтр по объекту", with_input=True, clearable=True,
+                                     on_change=lambda: refresh(True)).props(
+                'stack-label placeholder="Все объекты" behavior=menu').classes("w-64 max-w-full")
+            status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус",
+                                      on_change=lambda: refresh(True)).classes("w-48")
             ui.button(icon="refresh", on_click=lambda: refresh(True)).props('flat aria-label="Применить фильтры"').tooltip("Применить фильтры")
         summary = ui.label("Загрузка журнала...").classes("text-sm")
         progress = ui.linear_progress().props("indeterminate").classes("w-full")
+        with ui.expansion("Часы по объектам и сотрудникам", icon="table_chart").classes("w-full"):
+            groups = ui.table(columns=[dict(name=k, field=k, label=label, align=align) for k, label, align in (
+                ("workplace", "Объект", "left"), ("employee_name", "Сотрудник", "left"),
+                ("count", "Смен", "right"), ("hours", "Работа, ч", "right"),
+                ("repair", "Ремонт, ч", "right"), ("breaks", "Перерывы, ч", "right"))],
+                rows=[], row_key="key", pagination=10).props("flat dense wrap-cells").classes("w-full")
         columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
             ("work_date", "Дата"), ("status_label", "Статус"), ("shift_number", "Смена"), ("employee_name", "Сотрудник"),
-            ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"),
+            ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"), ("partner", "Контрагент"),
             ("waybill_number", "Путевой лист"), ("hours", "Работа, ч"), ("repair", "Ремонт, ч"),
             ("extra_time", "Другие виды, ч:мин"),
             ("trips", "Рейсы"), ("breaks", "Перерывы"),("conflict","Пересечения"))]
-        table = ui.table(columns=columns, rows=[], row_key="id", selection="single", on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
+        column_labels = {c["name"]: c["label"] for c in columns}
+        sort_controls()
+        selected_total = ui.label().classes("text-sm font-medium")
+        table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple",
+                         on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
+        table.add_slot("header-cell", """
+            <q-th :props="props" class="text-left">
+              <q-btn dense flat no-caps size="sm" :aria-label="'Сортировать: ' + props.col.label"
+                @click.stop="$parent.$emit('ordercolumn', props.col.name)">
+                {{ props.col.label }}
+                <q-icon :name="props.col.level ? (props.col.reverse ? 'arrow_downward' : 'arrow_upward') : 'unfold_more'" />
+                <strong v-if="props.col.level">{{ props.col.level }}</strong>
+                <q-tooltip>{{ props.col.level ? 'Изменить направление' : 'Добавить в сортировку' }}</q-tooltip>
+              </q-btn>
+            </q-th>""")
+        table.on("ordercolumn", lambda event: sort_column(event.args))
         table.add_slot('body-cell-status_label', '''
             <q-td :props="props"><q-badge :color="props.row.status === 'approved' ? 'positive' : 'negative'"
             :label="props.row.status_label" /></q-td>''')
