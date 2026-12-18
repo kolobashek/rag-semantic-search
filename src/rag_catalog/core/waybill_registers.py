@@ -152,8 +152,9 @@ class WaybillRegisters:
                 (organization_id, *(day.isoformat() for day in _dates(month)), partner))]
 
     @staticmethod
-    def _partners(conn, org, month):
-        partners = conn.execute(f"""SELECT partner FROM shifts WHERE {_ELIGIBLE} AND partner<>''
+    def _partners(conn, org, month, *, include_pending=False):
+        condition = _VEHICLES if include_pending else _ELIGIBLE
+        partners = conn.execute(f"""SELECT partner FROM shifts WHERE {condition} AND partner<>''
             UNION SELECT partner FROM shift_waybill_registers WHERE organization_id=? AND month=?""",
             (org, *(day.isoformat() for day in _dates(month)), org, month))
         return sorted((r[0] for r in partners), key=str.casefold)

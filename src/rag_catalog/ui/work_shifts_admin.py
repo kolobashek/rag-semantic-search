@@ -8,6 +8,7 @@ from nicegui import run, ui
 from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
 from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LICENCES, MARKS, UTM_LIMITS
 
+from .shift_comments import comment_button, show_comments
 from .state import _get_auth_db
 
 FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", work_date="Дата", shift_number="Смена",
@@ -200,7 +201,12 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
     with ui.dialog() as editor, ui.card().classes("w-full max-w-lg").style("background: var(--rag-surface-strong)"):
         titles = {"employee": "Сотрудник", "organization": "Организация в путевом листе", "equipment": "Техника",
                   "partner": "Контрагент", "workplace": "Объект"}
-        ui.label("Запись справочника" if choose_kind else titles[kind]).classes("text-lg")
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("Запись справочника" if choose_kind else titles[kind]).classes("text-lg")
+            if row:
+                comment_button(journal, call, report, existing_org, kind,
+                               row["username"] if employee else row["id"],
+                               row["display_name"] if employee else row["name"])
         org = ui.select(organizations, label="Организация журнала",
                         value=existing_org or default_org).classes("w-full")
         org.set_enabled(not row)
@@ -307,6 +313,20 @@ async def show_shift_administration(state, journal):
         scope = await choose
         choose.delete()
         return scope
+
+    async def directory_comments(employee=False):
+        table = staff if employee else refs
+        if not table.selected:
+            ui.notify("Выберите сотрудника" if employee else "Выберите запись", type="warning")
+            return
+        row = table.selected[0]
+        if employee:
+            scope = await employee_scope(row)
+            if scope:
+                await show_comments(journal, call, report, scope, "employee", row["username"],
+                                    f'{row["display_name"]} · {organizations[scope]}')
+        else:
+            await show_comments(journal, call, report, row["organization_id"], row["kind"], row["id"], row["name"])
 
     async def periods_editor():
         if not staff.selected:
@@ -433,6 +453,8 @@ async def show_shift_administration(state, journal):
             with ui.tab_panel(references_tab):
                 with ui.row():
                     ui.button("Добавить запись", icon="add", on_click=lambda: reference_editor())
+                    ui.button(icon="forum", on_click=lambda: directory_comments()).props(
+                        'flat aria-label="Комментарии к записи"').tooltip("Комментарии к записи")
                     ui.button(icon="edit", on_click=lambda: reference_editor(refs.selected[0]) if refs.selected else None).props("flat").tooltip("Изменить или архивировать запись")
                     ui.button(icon="refresh", on_click=refresh_references).props("flat").tooltip("Обновить справочники")
                 refs = ui.table(columns=columns((("org_name", "Организация"), ("kind_label", "Справочник"), ("name", "Название"), ("state", "Статус"))),
@@ -440,6 +462,8 @@ async def show_shift_administration(state, journal):
             with ui.tab_panel(employees_tab):
                 with ui.row():
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
+                    ui.button(icon="forum", on_click=lambda: directory_comments(True)).props(
+                        'flat aria-label="Комментарии к сотруднику"').tooltip("Комментарии к сотруднику")
                     ui.button("Периоды работы", icon="date_range", on_click=periods_editor).props("flat")
                     ui.button("Допуски",icon="badge",on_click=edit_categories).props("flat")
                     ui.button(icon="edit", on_click=lambda: employee_editor(staff.selected[0]) if staff.selected else None).props(

@@ -16,6 +16,7 @@ from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments,
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .shift_comments import comment_button, show_comments
 from .shift_payroll_view import open_payroll
 from .state import PageState, _log_app_event
 from .work_shifts_admin import (edit_employment, load_shift_journal, open_directory_editor,
@@ -43,7 +44,7 @@ def render_work_shifts(state: PageState) -> None:
         allowed = {
             "edit": status is not None, "submitted": manager and status == "draft", "delete": manager and status is not None,
             "approved": manager and status in {"draft", "submitted"}, "history": status is not None,
-            "attachments": status is not None,
+            "attachments": status is not None, "comments": manager and status is not None,
             "waybill": status is not None and row.get("entry_type", "vehicle") == "vehicle",
             "print": status is not None,
             "draft": manager and status in {"submitted", "approved"},
@@ -138,7 +139,11 @@ def render_work_shifts(state: PageState) -> None:
             error(exc)
             return
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl").style("background: var(--rag-surface-strong)") as editor_card:
-            ui.label("Новая смена" if new else f"Смена №{row['id']}").classes("text-lg font-semibold")
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("Новая смена" if new else f"Смена №{row['id']}").classes("text-lg font-semibold")
+                if row and row["organization_id"] in managed_orgs:
+                    comment_button(journal, call, error, row["organization_id"], "shift", row["id"],
+                                   f"Смена №{row['id']} · {row['work_date']} · {row['employee_name']}")
             with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full").style("max-height: 45vh; overflow-y: auto"):
                 inputs = {}
                 inputs["entry_type"] = ui.select({"vehicle": "Смена с техникой", "attendance": "Явка без техники"},
@@ -269,7 +274,7 @@ def render_work_shifts(state: PageState) -> None:
 
             for key in ("employee","assigned_employee","equipment","assigned_equipment","work_date","shift_number","time_from","time_to"):
                 inputs[key].on_value_change(check_overlap)
-            inputs["comment"] = ui.textarea("Комментарий", value=row.get("comment", "")).classes("w-full").props("maxlength=2000 rows=2")
+            inputs["comment"] = ui.textarea("Комментарий для печати и выгрузки", value=row.get("comment", "")).classes("w-full").props("maxlength=2000 rows=2")
 
             async def save():
                 save_button.disable()
@@ -484,6 +489,12 @@ def render_work_shifts(state: PageState) -> None:
                 confirm = ui.button("Подтвердить", on_click=execute)
         dialog.open()
 
+    async def comments():
+        row = selected()
+        if row:
+            await show_comments(journal, call, error, row["organization_id"], "shift", row["id"],
+                                f"Смена №{row['id']} · {row['work_date']} · {row['employee_name']}")
+
     async def history():
         row = selected()
         if row is None or journal is None:
@@ -658,6 +669,8 @@ def render_work_shifts(state: PageState) -> None:
         with ui.row().classes("w-full flex-wrap items-center"):
             action_buttons["edit"] = ui.button(icon="edit", on_click=lambda: edit()).props('flat aria-label="Изменить смену"').tooltip("Изменить смену")
             if admin:
+                action_buttons["comments"] = ui.button(icon="forum", on_click=comments).props(
+                    'flat aria-label="Комментарии к смене"').tooltip("Комментарии к смене")
                 action_buttons["submitted"] = ui.button("На проверку", icon="send", on_click=lambda: change("submitted")).props("flat")
                 action_buttons["approved"] = ui.button("Подтвердить", icon="check", on_click=lambda: change("approved")).props("flat")
                 action_buttons["draft"] = ui.button("В черновик", icon="undo", on_click=lambda: change("draft")).props("flat")

@@ -12,6 +12,8 @@ from rag_catalog.core.waybill_documents import WAYBILL_METRIC_FIELDS, WAYBILL_SH
 from rag_catalog.core.waybill_registers import WaybillRegisters
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .shift_comments import comment_button, show_comments
+
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
@@ -393,6 +395,12 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         saved = await call(store.issued_templates, shift["id"])
         template.set_options(mark_saved(saved), value=template.value)
 
+    async def waybill_comments():
+        key = template.value
+        if key in options:
+            await show_comments(journal, call, report, scope, "waybill", (shift["id"], key),
+                                f"Путевой лист · смена №{shift['id']} · {options[key]}")
+
     async def open_editor():
         key = template.value
         if key is None:
@@ -400,7 +408,8 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         try:
             labels = await call(store.fields, scope, key)
             draft = await call(store.draft, shift["id"], key)
-            _waybill_editor(store, call, shift["id"], key, options[key], labels, draft, edit_requisites, after_save, report)
+            _waybill_editor(store, call, shift["id"], key, options[key], labels, draft, edit_requisites, after_save,
+                            report, comment_org=scope if manager else None)
         except Exception as exc:
             report(exc)
 
@@ -420,12 +429,15 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
             ui.label("Добавьте форму в разделе «Бланки путевых листов».")
         with ui.row():
             ui.button("Открыть бланк", on_click=open_editor).set_enabled(bool(options))
+            if manager and options:
+                ui.button("Комментарии", icon="forum", on_click=waybill_comments).props("flat no-caps")
             ui.button("Закрыть", on_click=dialog.close).props("flat")
     dialog.open()
     await selection_changed()
 
 
-def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requisites, refresh_journal, report):
+def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requisites, refresh_journal, report,
+                    *, comment_org=None):
     manual = {}
     fields = {}
     lock = asyncio.Lock()
@@ -488,6 +500,9 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
         ui.label(f"{title} · смена №{shift_id}").classes("text-lg font-semibold")
         with ui.row().classes("w-full items-center"):
             actions = [ui.button("Изменить данные смены", icon="edit", on_click=edit_record).props("flat")]
+            if comment_org:
+                comment_button(store.journal, call, report, comment_org, "waybill", (shift_id, key),
+                               f"Путевой лист · смена №{shift_id} · {title}")
             saved_status = ui.label(f"Версия {draft['revision']}" if draft["revision"] else "Новый бланк").props("role=status")
         progress = ui.linear_progress().props("indeterminate")
         progress.set_visibility(False)
@@ -536,6 +551,7 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
 
     def update_actions():
         info = overview.get(partner.value)
+        comments.set_enabled(bool(info))
         button.set_enabled(bool(info and info["ready"]))
         review_button.set_enabled(bool(info and (info["approved"] or info["pending"])))
         if info:
@@ -582,6 +598,11 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
         except Exception as exc:
             report(exc)
 
+    async def register_comments():
+        if partner.value in overview:
+            await show_comments(journal, call, report, organization.value, "register", (month.value, partner.value),
+                                f"Реестр · {month.value} · {partner.value}")
+
     async def open_register():
         args = (organization.value, month.value, partner.value)
         if not all(args):
@@ -606,6 +627,7 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
         status = ui.label().props("role=status")
         with ui.row():
             review_button = ui.button("Проверить смены", icon="fact_check", on_click=review)
+            comments = ui.button("Комментарии", icon="forum", on_click=register_comments).props("flat no-caps")
             button = ui.button("Открыть реестр", on_click=open_register)
             month_book = ui.button("Книга реестров за месяц", icon="library_books",
                                    on_click=download_month).props("flat").tooltip("Книга по всем контрагентам организации")
@@ -754,6 +776,8 @@ def _register_editor(store, call, args, document, report):
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl"):
         ui.label(f"Реестр путевых листов · {document['month']}").classes("text-lg font-semibold")
+        comment_button(store.journal, call, report, args[0], "register", args[1:],
+                       f"Реестр · {document['month']} · {document['partner']}")
         ui.label(f"{document['organization']} · {document['partner']}")
         columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left")
                    for k in ("work_date", "waybill_number", "equipment", "registration_number", "employee_name", "hours")]

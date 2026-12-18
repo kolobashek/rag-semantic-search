@@ -12,6 +12,7 @@ from rag_catalog.integrations.employee_portal import dispatch_notice, employee_o
 from rag_catalog.integrations.max_settings import public_bot_link
 
 from .helpers import _telegram_deeplink
+from .shift_comments import show_comments
 from .state import _get_auth_db
 from .work_shifts_admin import employer_picker, load_shift_journal
 
@@ -105,6 +106,20 @@ def open_employee_desk(state):
 
 def render_employee_desk(state):
     db = _get_auth_db(state)
+
+    async def employee_comments(org, username, title):
+        async def call(method, *args, **kwargs):
+            return await run.io_bound(method, state.auth_token, *args, **kwargs)
+
+        def report(exc):
+            ui.notify(str(exc) if isinstance(exc, (ValueError, PermissionError)) else "Комментарии недоступны",
+                      type="negative")
+
+        try:
+            journal = await load_shift_journal(state)
+            await show_comments(journal, call, report, org, "employee", username, title)
+        except Exception as exc:
+            report(exc)
 
     def actor():
         user = db.get_user_by_session(state.auth_token)
@@ -315,6 +330,9 @@ def render_employee_desk(state):
                         ui.label(f"{label} · " + (", ".join(ROLE_LABELS[r] for r in values) or "Доступ не назначен"))
                         if key in memberships:
                             hire_date_editor(employee, key)
+                            caption = f'{employee.get("display_name") or employee_login} · {label}'
+                            ui.button("Комментарии", icon="forum", on_click=lambda k=key, u=employee_login, t=caption:
+                                      employee_comments(k, u, t)).props("flat no-caps")
                     membership = ui.select(orgs, label="Организация", value=selected).classes("w-full")
                     edit_roles = employee_roles_select()
 

@@ -170,6 +170,18 @@ class WorkShiftJournal:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS shift_events_record ON shift_events(shift_id, id);
+                CREATE TABLE IF NOT EXISTS shift_comments (
+                    id INTEGER PRIMARY KEY,
+                    organization_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 4000)
+                );
+                CREATE INDEX IF NOT EXISTS shift_comments_thread
+                    ON shift_comments(organization_id, kind, target, id);
                 CREATE TABLE IF NOT EXISTS shift_create_requests (
                     source_event_id TEXT PRIMARY KEY,
                     actor TEXT NOT NULL,
@@ -644,6 +656,62 @@ class WorkShiftJournal:
                 (datetime.now(timezone.utc).isoformat(), shift_id),
             )
             self._event(conn, shift_id, user, "delete")
+
+    def _comment_target(self, conn, user, org, kind, key):
+        # Never route a private thread through the public shift snapshot or its history.
+        if not _manager(user, org):
+            raise PermissionError("Комментарии доступны только диспетчеру и администратору организации")
+        allowed = False
+        if kind in REFERENCE_LABELS and type(key) is int:
+            allowed = conn.execute("SELECT 1 FROM shift_references WHERE organization_id=? AND kind=? AND id=?",
+                                   (org, kind, key)).fetchone()
+        elif kind == "employee" and isinstance(key, str) and key:
+            if key.startswith("staff:"):
+                allowed = conn.execute("SELECT 1 FROM shift_staff WHERE organization_id=? AND id=?",
+                                       (org, key)).fetchone()
+            else:
+                person = self.auth.get_user(username=key)
+                allowed = person and org in _org_roles(person)
+        elif kind == "shift" and type(key) is int:
+            allowed = self._row(conn, user, key)["organization_id"] == org
+        elif kind == "waybill" and isinstance(key, tuple) and len(key) == 2:
+            from .waybill_documents import _template_name
+            shift_id, template = key
+            if type(shift_id) is int and isinstance(template, str):
+                row = self._row(conn, user, shift_id)
+                allowed = (row["organization_id"] == org and row["entry_type"] == "vehicle"
+                           and _template_name(conn, org, template))
+        elif kind == "register" and isinstance(key, tuple) and len(key) == 2:
+            from .waybill_registers import WaybillRegisters
+            month, partner = key
+            if isinstance(month, str) and isinstance(partner, str):
+                allowed = partner in WaybillRegisters._partners(conn, org, month, include_pending=True)
+        if not allowed:
+            raise PermissionError("Карточка недоступна в этой организации")
+        return json.dumps(key, ensure_ascii=False, separators=(",", ":"))
+
+    def comments(self, token, org, kind, key, *, before=None):
+        user = self._user(token)
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            target = self._comment_target(conn, user, org, kind, key)
+            rows = conn.execute("""SELECT id,author,author_name,created_at,body FROM shift_comments
+                WHERE organization_id=? AND kind=? AND target=? AND id<?
+                ORDER BY id DESC LIMIT 51""", (org, kind, target, before if before is not None else 2**63-1)).fetchall()
+            return {"items": [dict(row) for row in rows[:50]], "more": len(rows) > 50}
+
+    def add_comment(self, token, org, kind, key, body):
+        user = self._user(token)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target = self._comment_target(conn, user, org, kind, key)
+            body = body.strip() if isinstance(body, str) else ""
+            if not body or len(body) > 4000 or "\x00" in body:
+                raise ValueError("Введите комментарий от 1 до 4000 символов")
+            return conn.execute("""INSERT INTO shift_comments
+                (organization_id,kind,target,author,author_name,created_at,body) VALUES(?,?,?,?,?,?,?)""",
+                (org, kind, target, user["username"], user.get("display_name") or user["username"],
+                 datetime.now(timezone.utc).isoformat(), body)).lastrowid
 
     def history(self, token: str, shift_id: int) -> list[dict]:
         user = self._user(token)
