@@ -1,5 +1,6 @@
 """Dispatcher directories and immutable waybill history in the existing UI shell."""
 
+import re
 from datetime import date
 from pathlib import Path
 
@@ -91,6 +92,38 @@ def _period_dates(period):
     if not period["dismissed_on"]:
         return "с " + start
     return start + " – " + date.fromisoformat(period["dismissed_on"]).strftime("%d.%m.%Y")
+
+
+def _possible_namesake(first, second):
+    """Compare full names and initials without conflating different full names."""
+    def parts(value):
+        words = re.findall(r"[^\W\d_]+(?:-[^\W\d_]+)*", value.replace("Ё", "Е").replace("ё", "е"))
+        if len(words) == 2 and len(words[1]) == 2 and words[1].isupper():
+            words = [words[0], *words[1]]
+        return [word.casefold() for word in words]
+
+    left, right = parts(first), parts(second)
+    if not left or not right or left[0] != right[0]:
+        return False
+    return all(a == b or (min(len(a), len(b)) == 1 and a[0] == b[0])
+               for a, b in zip(left[1:], right[1:]))
+
+
+async def _confirm_new_employee(journal, call, scope, name):
+    matches = [r for r in await call(journal.employees) if scope in r["organization_ids"]
+               and _possible_namesake(name, r["display_name"])]
+    if not matches:
+        return True
+    with ui.dialog() as confirm, ui.card().classes("w-full max-w-md"):
+        ui.label("Похожий сотрудник уже есть").classes("text-lg font-semibold")
+        for person in matches:
+            ui.label(person["display_name"] + (" (в архиве)" if person["status"] == "blocked" else ""))
+        with ui.row():
+            ui.button("Вернуться", on_click=confirm.close).props("flat no-caps")
+            ui.button("Это другой сотрудник", on_click=lambda: confirm.submit(True)).props("no-caps")
+    proceed = await confirm
+    confirm.delete()
+    return proceed
 
 
 async def edit_employment(journal, call, org, report, *, employee=None, employer_id=None):
@@ -220,6 +253,37 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
             with ui.row().classes("w-full gap-3 items-center"):
                 employer = employer_picker(org, references, employer_id).classes("flex-1 min-w-48") if not row else None
                 hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
+                if row:
+                    async def change_periods():
+                        periods_button.disable()
+                        try:
+                            saved = await edit_employment(journal, call, existing_org, report, employee=row["username"])
+                            if saved:
+                                periods = await call(journal.employment_periods, existing_org, saved)
+                                if not editor.is_deleted:
+                                    show_periods(periods)
+                                await on_saved(existing_org, saved)
+                        except Exception as exc:
+                            report(exc)
+                        finally:
+                            if not editor.is_deleted:
+                                periods_button.enable()
+
+                    periods_button = ui.button("Периоды работы", icon="date_range", on_click=change_periods).props(
+                        "flat no-caps")
+            if row:
+                employment = ui.column().classes("w-full gap-1")
+
+                def show_periods(periods):
+                    employment.clear()
+                    with employment:
+                        if not periods:
+                            ui.label("Работодатель не указан").classes("text-sm")
+                        for period in periods:
+                            label = period["employer"] + (" (архив)" if period["archived"] else "")
+                            ui.label(f"{label} · {_period_dates(period)}").classes("w-full break-words text-sm")
+
+                show_periods(row["employment_periods"])
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
             read_docs,load_docs = licence_fields()
@@ -255,6 +319,8 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                     raise ValueError("Выберите организацию")
                 if employee:
                     value = (username.value or "").strip().lower()
+                    if not row and name.value and not await _confirm_new_employee(journal, call, org.value, name.value):
+                        return
                     value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
                                        licences=read_docs(), username=value, display_name=name.value or "",
                                        employer_id=employer.value if employer is not None else None,
@@ -346,7 +412,8 @@ async def show_shift_administration(state, journal):
                 categories = await call(journal.qualifications, scope)
                 row = dict(row, organization_ids=[scope], hire_date=row["hire_dates"].get(scope, ""),
                            categories=categories.get(row["username"], []))
-            row = dict(row, licences=await call(journal.staff_licences, scope, row["username"]))
+            row = dict(row, licences=await call(journal.staff_licences, scope, row["username"]),
+                       employment_periods=await call(journal.employment_periods, scope, row["username"]))
         open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
                               report, row=row, references=refs.rows)
 
@@ -414,8 +481,10 @@ async def show_shift_administration(state, journal):
                                hire_date_label=display_dates(r),
                                employment_label="; ".join(f'{p["employer"]}: {_period_dates(p)}'
                                                           for p in r["employment_periods"]) or "—",
-                               state=("Без входа" if r.get("offline") else "Активен") if r["status"] == "active" else "Отключён")
-                          for r in await call(journal.employees)]
+                               state=("Без входа" if r["status"] == "active" else "Архив") if r.get("offline")
+                               else ("Активен" if r["status"] == "active" else "Отключён"))
+                          for r in await call(journal.employees)
+                          if show_archive.value or not (r.get("offline") and r["status"] == "blocked")]
             staff.selected = []
             staff.update()
         except Exception as exc:
@@ -469,6 +538,7 @@ async def show_shift_administration(state, journal):
                     ui.button(icon="edit", on_click=lambda: employee_editor(staff.selected[0]) if staff.selected else None).props(
                         "flat aria-label='Изменить сотрудника'").tooltip("Изменить или архивировать сотрудника")
                     ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
+                    show_archive = ui.checkbox("Показать архив", on_change=refresh_employees)
                 staff = ui.table(columns=columns((("login", "Логин"), ("display_name", "ФИО"),
                                                    ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
                                                    ("state", "Статус"))),
