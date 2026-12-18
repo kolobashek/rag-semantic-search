@@ -101,3 +101,30 @@ def test_namesake_full_names_and_initials():
     assert not _possible_namesake("Иванов И.П.", "Иванов Иван Иванович")
     assert not _possible_namesake("Иванов Игорь Иванович", "Иванов Иван Иванович")
     assert not _possible_namesake("Иванова И.И.", "Иванов Иван Иванович")
+
+
+def test_choose_first_employer_on_existing_card(office, pages):
+    from playwright.sync_api import expect
+
+    _, _, auth, _ = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    journal.save_reference(token, "organization", "Завод", organization_id="north")
+    journal.save_employee(token, offline=True, create=True, display_name="Новый Работник",
+                          organization_id="north", hire_date="2024-11-11")
+    desk = directory(office, page)
+    row = desk.get_by_role("row").filter(has_text="Новый Работник")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Изменить сотрудника", exact=True).click()
+    card = page.get_by_role("dialog").nth(1)
+    expect(card.get_by_label("Дата приёма", exact=True)).to_have_value("2024-11-11")
+    employer = card.get_by_label("Работодатель", exact=True)
+    employer.click()
+    page.get_by_role("option", name="Завод", exact=True).click()
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(row).to_contain_text("Завод: с 11.11.2024")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Изменить сотрудника", exact=True).click()
+    expect(card.get_by_text("Завод · с 11.11.2024")).to_be_visible()
+    expect(employer).not_to_be_visible()

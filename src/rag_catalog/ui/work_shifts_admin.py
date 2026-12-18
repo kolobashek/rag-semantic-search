@@ -251,13 +251,15 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
             username.set_enabled(not row)
             name = ui.input("ФИО", value=row.get("display_name", "")).classes("w-full")
             with ui.row().classes("w-full gap-3 items-center"):
-                employer = employer_picker(org, references, employer_id).classes("flex-1 min-w-48") if not row else None
+                employer = employer_picker(org, references, employer_id).classes("flex-1 min-w-48")
                 hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
-                if row:
+            if row:
+                with ui.column().classes("w-full gap-1"):
                     async def change_periods():
                         periods_button.disable()
                         try:
-                            saved = await edit_employment(journal, call, existing_org, report, employee=row["username"])
+                            saved = await edit_employment(journal, call, existing_org, report,
+                                                          employee=row["username"], employer_id=employer.value)
                             if saved:
                                 periods = await call(journal.employment_periods, existing_org, saved)
                                 if not editor.is_deleted:
@@ -269,12 +271,14 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                             if not editor.is_deleted:
                                 periods_button.enable()
 
+                    employment = ui.column().classes("w-full gap-1")
                     periods_button = ui.button("Периоды работы", icon="date_range", on_click=change_periods).props(
-                        "flat no-caps")
-            if row:
-                employment = ui.column().classes("w-full gap-1")
+                        "flat no-caps").classes("self-start")
 
                 def show_periods(periods):
+                    employer.set_visibility(not periods)
+                    if periods:
+                        employer.set_value(None)
                     employment.clear()
                     with employment:
                         if not periods:
@@ -323,7 +327,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                         return
                     value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
                                        licences=read_docs(), username=value, display_name=name.value or "",
-                                       employer_id=employer.value if employer is not None else None,
+                                       employer_id=employer.value,
                                        hire_date=hire_date.value or "", password=password.value or "", create=not row,
                                        archived=archived.value, organization_id=org.value)
                     password.set_value("")

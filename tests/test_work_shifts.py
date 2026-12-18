@@ -311,6 +311,26 @@ def test_employee_hire_date_is_optional_and_clearable(company_journal, offline):
 
 
 @pytest.mark.parametrize("offline", [True, False])
+def test_assign_first_employer_in_saved_card(company_journal, offline):
+    journal, tokens = company_journal
+    t = tokens["mixed"]
+    journal.save_reference(t, "organization", "Завод", organization_id="north")
+    employer = next(r["id"] for r in journal.references(t) if r["name"] == "Завод")
+    fields = dict(offline=offline, organization_id="north", display_name="Сотрудник")
+    key = journal.save_employee(t, **fields, username="newbie", create=True,
+                                password="test-only-password", hire_date="2024-11-11")
+    with pytest.raises(ValueError, match="дату приёма"):
+        journal.save_employee(t, **fields, username=key, employer_id=employer, hire_date="")
+    assert not journal.employment_periods(t, "north", key)
+    journal.save_employee(t, **fields, username=key, employer_id=employer, hire_date="2024-11-11")
+    with pytest.raises(ValueError, match="Периоды работы"):
+        journal.save_employee(t, **fields, username=key, employer_id=employer, hire_date="2023-01-01")
+    periods = journal.employment_periods(t, "north", key)
+    assert [(p["employer_id"], p["hired_on"]) for p in periods] == [(employer, "2024-11-11")]
+    assert next(r for r in journal.employees(t) if r["username"] == key)["hire_date"] == "2024-11-11"
+
+
+@pytest.mark.parametrize("offline", [True, False])
 def test_employee_creation_opens_one_period_and_filters_by_start(company_journal, offline):
     journal, tokens = company_journal
     t = tokens["mixed"]

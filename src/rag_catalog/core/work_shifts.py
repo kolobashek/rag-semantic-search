@@ -816,8 +816,6 @@ class WorkShiftJournal:
                       employer_id=None, **data) -> str:
         user = self._user(token)
         org = data.get("organization_id", "default")
-        if employer_id is not None and not data.get("create"):
-            raise ValueError("Для изменения места работы откройте «Периоды работы»")
         if categories is not None and (not isinstance(categories,list) or any(c not in ops.CATEGORIES for c in categories)):
             raise ValueError("Неизвестная категория сотрудника")
         records = ops.licence_rows(licences) if licences is not None else None
@@ -825,8 +823,14 @@ class WorkShiftJournal:
 
         def save_details(conn, key):
             if employer_id is not None:
+                # Check inside the same write transaction as the card, including stale open forms.
+                if not data.get("create") and conn.execute("""
+                    SELECT 1 FROM shift_employment_periods p JOIN shift_references r ON r.id=p.employer_id
+                    WHERE p.employee=? AND r.organization_id=? LIMIT 1""", (key, org)
+                ).fetchone():
+                    raise ValueError("Для изменения места работы откройте «Периоды работы»")
                 self._write_employment(conn, user, organization_id=org, employee=key, employer_id=employer_id,
-                                       hired_on=hired, new_employee=True)
+                                       hired_on=hired, new_employee=bool(data.get("create")))
             ops.replace_licences(conn,org,key,records)
             if categories is not None:
                 conn.execute("DELETE FROM shift_staff_categories WHERE organization_id=? AND employee=?", (org,key))
