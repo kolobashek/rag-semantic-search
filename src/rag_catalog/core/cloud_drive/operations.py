@@ -76,6 +76,7 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict
         and not missing_state
     )
     history_complete = False
+    history_stats = {}
     drill_ok = False
     drill_completed_at = ""
     try:
@@ -84,6 +85,8 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict
                     and artifact.get('objects_verified') == len(objects)
                     and (not objects or (artifact.get('round_trip_objects_checked') or 0) > 0))
         history_complete = drill_ok and artifact.get('history_complete') is True
+        if drill_ok and isinstance(artifact.get('history_stats'), dict):
+            history_stats = artifact['history_stats']
         drill_completed_at = str(artifact.get("completed_at") or "") if drill_ok else ""
     except (OSError, ValueError):
         pass
@@ -103,6 +106,7 @@ def _provider_backup_freshness(backup_dir: Path, max_age_hours: float, cfg: dict
         "complete": complete,
         "missing_state": sorted(missing_state),
         "history_complete": history_complete,
+        "history_stats": history_stats,
         "restore_drill_ok": drill_ok,
         "restore_drill_completed_at": drill_completed_at,
         "provider": "s3",

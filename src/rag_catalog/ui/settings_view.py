@@ -1360,6 +1360,13 @@ def render_settings_screen(
                         "missing": "резервной копии нет",
                     }
                     storage_label = "storage доступен" if storage.get("ok") else "storage недоступен"
+                    stats = backup.get("history_stats") or {}
+                    history_note = ""
+                    if {"missing_objects", "alias_objects", "expired_rows"} <= stats.keys():
+                        history_note = (
+                            f" Вариантов без копии: {stats['missing_objects']}; под другим ключом: {stats['alias_objects']}; "
+                            f"записей с истёкшим сроком хранения: {stats['expired_rows']}."
+                        )
                     operational_health_label.set_text(
                         f"Operations: {storage_label}; Qdrant {'доступен' if qdrant_health.get('ok') else 'недоступен'}; "
                         f"index {'актуален' if index_health.get('ok') else 'требует внимания'}; "
@@ -1367,6 +1374,7 @@ def render_settings_screen(
                         f"indexer {dict(workers_health.get('indexer') or {}).get('status', 'unknown')}; "
                         f"bot {dict(workers_health.get('telegram_bot') or {}).get('status', 'unknown')}; "
                         f"{backup_labels.get(str(backup.get('status')), 'копия не проверена')}."
+                        f"{history_note}"
                     )
                     operational_health_label.classes(
                         replace="text-caption text-positive" if health.get("pilot_ready") else "text-caption text-warning"

@@ -251,10 +251,29 @@ def test_snapshot_distinguishes_live_corruption_aliases_and_absent_versions(tmp_
     db.close()
     obj = dict(storage_key='a', sha256='abc', size_bytes=3)
     assert cloud_drive._check_registry_objects(registry, [obj]) == dict(
-        registry_keys_checked=1, history_missing_keys=1, history_alias_keys=1, history_complete=False
+        registry_keys_checked=1, history_missing_keys=1, history_alias_keys=1, history_complete=False,
+        history_stats=dict(missing_objects=1, missing_rows=1, alias_objects=1, expired_rows=0)
     )
     with pytest.raises(SystemExit, match='mismatched'):
         cloud_drive._check_registry_objects(registry, [{**obj, 'sha256': 'wrong'}])
+
+
+def test_history_counts_distinct_content_and_only_confirmed_expiry(tmp_path):
+    registry = tmp_path / 'registry.db'
+    with sqlite3.connect(registry) as db:
+        db.execute('CREATE TABLE cloud_files(id,storage_key,checksum,size_bytes,deleted_at,current_version_id)')
+        db.execute('CREATE TABLE cloud_file_versions(storage_key,checksum,size_bytes)')
+        db.executemany('INSERT INTO cloud_files VALUES(?,?,?,?,?,?)', [
+            ('a', '', 'expired', 3, 'today', ''), ('b', '', 'unknown', 5, 'today', ''),
+            ('c', '', 'still-current', 3, 'today', 'v1')])
+        db.executemany('INSERT INTO cloud_file_versions VALUES(?,?,?)', [
+            ('one', 'abc', 3), ('two', 'abc', 3), ('two', 'def', 4)])
+    db.close()
+    result = cloud_drive._check_registry_objects(
+        registry, [], expired={('a', 'today'), ('b', 'yesterday'), ('c', 'today')})
+    assert result['history_stats'] == dict(missing_objects=4, missing_rows=5, alias_objects=0, expired_rows=1)
+    assert result['history_missing_keys'] == 3
+    assert not result['history_complete']
 
 
 def test_cloud_drive_cli_s3_provider_backup_verify_and_restore_drill(tmp_path: Path, monkeypatch) -> None:

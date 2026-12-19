@@ -58,7 +58,8 @@ def run(cfg: dict, now: datetime) -> int:
             result = cloud_drive._provider_cycle(cfg, argparse.Namespace(workers=1, reserve_gib=100, sample_size=25))
             health = cloud_drive.cloud_drive_backup_freshness(cfg)
             record('finished', code=result, status=health['status'], objects=health.get('object_count'),
-                   missing_state=health.get('missing_state'), history_complete=health.get('history_complete'))
+                   missing_state=health.get('missing_state'), history_complete=health.get('history_complete'),
+                   history_stats=health.get('history_stats'))
             return result
     except Timeout:
         record('cycle_busy')

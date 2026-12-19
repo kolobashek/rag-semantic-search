@@ -849,7 +849,7 @@ def _provider_backup(cfg: Dict[str, Any], args: argparse.Namespace, *, reuse_fro
     return 0
 
 
-def _check_registry_objects(registry: Path, entries: list[dict]) -> dict:
+def _check_registry_objects(registry: Path, entries: list[dict], *, expired=frozenset()) -> dict:
     """Keep live data failures distinct from unavailable historical references."""
     inventory = {item['storage_key']: (item['sha256'], int(item['size_bytes'])) for item in entries}
     if len(inventory) != len(entries):
@@ -857,6 +857,8 @@ def _check_registry_objects(registry: Path, entries: list[dict]) -> dict:
     digests = set(inventory.values())
     live = set()
     missing, aliases = set(), set()
+    absent, alternate = set(), set()
+    expired_rows = missing_rows = 0
     with closing(sqlite3.connect(registry.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         for key, checksum, size in db.execute(
             "SELECT storage_key, checksum, size_bytes FROM cloud_files WHERE deleted_at=''"
@@ -866,16 +868,28 @@ def _check_registry_objects(registry: Path, entries: list[dict]) -> dict:
                 raise SystemExit('Provider snapshot: active registry object missing or mismatched')
             live.add(key)
         for table, condition in [('cloud_file_versions', ''), ('cloud_files', "WHERE deleted_at<>''")]:
-            for key, checksum, size in db.execute(f'SELECT storage_key, checksum, size_bytes FROM {table} {condition}'):
+            identity = 'id,deleted_at,current_version_id' if expired and table == 'cloud_files' else 'NULL,NULL,NULL'
+            for key, checksum, size, ident, deleted, current in db.execute(
+                f'SELECT storage_key, checksum, size_bytes, {identity} FROM {table} {condition}'
+            ):
+                # Empty keys alone are not proof that the retention period expired.
+                if not key and not current and (ident, deleted) in expired:
+                    expired_rows += 1
+                    continue
                 actual = inventory.get(key)
                 if actual and actual[1] == size and (not checksum or checksum == actual[0]):
                     continue
                 if (checksum, size) in digests:
                     aliases.add(key)
+                    alternate.add((checksum, size))
                 else:
                     missing.add(key)
+                    missing_rows += 1
+                    absent.add((checksum, size))
     return {'registry_keys_checked': len(live), 'history_missing_keys': len(missing),
-            'history_alias_keys': len(aliases), 'history_complete': not (missing or aliases)}
+            'history_alias_keys': len(aliases), 'history_complete': not (missing or aliases),
+            'history_stats': {'missing_objects': len(absent), 'missing_rows': missing_rows,
+                              'alias_objects': len(alternate), 'expired_rows': expired_rows}}
 
 
 def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, Any]:
@@ -887,6 +901,7 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
         raise SystemExit('Это не S3 provider snapshot.')
     checked_state = 0
     restored_registry: Path | None = None
+    expired = set()
     for entry in manifest.get('state_files', []):
         target = snapshot / _safe_object_relative_path(entry.get('archive_path'))
         expected_size = int(entry['size_bytes']) if entry.get('size_bytes') is not None else -1
@@ -896,6 +911,10 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
             raise SystemExit(f'Provider state SHA-256 не совпадает: {target}')
         with closing(sqlite3.connect(target.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
             integrity = str(conn.execute('PRAGMA integrity_check').fetchone()[0])
+            if entry.get('name') == 'shared_db' and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='expired'"
+            ).fetchone():
+                expired.update(conn.execute("SELECT id,deleted_at FROM expired WHERE kind='file'"))
         if integrity.lower() != 'ok':
             raise SystemExit(f'Provider state SQLite integrity failed: {target}: {integrity}')
         if str(entry.get('name') or '') == 'cloud_drive_db':
@@ -938,7 +957,7 @@ def _verify_provider_snapshot(snapshot: Path, *, workers: int = 8) -> Dict[str, 
 
     if manifest.get('total_object_bytes') != checked_bytes:
         raise SystemExit('Provider snapshot: incorrect total object size')
-    coverage = _check_registry_objects(restored_registry, object_entries)
+    coverage = _check_registry_objects(restored_registry, object_entries, expired=expired)
     return {
         'ok': True,
         'snapshot_path': str(snapshot),
@@ -1108,7 +1127,7 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
     verification: Dict[str, Any] | None = None
     if verification_artifact.is_file():
         candidate = json.loads(verification_artifact.read_text(encoding='utf-8'))
-        if candidate.get('ok') and 'history_complete' in candidate and candidate.get('manifest_sha256') == manifest_sha256:
+        if candidate.get('ok') and 'history_stats' in candidate and candidate.get('manifest_sha256') == manifest_sha256:
             verification = {**candidate, 'manifest': manifest}
     if verification is None:
         verification = _verify_provider_snapshot(snapshot, workers=int(args.workers or 8))
@@ -1159,6 +1178,7 @@ def _provider_restore_drill(cfg: Dict[str, Any], args: argparse.Namespace) -> in
         'history_complete': verification['history_complete'],
         'history_missing_keys': verification['history_missing_keys'],
         'history_alias_keys': verification['history_alias_keys'],
+        'history_stats': verification['history_stats'],
         'round_trip_objects_checked': checked,
         'temporary_bucket_removed': True,
     }
