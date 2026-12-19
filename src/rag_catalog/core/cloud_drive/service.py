@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 from ..embedding_collections import resolve_collection_name_from_config
 from ..sqlite_runtime import cached_database
+from .content_integrity import check_incoming
 from .models import CloudDriveImportSource, CloudDriveJob, CloudDriveStats, CloudDriveStorageHealth, reindex_payload
 from .registry import CloudDriveRegistryDB
 from .shared_folders import SharedFolders, shared_write
@@ -1323,6 +1324,7 @@ class CloudDriveService:
         target_path = f'{clean_parent}/{clean_name}' if clean_parent else clean_name
         actual_mime = str(mime_type or '').strip() or guess_mime_type(source)
         checksum = compute_file_checksum(source)
+        integrity = check_incoming(source, clean_name, checksum)
         storage_key = self._immutable_storage_key(checksum=checksum, filename=clean_name)
         if not self.storage.exists(storage_key):
             self.storage.put_file(source, storage_key)
@@ -1352,6 +1354,7 @@ class CloudDriveService:
             'mime_type': file_row.mime_type,
             'size_bytes': file_row.size_bytes,
             'checksum': file_row.checksum,
+            'content_integrity': integrity,
             'source_path': file_row.source_path,
             'current_version_id': file_row.current_version_id,
             'created_at': file_row.created_at,
@@ -1412,6 +1415,7 @@ class CloudDriveService:
                     or snapshot.stat().st_size != before.st_size):
                 raise RuntimeError('Source changed while copying; retry after editing stops')
             checksum = compute_file_checksum(snapshot)
+            check_incoming(snapshot, name, checksum)
             storage_key = self._immutable_storage_key(checksum=checksum, filename=name)
             if not self.storage.exists(storage_key):
                 self.storage.put_file(snapshot, storage_key)
@@ -1469,6 +1473,8 @@ class CloudDriveService:
                     or snapshot.stat().st_size != before.st_size):
                 raise RuntimeError('Source changed while copying; retry after editing stops')
             checksum = compute_file_checksum(snapshot)
+            if checksum != current.checksum and before.st_mtime > current.source_mtime:
+                check_incoming(snapshot, current.name, checksum)
             storage_key = self._immutable_storage_key(checksum=checksum, filename=current.name)
             if not self.storage.exists(storage_key):
                 self.storage.put_file(snapshot, storage_key)
@@ -2115,6 +2121,8 @@ class CloudDriveService:
                         or existing.deleted_at != ''
                     )
                     if changed:
+                        if import_files:
+                            check_incoming(file_path, filename, checksum)
                         self._queue_reindex_file(file_row, reason='import')
                         queued_reindex += 1
                     if imported_files == 1 or imported_files % 25 == 0:
@@ -2282,6 +2290,8 @@ class CloudDriveService:
                     storage_key = self._immutable_storage_key(checksum=checksum, filename=filename)
                     if import_files and not self.storage.exists(storage_key):
                         self.storage.put_file(file_path, storage_key)
+                    if import_files:
+                        check_incoming(file_path, filename, checksum)
                     self.registry.upsert_file(
                         folder_id=base_id,
                         path=str(rel_file).replace('\\', '/'),

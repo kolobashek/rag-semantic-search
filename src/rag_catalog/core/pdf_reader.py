@@ -34,6 +34,28 @@ def _page_count(path: Path) -> int:
         return int(doc.page_count)
 
 
+def _inspect_structure(data: bytes) -> str:
+    import fitz
+
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        if doc.needs_pass:
+            return "deferred:encrypted"
+        count = doc.page_count
+        if count < 1 or doc.is_repaired:
+            return "suspect:pdf_structure"
+        if count > 100:
+            return "deferred:page_limit"
+        for i in range(count):
+            if not doc.load_page(i).rect.is_valid:
+                return "suspect:pdf_page"
+        return "suspect:pdf_structure" if doc.is_repaired else "ok:pdf_structure"
+
+
+def inspect_structure(data: bytes) -> str:
+    """Check page references without rendering pages or running OCR."""
+    return _reader.submit(_inspect_structure, data).result()
+
+
 # Only detached Python values cross this boundary. In particular, OCR callbacks
 # must stay on the calling thread, which owns the archive member's identity.
 def text_pages(path: Path) -> tuple[list[tuple[int, str]], dict]:

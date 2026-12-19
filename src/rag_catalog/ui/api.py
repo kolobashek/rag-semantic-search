@@ -2578,7 +2578,8 @@ def _store_cloud_drive_upload(parent_path: str, file: UploadFile, authorization:
             cfg,
             user,
             "upload",
-            details={"parent_path": parent_path, "filename": result.get("name"), "path": result.get("path")},
+            details={"parent_path": parent_path, "filename": result.get("name"), "path": result.get("path"),
+                     "content_integrity": result.get("content_integrity")},
         )
         return result
     except RuntimeError as exc:
