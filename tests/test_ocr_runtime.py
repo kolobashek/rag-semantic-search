@@ -123,6 +123,37 @@ def test_iter_pdf_pages_renders_bounded_batches(monkeypatch, tmp_path: Path) -> 
     ]
 
 
+def test_large_sheets_are_bounded_before_render(monkeypatch, tmp_path):
+    import pdf2image
+
+    calls = []
+
+    def info(_, **kwargs):
+        assert kwargs["first_page"] == 1 and kwargs["last_page"] >= 6
+        return {"Pages": 6, "Page    1 size": "595.276 x 841.89 pts (A4)",
+                "Page    3 size": "4960 x 7015 pts", "Page    4 size": "7015 x 4960 pts"}
+
+    def render(_, **kwargs):
+        a, b = kwargs["first_page"], kwargs["last_page"]
+        calls.append((a, b, kwargs["dpi"], kwargs.get("size")))
+        return list(range(a, b + 1))
+
+    monkeypatch.setattr(pdf2image, "pdfinfo_from_path", info)
+    monkeypatch.setattr(pdf2image, "convert_from_path", render)
+    pages = list(_iter_pdf_pages(tmp_path / "mixed.pdf"))
+    assert calls == [(1, 2, 200, None), (3, 3, 200, 7015), (4, 4, 200, 7015), (5, 6, 200, None)]
+    assert pages == [(i, 6, i) for i in range(1, 7)]
+
+
+def test_missing_rendered_page_is_not_success(monkeypatch, tmp_path):
+    import pdf2image
+
+    monkeypatch.setattr(pdf2image, "pdfinfo_from_path", lambda *a, **k: {"Pages": 2})
+    monkeypatch.setattr(pdf2image, "convert_from_path", lambda *a, **k: [object()])
+    with pytest.raises(RuntimeError, match="Incomplete PDF render"):
+        list(_iter_pdf_pages(tmp_path / "short.pdf"))
+
+
 def test_iter_pdf_pages_respects_requested_range(monkeypatch, tmp_path: Path) -> None:
     import pdf2image
 

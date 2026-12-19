@@ -41,6 +41,7 @@ _XLSX_MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 _TOOLS_ROOT = _PROJECT_ROOT / "tools"
 _DEFAULT_PDF_OCR_BATCH_PAGES = 8
+_OCR_LONG_EDGE = 7015  # A4 at 600 dpi, under 50 MP even for square pages
 
 
 def _load_xlsx_workbook(filepath: Path, *, read_only: bool = True, data_only: bool = True) -> Any:
@@ -1108,6 +1109,29 @@ def _pdf_page_count(filepath: Path, *, poppler_bin: str = "") -> int:
         return int(pdfinfo_from_path(str(safe_path), **info_kwargs).get("Pages") or 0)
 
 
+def _pdf_render_batches(info: dict, first: int, last: int, batch: int):
+    """Keep normal pages at 200 dpi; render oversized sheets individually."""
+    large = set()
+    for key, value in info.items():
+        page = re.fullmatch(r"Page\s+(\d+) size", key)
+        if not page and key != "Page size":
+            continue
+        dims = re.match(r"([\d.]+)\s+x\s+([\d.]+)\s+pts", str(value))
+        if dims and max(map(float, dims.groups())) * 200 > _OCR_LONG_EDGE * 72:
+            if not page:  # Older pdfinfo gives only the first page size.
+                large.update(range(first, last + 1))
+            else:
+                large.add(int(page[1]))
+    start = first
+    while start <= last:
+        end = start
+        if start not in large:
+            while end < last and end - start + 1 < batch and end + 1 not in large:
+                end += 1
+        yield start, end, start in large
+        start = end + 1
+
+
 def _iter_pdf_pages(
     filepath: Path,
     *,
@@ -1128,15 +1152,21 @@ def _iter_pdf_pages(
     if poppler_path:
         info_kwargs["poppler_path"] = poppler_path
     with _PopplerSafePdf(filepath) as safe_path:
-        page_count = int(pdfinfo_from_path(str(safe_path), **info_kwargs).get("Pages") or 0)
+        # Ask Poppler for individual dimensions, not just page one of a mixed PDF.
+        try:
+            info = pdfinfo_from_path(str(safe_path), first_page=1, last_page=2147483647, **info_kwargs)
+        except TypeError as exc:
+            if "unexpected keyword argument" not in str(exc):
+                raise
+            info = pdfinfo_from_path(str(safe_path), **info_kwargs)
+        page_count = int(info.get("Pages") or 0)
         if page_count <= 0:
             return
 
         pages_per_batch = max(1, int(batch_pages or _DEFAULT_PDF_OCR_BATCH_PAGES))
         range_start = max(1, int(first_page or 1))
         range_end = min(page_count, int(last_page or page_count))
-        for batch_start in range(range_start, range_end + 1, pages_per_batch):
-            batch_end = min(range_end, batch_start + pages_per_batch - 1)
+        for batch_start, batch_end, large in _pdf_render_batches(info, range_start, range_end, pages_per_batch):
             convert_kwargs: dict[str, Any] = {
                 "dpi": 200,
                 "first_page": batch_start,
@@ -1144,7 +1174,12 @@ def _iter_pdf_pages(
             }
             if poppler_path:
                 convert_kwargs["poppler_path"] = poppler_path
+            if large:
+                # -scale-to bounds the output before Poppler allocates the raster.
+                convert_kwargs["size"] = _OCR_LONG_EDGE
             images = convert_from_path(str(safe_path), **convert_kwargs)
+            if len(images) != batch_end - batch_start + 1:
+                raise RuntimeError("Incomplete PDF render")
             for offset, page_img in enumerate(images):
                 yield batch_start + offset, page_count, page_img
 
