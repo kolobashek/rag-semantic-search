@@ -49,8 +49,17 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import numpy as np
-from rag_catalog.ui import helpers, login_stats, nice_app
+from rag_catalog.ui import explorer_view, helpers, login_stats, nice_app
 import time
+read_directory = explorer_view.read_cloud_directory
+def gated_directory(*args):
+    if not Path('files-release').exists():
+        Path('files-started').touch()
+        until = time.monotonic() + 15
+        while not Path('files-release').exists() and time.monotonic() < until:
+            time.sleep(.03)
+    return read_directory(*args)
+explorer_view.read_cloud_directory = gated_directory
 read_stats = login_stats._read_login_screen_stats
 def gated_login_stats(cfg):
     Path('stats-started').touch()
@@ -103,7 +112,32 @@ nice_app.ui.run(host='127.0.0.1', port=int(sys.argv[1]), reload=False, show=Fals
                     (tmp_path / 'stats-release').touch()
                     page.get_by_label('Пароль', exact=True).fill(contour['password'])
                     page.get_by_role('button', name='Войти', exact=True).click()
+                    original_title = page.title()
                     page.get_by_role('button', name='Файлы', exact=True).click()
+                    page.wait_for_url(url + '/explorer', wait_until='commit')
+                    deadline = time.monotonic() + 5
+                    while not (tmp_path / 'files-started').exists() and time.monotonic() < deadline:
+                        time.sleep(.03)
+                    assert (tmp_path / 'files-started').exists()
+                    assert page.request.get(url + '/api/ping', timeout=1500).ok
+                    loading = page.locator('#rag-nav-loading')
+                    playwright.expect(loading.locator('.rag-nav-files')).to_be_visible()
+                    playwright.expect(page.locator('#rag-global-busy')).to_be_hidden()
+                    assert page.title().startswith('Загрузка')
+                    assert page.evaluate('!window.navigation || !!window.navigation.transition')
+                    page.screenshot(path=str(tmp_path / 'loading-files.png'))
+                    # Back must work before the directory has arrived. Its late reply cannot take over.
+                    page.go_back(wait_until='commit')
+                    page.wait_for_url(url + '/search')
+                    playwright.expect(loading).to_be_hidden()
+                    playwright.expect(page.locator('[data-rag-screen=search]')).to_be_visible()
+                    page.go_forward(wait_until='commit')
+                    page.wait_for_url(url + '/explorer', wait_until='commit')
+                    playwright.expect(loading.locator('.rag-nav-files')).to_be_visible()
+                    (tmp_path / 'files-release').touch()
+                    playwright.expect(loading).to_be_hidden()
+                    playwright.expect(page).to_have_title(original_title)
+                    page.wait_for_function('!window.navigation?.transition')
                     folder = page.locator('[data-rag-context="explorer-item"][data-rag-type="folder"]', has_text='Документы').first
                     folder.locator('[data-rag-open]').first.wait_for(state='attached')
                     # Double-click the non-interactive row, not its existing single-click button.
@@ -149,6 +183,23 @@ nice_app.ui.run(host='127.0.0.1', port=int(sys.argv[1]), reload=False, show=Fals
                     page.get_by_role('button', name='Карточка предприятия.txt', exact=True).wait_for()
                     playwright.expect(page.locator('body')).to_have_css('overflow-y', 'hidden')
                     page.screenshot(path=str(tmp_path / 'explorer-location.png'), full_page=True)
+                    folder_url = page.url
+                    assert 'kind=folder' in folder_url
+                    depth = page.evaluate('history.length')
+                    page.go_back()
+                    page.wait_for_url(url + '/search')
+                    playwright.expect(result).to_be_visible()
+                    playwright.expect(box).to_have_value('Карточка предприятия')
+                    page.go_back()
+                    page.wait_for_url(folder_url)
+                    page.get_by_role('button', name='Карточка предприятия.txt', exact=True).wait_for()
+                    page.go_back()
+                    page.wait_for_url(url + '/explorer')
+                    playwright.expect(folder).to_be_visible()
+                    page.go_forward()
+                    page.wait_for_url(folder_url)
+                    page.get_by_role('button', name='Карточка предприятия.txt', exact=True).wait_for()
+                    assert page.evaluate('history.length') == depth
                 finally:
                     browser.close()
         finally:

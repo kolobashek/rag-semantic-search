@@ -701,7 +701,10 @@ def test_cloud_drive_explorer_bounds_each_interactive_render() -> None:
     assert 'page_folders = [item for item_type, item in page_entries if item_type == "folder"]' in source
     assert 'for folder in page_folders:' in source
     assert 'children[:_TREE_CHILD_LIMIT]' in source
-    assert 'if is_open:\n                        children, _unused_files = _cd_list_children(' in source
+    assert 'if is_open:\n                        children = data.tree.get(folder.path, [])' in source
+    reader = inspect.getsource(explorer_view.read_cloud_directory)
+    assert 'child.path in expanded' in reader
+    assert 'folders_only=True' in reader
 
 
 def test_cloud_drive_explorer_uses_progressive_loading_and_interactive_sort_headers() -> None:

@@ -2671,17 +2671,19 @@ def render_settings_screen(
                         ui.link("Открыть бота", bot_link, new_tab=True).classes("rag-link")
                 render_admin_telegram_chats(auth_db)
 
-    def navigate(key: str) -> None:
-        if key not in all_section_keys:
+    def navigate(key: str, *, push: bool = True) -> None:
+        if key not in all_section_keys or key == active[0] or state.screen != "settings":
             return
         active[0] = key
         mobile_section.set_value(key if key in mobile_items else None)
         state.settings_section = key
-        ui.run_javascript(
-            f"history.replaceState(null,'',location.pathname+location.search+'#settings-{key}')"
-        )
+        if push:
+            path = "/settings" if key == "profile" else f"/settings#settings-{key}"
+            ui.run_javascript(f"window.ragPushScreen({json.dumps(path)})")
         render_nav()
         render_section()
+        if push:
+            ui.run_javascript("requestAnimationFrame(() => window.ragHideBusy?.('settings'))")
 
     # ── Инициализация из URL-хэша (поддержка прямых ссылок) ─────────────────
     async def _init_from_hash() -> None:
@@ -2691,8 +2693,8 @@ def render_settings_screen(
                 timeout=3.0,
             )
             key = str(raw or "").strip()
-            if key and key in all_section_keys and key != active[0]:
-                navigate(key)
+            if not content_col.is_deleted and key and key in all_section_keys and key != active[0]:
+                navigate(key, push=False)
         except Exception:
             pass
 

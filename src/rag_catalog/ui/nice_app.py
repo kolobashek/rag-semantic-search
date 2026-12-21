@@ -496,6 +496,14 @@ def _build_page(
     state.screen = initial_screen
     state.explorer_path = str(Path(str(state.cfg.get("catalog_path") or "")))
     restore_session(state, on_restored=_load_user_state)
+    def restore_local_folder(path: str) -> None:
+        root = Path(state.cfg["catalog_path"]).resolve()
+        try:
+            candidate = (root / path).resolve()
+            state.explorer_path = str(candidate if candidate.is_relative_to(root) and candidate.is_dir() else root)
+        except (OSError, ValueError):
+            state.explorer_path = str(root)
+
     requested_cloud_path = str(cloud_path or "").strip().replace("\\", "/").strip("/")
     if initial_screen == "explorer" and requested_cloud_path:
         if str(cloud_kind or "").strip().lower() == "folder":
@@ -508,6 +516,8 @@ def _build_page(
             )
         if open_share:
             state.explorer_share_path = requested_cloud_path
+        if not state.cfg.get("cloud_drive_enabled"):
+            restore_local_folder(state.explorer_cd_path)
     if initial_screen == "search":
         _restore_search_recovery(state)
     _install_css(state.theme)
@@ -544,7 +554,7 @@ def _build_page(
                     icon="settings",
                     on_click=lambda: open_context_settings(),
                     color=None,
-                ).props("flat round dense aria-label='Открыть настройки'").classes("rag-header-button")
+                ).props("flat round dense data-rag-target=settings aria-label='Открыть настройки'").classes("rag-header-button")
                 settings_button.tooltip("Настройки")
                 max_account_button = ui.button(
                     icon="chat", on_click=lambda: open_max_account(state), color=None,
@@ -600,7 +610,7 @@ def _build_page(
     def screen_container(screen: str) -> Any:
         if screen not in screen_containers:
             with content:
-                container = ui.column().classes("w-full gap-5")
+                container = ui.column().classes("w-full gap-5").props(f"data-rag-screen={screen}")
                 container.set_visibility(False)
             screen_containers[screen] = container
         return screen_containers[screen]
@@ -657,18 +667,13 @@ def _build_page(
                    push_history: bool = True) -> None:
         if screen == "cloud":
             screen = "explorer"
+        close_preview_drawer()
         ui.run_javascript(
-            "window.ragShowBusy && window.ragShowBusy('Открываю экран...', { timeout: 4000, skeleton: true });"
+            f"window.ragShowBusy?.('Открываю экран…', {{navigation: {json.dumps(screen)}}});"
         )
         touch_activity()
         prev_screen = state.screen
         capture_screen_state(state, prev_screen)
-        ui.run_javascript(
-            "(() => {"
-            f"const key = 'rag-scroll-{prev_screen}';"
-            "try { sessionStorage.setItem(key, String(window.scrollY || document.documentElement.scrollTop || 0)); } catch(e) {}"
-            "})();"
-        )
         if close_drawer:
             try:
                 drawer.set_value(False)
@@ -678,8 +683,9 @@ def _build_page(
         if restore:
             restore_screen_state(state, screen)
         if push_history:
-            route = (_explorer_view.cloud_folder_route(state.explorer_cd_path)
-                     if screen == "explorer" else APP_SCREEN_ROUTES[screen])
+            route = _explorer_view.explorer_route(state) if screen == "explorer" else APP_SCREEN_ROUTES[screen]
+            if screen == "settings" and state.settings_section and state.settings_section != "profile":
+                route += "#settings-" + quote(state.settings_section, safe="")
             ui.run_javascript(f"window.ragPushScreen({json.dumps(route)})")
         _log_app_event(state, "navigation", "open_screen", details={"screen": screen})
         render()
@@ -687,10 +693,11 @@ def _build_page(
     def go_settings_section(section: str, *, close_drawer: bool = False) -> None:
         state.settings_section = section
         mark_screen_dirty("settings")
-        set_screen("settings", close_drawer=close_drawer)
+        set_screen("settings", close_drawer=close_drawer, restore=False)
 
     def open_context_settings() -> None:
         if state.screen == "settings":
+            finish_screen("settings")
             return
         section = {
             "explorer": "explorer",
@@ -705,6 +712,7 @@ def _build_page(
             if service is not None:
                 node = _cd_registry_node_for_search_item(state.cfg, service, {"full_path": value})
                 if node is None:
+                    ui.run_javascript("window.ragHideBusy?.('explorer')")
                     ui.notify("Местоположение документа в облаке не найдено.", type="warning")
                     return
                 go_cloud_explorer_path(node.path, is_folder=not hasattr(node, "folder_id"))
@@ -739,11 +747,17 @@ def _build_page(
         args = event.args if isinstance(event.args, dict) else {}
         screen = next((key for key, route in APP_SCREEN_ROUTES.items() if route == args.get("route")), None)
         if not screen:
+            ui.run_javascript("window.ragHideBusy?.()")
             return
         if screen == "explorer" and can_open_screen(state.current_user, screen):
             path = str(args.get("path") or "").strip().replace("\\", "/").strip("/")
+            if not state.cfg.get("cloud_drive_enabled"):
+                restore_local_folder(path)
             state.explorer_share_path = path if args.get("share") is True else ""
             go_cloud_explorer_path(path, is_folder=args.get("kind") == "folder", push_history=False)
+        elif screen == "settings":
+            state.settings_section = str(args.get("section") or "profile")
+            set_screen(screen, restore=False, push_history=False)
         else:
             set_screen(screen, push_history=False)
 
@@ -848,7 +862,11 @@ def _build_page(
             if state.current_user:
                 ui.button("Выйти", icon="logout", on_click=do_logout, color=None).props("flat align=left no-caps").classes("rag-nav-button w-full")
 
-    def render_safely() -> None:
+    def render_safely(*, search_update: bool = True) -> None:
+        # A late search result must not clear a folder that is currently loading.
+        if search_update and state.screen != "search":
+            mark_screen_dirty("search")
+            return
         if not _client_alive():
             _log_app_event(
                 state,
@@ -1387,7 +1405,7 @@ def _build_page(
             render_safely()
 
     async def run_page_search(query: str) -> None:
-        if not _client_alive():
+        if not _client_alive() or state.screen != "search":
             return
         # NiceGUI slots belong to an asyncio task; the submitting button is rebuilt during search.
         with page_root:
@@ -1416,6 +1434,8 @@ def _build_page(
 
     async def choose_query(query: str) -> None:
         # Schedule search work outside the click event so the websocket stays responsive.
+        if state.screen != "search":
+            set_screen("search")
         schedule_search(query)
 
     def choose_query_handler(query: str) -> Any:
@@ -1891,11 +1911,8 @@ def _build_page(
                           on_click=lambda p=candidate: ui.download(p, filename=p.name))\
                     .props("unelevated dense").classes("flex-1")
                 ui.button("В проводник", icon="folder_open",
-                          on_click=lambda p=candidate: (close_preview_drawer(),
-                                                        set_screen("explorer"),
-                                                        state.__setattr__("explorer_path", str(p.parent)),
-                                                        render()))\
-                    .props("outline dense")
+                          on_click=lambda p=candidate: go_explorer(str(p)))\
+                    .props("outline dense data-rag-target=explorer")
 
         preview_drawer.classes(remove="closed")
         preview_drawer_scrim.classes(remove="closed")
@@ -2230,7 +2247,7 @@ def _build_page(
                             "В Cloud Drive",
                             icon="cloud",
                             on_click=_open_cloud_location,
-                        ).props("outline dense no-caps")
+                        ).props("outline dense no-caps data-rag-target=explorer")
                         if kind != "Каталог":
                             def _cd_preview(pth: str = cloud_path) -> None:
                                 track_result_use("cloud_preview")
@@ -2254,13 +2271,13 @@ def _build_page(
                                 track_result_use("open_folder_in_app_explorer")
                                 go_explorer(pth)
 
-                            ui.button("В проводник приложения", icon="folder_open", on_click=open_folder_in_app).props("outline dense")
+                            ui.button("В проводник приложения", icon="folder_open", on_click=open_folder_in_app).props("outline dense data-rag-target=explorer")
                         else:
                             def open_in_app_explorer(pth: str = full_path) -> None:
                                 track_result_use("open_in_app_explorer")
                                 go_explorer(pth)
 
-                            ui.button("В проводник приложения", icon="folder", on_click=open_in_app_explorer).props("outline dense")
+                            ui.button("В проводник приложения", icon="folder", on_click=open_in_app_explorer).props("outline dense data-rag-target=explorer")
                             if not is_cloud_result and p and p.exists() and p.is_file():
                                 def download_local_file(pth: Path = p) -> None:
                                     track_result_use("local_download")
@@ -2376,12 +2393,10 @@ def _build_page(
                     with ui.row().classes("w-full gap-2 flex-wrap"):
                         for folder in matched_folders:
                             def _go_folder(fp: str = folder.path) -> None:
-                                state.explorer_cd_path = fp
-                                state.screen = "explorer"
-                                render()
+                                go_cloud_explorer_path(fp, is_folder=True)
                             with ui.element("div").classes(
                                 "rag-card p-2 gap-1 flex flex-row items-center cursor-pointer hover:bg-slate-50"
-                            ).on("click", _go_folder):
+                            ).props("data-rag-target=explorer").on("click", _go_folder):
                                 ui.icon("folder", size="18px").classes("text-yellow-500")
                                 with ui.column().classes("gap-0"):
                                     ui.label(folder.name).classes("text-sm font-medium leading-tight")
@@ -2400,10 +2415,7 @@ def _build_page(
                                     return
                                 ui.notify(f"Файл «{getattr(file_row, 'name', 'Файл')}» недоступен на диске.", type="warning")
                             def _show_in_explorer(fp: str = f.path) -> None:
-                                parent = fp.rsplit("/", 1)[0] if "/" in fp else ""
-                                state.explorer_cd_path = parent
-                                state.screen = "explorer"
-                                render()
+                                go_cloud_explorer_path(fp)
                             with ui.row().classes("rag-card p-2 gap-2 items-center"):
                                 with ui.element("div").classes(
                                     "flex flex-row items-center gap-2 cursor-pointer hover:bg-slate-50 flex-1"
@@ -2417,7 +2429,7 @@ def _build_page(
                                     icon="folder_open",
                                     on_click=_show_in_explorer,
                                     color=None,
-                                ).props("flat round dense").tooltip("Показать в Cloud Drive")
+                                ).props("flat round dense data-rag-target=explorer").tooltip("Показать в Cloud Drive")
                                 if f.storage_key:
                                     ui.button(
                                         icon="visibility",
@@ -2697,9 +2709,10 @@ def _build_page(
             ).props("outline no-caps").classes("w-full mt-1")
 
 
-    def render_explorer_screen() -> None:
+    def render_explorer_screen(directory=None) -> None:
         _explorer_view.render_explorer_screen(
             state,
+            directory=directory,
             render_fn=render,
             go_explorer_fn=go_explorer,
             open_file_viewer_fn=open_file_viewer,
@@ -2707,6 +2720,62 @@ def _build_page(
             choose_query_fn=choose_query,
             query_handler=choose_query_handler,
         )
+
+    def finish_screen(current_screen: str) -> None:
+        if _client_alive():
+            ui.run_javascript(
+                "requestAnimationFrame(() => {"
+                f"window.ragHideBusy && window.ragHideBusy({json.dumps(current_screen)});"
+                "});"
+            )
+
+    def load_cloud_screen(target) -> None:
+        # A new render deletes this marker even if the user reopens the same folder.
+        marker = ui.element("div").classes("hidden")
+        path, token = state.explorer_cd_path, state.auth_token
+        user = dict(state.current_user)
+        expanded = set(state.explorer_tree_open)
+        ui.run_javascript("window.ragShowBusy?.('Загружаю файлы…', {navigation:'explorer'})")
+
+        def current() -> bool:
+            return (_client_alive() and not marker.is_deleted and state.screen == "explorer"
+                    and state.explorer_cd_path == path and state.auth_token == token
+                    and _username(state) == user["username"])
+
+        async def load() -> None:
+            if not current():
+                return
+            try:
+                directory = await run.io_bound(
+                    _explorer_view.read_cloud_directory, state.cfg, user, path, expanded,
+                )
+                if not current():
+                    return
+                fresh_user = await run.io_bound(_get_auth_db(state).get_user_by_session, token)
+                if not current():
+                    return
+                if not fresh_user or fresh_user != user:
+                    render()
+                    return
+                with target:
+                    render_explorer_screen(directory)
+            except Exception as exc:
+                if not current():
+                    return
+                denied = isinstance(exc, PermissionError)
+                if not denied:
+                    logger.exception("Could not load Cloud Drive folder")
+                with target:
+                    ui.label("Папка недоступна для этой учётной записи." if denied else
+                             "Не удалось загрузить список файлов.").classes("text-negative")
+                    ui.button("Повторить", icon="refresh", on_click=render)
+                    ui.button("В корень", icon="home", on_click=lambda: go_cloud_explorer_path(""))
+            finally:
+                if current():
+                    marker.delete()
+                    finish_screen("explorer")
+
+        ui.timer(0, load, once=True)
 
     def render_index_screen() -> None:
         _index_view.render_index_screen(
@@ -3157,7 +3226,7 @@ def _build_page(
             rendered_identity[0] = identity
         if state.current_user and not can_open_screen(state.current_user, state.screen):
             state.screen = "search" if can_use_catalog(state.current_user) else "shifts"
-            ui.run_javascript(f"history.replaceState(null, '', '/{state.screen}')")
+            ui.run_javascript(f"window.ragReplaceScreen('/{state.screen}')")
         update_page_mode()
         header_title.set_text({
             **APP_SCREEN_TITLES,
@@ -3192,6 +3261,7 @@ def _build_page(
         current_screen = state.screen
         capture_screen_state(state, current_screen)
         if state.current_user is None:
+            ui.run_javascript("window.ragHideBusy?.()")
             content.clear()
             screen_containers.clear()
             initialized_screens.clear()
@@ -3221,6 +3291,7 @@ def _build_page(
                 render_login_screen()
             return
         if int((state.current_user or {}).get("must_change_password") or 0):
+            ui.run_javascript("window.ragHideBusy?.()")
             content.clear()
             screen_containers.clear()
             initialized_screens.clear()
@@ -3292,6 +3363,7 @@ def _build_page(
                 "has_error": bool(state.search_error),
             },
         )
+        loading_files = rebuild and current_screen == "explorer" and state.cfg.get("cloud_drive_enabled")
         if rebuild:
             target.clear()
             with target:
@@ -3300,7 +3372,10 @@ def _build_page(
                         drawer.set_visibility(True)
                     except Exception:
                         pass
-                    render_explorer_screen()
+                    if loading_files:
+                        load_cloud_screen(target)
+                    else:
+                        render_explorer_screen()
                 elif state.screen == "index":
                     render_index_screen()
                 elif state.screen == "settings":
@@ -3316,17 +3391,8 @@ def _build_page(
             initialized_screens.add(current_screen)
             dirty_screens.discard(current_screen)
         active_screen_ref[0] = current_screen
-        if _client_alive():
-            try:
-                ui.run_javascript(
-                    "requestAnimationFrame(() => {"
-                    f"const v = Number(sessionStorage.getItem('rag-scroll-{current_screen}') || 0);"
-                    "if (Number.isFinite(v) && v > 0) window.scrollTo({top:v, behavior:'instant'});"
-                    f"window.ragHideBusy && window.ragHideBusy({json.dumps(current_screen)});"
-                    "});"
-                )
-            except Exception:
-                pass
+        if not loading_files:
+            finish_screen(current_screen)
         _log_app_event(
             state,
             "diagnostics",
@@ -3357,7 +3423,7 @@ def _build_page(
 
     with ui.element("div").classes("rag-context-action-hidden"):
         ui.button(
-            on_click=lambda: (mark_screen_dirty(state.screen), render_safely()),
+            on_click=lambda: (mark_screen_dirty(state.screen), render_safely(search_update=False)),
             color=None,
         ).props("data-rag-refresh-screen")
         ui.button(

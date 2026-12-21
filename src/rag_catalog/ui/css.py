@@ -21,6 +21,34 @@ def _install_interaction_javascript() -> None:
         ui.run_javascript(_INTERACTION_SCRIPT_CACHE)
 
 
+def _navigation_skeleton() -> str:
+    def bar(width: str, height: int = 12) -> str:
+        return f'<span class="rag-shimmer" style="width:{width};height:{height}px"></span>'
+
+    tree = "".join(f'<div>{bar("18px", 16)}{bar(w)}</div>' for w in ("62%", "44%", "55%", "39%", "60%", "50%"))
+    files = "".join(
+        f'<div>{bar("28px", 32)}{bar(w)}{bar("14%")}{bar("8%")}</div>'
+        for w in ("35%", "48%", "37%", "54%", "42%", "32%", "46%", "38%", "51%", "36%")
+    )
+    return f"""
+        <div id="rag-nav-loading" role="status" aria-live="polite">
+          <span class="sr-only"></span>
+          <div class="rag-nav-files" aria-hidden="true">
+            <div class="rag-nav-tools">{bar("30px", 30)}{bar("30px", 30)}{bar("32%", 36)}{bar("16%", 34)}{bar("12%", 34)}</div>
+            <div class="rag-nav-grid">
+              <div class="rag-card rag-nav-tree">{bar("42%", 10)}{tree}</div>
+              <div class="rag-card rag-nav-list">{bar("24%", 16)}{files}</div>
+              <div class="rag-card rag-nav-details">{bar("45%")}{bar("100%", 148)}{bar("78%")}{bar("54%")}</div>
+            </div>
+          </div>
+          <div class="rag-nav-search" aria-hidden="true">
+            {bar("100%", 64)}{bar("67%", 40)}{bar("36%", 20)}
+            {bar("100%", 128)}{bar("100%", 128)}{bar("100%", 128)}
+          </div>
+        </div>
+    """
+
+
 def _install_css(initial_theme: str = "light") -> None:
     global _INTERACTION_SCRIPT_CACHE
 
@@ -2057,6 +2085,41 @@ def _install_css(initial_theme: str = "light") -> None:
         }
 
         /* === SHIMMER ANIMATION === */
+        #rag-nav-loading {
+          display: none; position: fixed; inset: 64px 0 0; z-index: 980;
+          background: var(--rag-bg); overflow: hidden;
+        }
+        #rag-nav-loading[data-screen] { display: block; }
+        #rag-nav-loading:not([data-screen="explorer"]):not([data-screen="search"]) {
+          height: 3px; background: var(--rag-accent);
+        }
+        .rag-nav-files, .rag-nav-search { display: none; margin: auto; width: min(1500px, calc(100vw - 48px)); }
+        [data-screen="explorer"] > .rag-nav-files { display: block; }
+        [data-screen="search"] > .rag-nav-search { display: grid; max-width: 1024px; padding-top: 20px; gap: 20px; }
+        #rag-nav-loading .rag-shimmer { display: block; flex-shrink: 0; border-radius: 6px; }
+        .rag-nav-tools, .rag-nav-grid > div > div { display: flex; align-items: center; gap: 12px; }
+        .rag-nav-tools { height: 80px; }
+        .rag-nav-tools span:nth-child(4), .rag-nav-list > div span:nth-child(3) { margin-left: auto; }
+        .rag-nav-grid {
+          display: grid; grid-template-columns: minmax(220px,260px) minmax(0,1fr) minmax(220px,280px);
+          height: calc(100dvh - 164px); gap: 12px;
+        }
+        .rag-nav-grid > div { overflow: hidden; padding: 18px 14px; }
+        .rag-nav-grid > div > span { margin-bottom: 18px; }
+        .rag-nav-tree > div { height: 38px; }
+        .rag-nav-list > div { height: 56px; border-top: 1px solid var(--rag-border); }
+        @media (max-width: 1400px) {
+          .rag-nav-grid { grid-template-columns: minmax(220px,260px) minmax(0,1fr); }
+          .rag-nav-details { display: none; }
+        }
+        @media (max-width: 760px) {
+          .rag-nav-grid { grid-template-columns: minmax(0,1fr); }
+          .rag-nav-tree, .rag-nav-tools span:last-child, .rag-nav-list > div span:last-child { display: none !important; }
+          .rag-nav-files, .rag-nav-search { width: calc(100vw - 20px); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          #rag-nav-loading .rag-shimmer { animation: none; }
+        }
         @keyframes rag-shimmer {
           0%   { background-position: 200% 0; }
           100% { background-position: -200% 0; }
@@ -3138,5 +3201,5 @@ def _install_css(initial_theme: str = "light") -> None:
           </span>
         </div>
         <div id="rag-global-context-menu" class="rag-context-menu" role="menu"></div>
-        """
+        """ + _navigation_skeleton()
     )

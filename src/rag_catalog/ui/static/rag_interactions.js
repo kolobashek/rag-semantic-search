@@ -1,72 +1,127 @@
 (() => {
+  // This script can be installed from the document head and again on NiceGUI connect.
   if (!window.ragPushScreen) {
-    const route = () => location.pathname + location.search;
+    const route = () => location.pathname + location.search + location.hash;
+    const screenOf = url => new URL(url, location.href).pathname.slice(1);
+    const busy = document.getElementById('rag-global-busy');
+    const skeleton = document.getElementById('rag-nav-loading');
     let renderedRoute = route();
-    window.ragPushScreen = (path) => {
-      if (route() !== path) {
-        history.replaceState({ ...history.state, ragScreen: true }, '');
-        history.pushState({ ragScreen: true }, '', path);
+    let pending = null;
+    let busyTimer;
+    let pushing = false;
+    let restoreY = null;
+    const scrollPositions = new Map();
+    const rememberScroll = () => {
+      scrollPositions.set(renderedRoute, window.scrollY);
+      if (scrollPositions.size > 100) scrollPositions.delete(scrollPositions.keys().next().value);
+    };
+
+    window.ragHideBusy = (screen) => {
+      if (screen && pending && pending.screen !== screen) return;
+      clearTimeout(busyTimer);
+      busy.classList.remove('show');
+      if (!pending) return;
+      const previous = pending;
+      pending = null;
+      delete skeleton.dataset.screen;
+      skeleton.firstElementChild.textContent = '';
+      document.querySelector('.rag-page')?.removeAttribute('aria-busy');
+      document.title = previous.title;
+      if (restoreY !== null) {
+        window.scrollTo({top: restoreY, behavior: 'instant'});
+        restoreY = null;
       }
+      previous.finish();
+    };
+
+    window.ragShowBusy = (label = 'Выполняется...', options = {}) => {
+      const screen = options.navigation;
+      if (pending && (!screen || pending.screen === screen)) return;
+      if (pending) window.ragHideBusy();
+      clearTimeout(busyTimer);
+      if (screen) {
+        rememberScroll();
+        busy.classList.remove('show');
+        let finish;
+        const done = new Promise(resolve => { finish = resolve; });
+        pending = {screen, title: document.title, done, finish};
+        document.title = 'Загрузка… · ' + pending.title;
+        skeleton.dataset.screen = screen;
+        skeleton.firstElementChild.textContent = label;
+        document.querySelector('.rag-page')?.setAttribute('aria-busy', 'true');
+      } else {
+        busy.querySelector('.rag-busy-label').textContent = label;
+        busy.classList.add('show');
+      }
+      busyTimer = setTimeout(() => window.ragHideBusy(), options.timeout || (screen ? 90000 : 1200));
+    };
+
+    // Tell supporting browsers when our same-document navigation actually finishes.
+    // Leave downloads, external URLs, reloads and other history mutations alone.
+    window.navigation?.addEventListener('navigate', event => {
+      if (!event.canIntercept || !event.destination.sameDocument) return;
+      const traverse = event.navigationType === 'traverse';
+      if (!pushing && !traverse) return;
+      const url = new URL(event.destination.url);
+      if (!/^\/(search|explorer|shifts|settings|index|stats|jobs)$/.test(url.pathname)) return;
+      if (traverse && url.pathname + url.search + url.hash === renderedRoute) return;
+      const screen = screenOf(url);
+      if (traverse) window.ragShowBusy('Загрузка…', {navigation: screen});
+      const task = pending;
+      if (!task || task.screen !== screen) return;
+      event.intercept({scroll: 'manual', focusReset: 'manual', handler: () => task.done});
+      event.signal.addEventListener('abort', () => {
+        if (pending === task) window.ragHideBusy();
+      }, {once: true});
+    });
+
+    window.ragReplaceScreen = (path) => {
+      window.ragHideBusy();
+      history.replaceState({ragScreen: true}, '', path);
       renderedRoute = route();
     };
-    // Restore the screen without rebuilding the NiceGUI client or adding a history entry.
+    window.ragPushScreen = (path) => {
+      if (route() === path) return;
+      const screen = screenOf(path);
+      window.ragShowBusy('Загрузка…', {navigation: screen});
+      history.replaceState({ ...history.state, ragScreen: true }, '');
+      renderedRoute = path;
+      restoreY = screen === 'search' ? scrollPositions.get(path) || 0 : 0;
+      pushing = true;
+      try {
+        history.pushState({ragScreen: true}, '', path);
+      } finally {
+        pushing = false;
+        renderedRoute = route();
+      }
+    };
     window.addEventListener('popstate', (event) => {
       if (!event.state?.ragScreen || route() === renderedRoute) return;
+      window.ragShowBusy('Загрузка…', {navigation: screenOf(location.href)});
       renderedRoute = route();
+      restoreY = scrollPositions.get(renderedRoute) || 0;
       const params = new URLSearchParams(location.search);
       emitEvent('rag_history_screen', {
         route: location.pathname, path: params.get('path') || '',
         kind: params.get('kind') || '', share: params.get('share') === '1',
+        section: location.hash.replace(/^#settings-/, ''),
       });
     });
-  }
-  let busyTimer = null;
-  let navigationTarget = null;
-  const busy = () => document.getElementById('rag-global-busy');
 
-  window.ragShowBusy = (label = 'Выполняется...', options = {}) => {
-    const el = busy();
-    if (!el) return;
-    if (navigationTarget && !options.navigation) return;
-    if (options.navigation) navigationTarget = options.navigation;
-    const text = el.querySelector('.rag-busy-label');
-    if (text) text.textContent = String(label || 'Выполняется...');
-    el.classList.add('show');
-    if (busyTimer) window.clearTimeout(busyTimer);
-    const timeout = Number(options.timeout || 1800);
-    if (timeout > 0) {
-      busyTimer = window.setTimeout(() => window.ragHideBusy(), timeout);
-    }
-  };
-
-  window.ragHideBusy = (screen) => {
-    if (screen && navigationTarget && navigationTarget !== screen) return;
-    navigationTarget = null;
-    const el = busy();
-    if (!el) return;
-    if (busyTimer) window.clearTimeout(busyTimer);
-    busyTimer = null;
-    el.classList.remove('show');
-  };
-
-  const clickBusy = (event) => {
-    const target = event.target.closest('button, .q-btn, [role="button"], a[href]');
-    if (!target) return;
-    if (target.closest('.q-menu, .rag-context-menu')) return;
-    if (target.disabled || target.getAttribute('aria-disabled') === 'true') return;
-    const raw = target.innerText || target.getAttribute('aria-label') || target.getAttribute('title') || '';
-    const label = raw.trim().replace(/\s+/g, ' ').slice(0, 64) || 'Выполняется...';
-    const usage = target.getAttribute('data-rag-usage') || '';
-    if (usage.startsWith('navigation.')) {
-      window.ragShowBusy('Открываю: ' + label, { navigation: usage.slice(11), timeout: 90000 });
-    } else {
-      window.ragShowBusy(label, { timeout: 1200 });
-    }
-  };
-
-  if (!window.__ragBusyInstalled) {
-    window.__ragBusyInstalled = true;
+    const clickBusy = (event) => {
+      const target = event.target.closest('button, .q-btn, [role="button"], a[href], [data-rag-target]');
+      if (!target || target.closest('.q-menu, .rag-context-menu, .rag-shift-sort, [aria-haspopup="true"], [data-rag-local]')) return;
+      if (target.disabled || target.getAttribute('aria-disabled') === 'true') return;
+      const raw = target.getAttribute('aria-label') || target.querySelector('.block')?.textContent ||
+        target.getAttribute('title') || target.innerText || '';
+      const label = raw.trim().replace(/\s+/g, ' ').slice(0, 64) || 'Выполняется...';
+      const usage = target.getAttribute('data-rag-usage') || '';
+      const screen = usage.startsWith('navigation.') ? usage.slice(11) : target.dataset.ragTarget;
+      if (screen) window.ragShowBusy('Открываю: ' + label, {navigation: screen});
+      else window.ragShowBusy(label);
+    };
     document.addEventListener('click', clickBusy, true);
+    window.addEventListener('pagehide', () => window.ragHideBusy());
   }
 
   const installDiagnostics = () => {
@@ -114,6 +169,7 @@
       if (socketAttached || !socket || typeof socket.on !== 'function') return false;
       socketAttached = true;
       socket.on('disconnect', () => {
+        window.ragHideBusy();
         disconnectedAt = Date.now();
         send('socket_disconnect');
       });

@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -121,6 +122,66 @@ def cloud_folder_route(path: str) -> str:
     return "/explorer?path=" + quote(path, safe="") + "&kind=folder" if path else "/explorer"
 
 
+def explorer_route(state: PageState) -> str:
+    if state.cfg.get("cloud_drive_enabled"):
+        return cloud_folder_route(state.explorer_cd_path)
+    root = Path(state.cfg["catalog_path"]).resolve()
+    relative = _safe_explorer_path(state).resolve().relative_to(root)
+    return cloud_folder_route(relative.as_posix() if relative.parts else "")
+
+
+@dataclass
+class CloudDirectory:
+    service: CloudDriveService
+    folders: list
+    files: list
+    direct_shares: list
+    breadcrumbs: list
+    root: Any
+    tree: dict[str, list]
+    writable: bool
+    trash: list
+    restorable: set[str]
+
+
+def read_cloud_directory(cfg, user, path: str, expanded: set[str]) -> CloudDirectory:
+    """Read an ACL-filtered directory in a worker without touching the NiceGUI client."""
+    service = _cd_get_service(cfg)
+    if service is None:
+        raise RuntimeError("Cloud Drive unavailable")
+
+    def allowed(folder, level="viewer"):
+        return _cd_registry_acl_allows(cfg, user, folder, service=service, required_level=level)
+
+    is_trash = path == "__trash__"
+    current = "" if is_trash else path
+    if current and not allowed(current):
+        raise PermissionError("Папка недоступна для этой учётной записи.")
+    folders, files = _cd_list_children(service, current, cfg=cfg, user=user, raise_on_error=True)
+    shares = _cd_direct_shares(cfg, user, service) if not path else []
+    breadcrumbs = [item for item in _cd_breadcrumb_chain(service, current)
+                   if item.is_root or item.path == current or allowed(item.path)]
+    root = service.registry.get_root_folder()
+    # Follow only visible ancestors, never arbitrary paths from the saved tree state.
+    tree = {current: list(folders)}
+    if root:
+        expanded = expanded | {root.path} | {item.path for item in breadcrumbs}
+        pending = [root]
+        seen = set()
+        while pending:
+            node = pending.pop()
+            if node.path in seen:
+                continue
+            seen.add(node.path)
+            if node.path not in tree:
+                tree[node.path], _ = _cd_list_children(service, node.path, cfg=cfg, user=user, folders_only=True)
+            pending.extend(child for child in tree[node.path] if child.path in expanded)
+    trash = _cd_visible_trash(cfg, user, service, limit=250) if is_trash else []
+    editable = _cd_registry_acl_filter(cfg, user, trash, service=service, required_level="editor") if trash else []
+    return CloudDirectory(service, folders, files, shares, breadcrumbs, root, tree,
+                          not is_trash and allowed(current, "editor"), trash, {item["path"] for item in editable})
+
+
 _DATE_FILTERS = {0: "Любая дата", 1: "За сутки", 7: "За 7 дней", 30: "За 30 дней"}
 _SIZE_FILTERS = {"all": "Любой размер", "small": "До 1 МиБ", "medium": "От 1 до 10 МиБ", "large": "От 10 МиБ"}
 
@@ -148,6 +209,7 @@ def _cloud_node_modified_label(node: Any) -> str:
 def render_explorer_screen(
     state: PageState,
     *,
+    directory: CloudDirectory | None = None,
     render_fn: Callable,
     go_explorer_fn: Callable,
     open_file_viewer_fn: Callable,
@@ -340,23 +402,14 @@ def render_explorer_screen(
 
     # ── Explorer / Cloud Drive screen ─────────────────────────────────────────
 
-    def _render_cd_explorer(page_state: PageState, svc: "CloudDriveService") -> None:  # noqa: PLR0912,PLR0915
+    def _render_cd_explorer(page_state: PageState, data: CloudDirectory) -> None:  # noqa: PLR0912,PLR0915
         """Registry-backed Cloud Drive explorer screen."""
         from rag_catalog.core.cloud_drive.models import CloudDriveFile, CloudDriveFolder  # noqa: PLC0415
 
         if page_state.explorer_view not in {"Таблица", "Список"}:
             page_state.explorer_view = "Таблица"
 
-        try:
-            fresh_user = _get_auth_db(page_state).get_user(username=_username(page_state))
-            if not fresh_user or fresh_user.get("status") != "active":
-                ui.label("Доступ к кабинету изменён. Войдите заново.").classes("text-negative")
-                return
-            page_state.current_user = fresh_user
-        except Exception:
-            ui.label("Не удалось проверить доступ. Повторите загрузку.").classes("text-negative")
-            ui.button("Повторить", icon="refresh", on_click=render_fn)
-            return
+        svc = data.service
 
         def _cd_can(path: str, level: str = "viewer") -> bool:
             return _cd_registry_acl_allows(page_state.cfg, page_state.current_user, path,
@@ -742,6 +795,8 @@ def render_explorer_screen(
                         if is_folder and page_state.explorer_cd_path == node_path:
                             parent = node_path.rsplit("/", 1)[0] if "/" in node_path else ""
                             page_state.explorer_cd_path = parent
+                            if page_state.screen == "explorer":
+                                ui.run_javascript(f"window.ragReplaceScreen({json.dumps(cloud_folder_route(parent))})")
                         render_fn()
                     except Exception as exc:
                         ui.notify(f"Ошибка удаления: {exc}", type="negative")
@@ -1416,25 +1471,9 @@ def render_explorer_screen(
         _is_trash_view = cd_path == "__trash__"
         if _is_trash_view:
             cd_path = ""  # don't pass __trash__ to backend helpers
-        if cd_path and not _cd_can(cd_path):
-            ui.label("Папка недоступна для этой учётной записи.").classes("text-negative")
-            ui.button("В корень", icon="home", on_click=lambda: _cd_open_folder(""))
-            return
-        can_write = not _is_trash_view and _cd_can(cd_path, "editor")
-        try:
-            child_folders, child_files = _cd_list_children(
-                svc, cd_path, cfg=page_state.cfg, user=page_state.current_user, raise_on_error=True,
-            )
-            direct_shares = (_cd_direct_shares(page_state.cfg, page_state.current_user, svc)
-                             if not cd_path and not _is_trash_view else [])
-            breadcrumbs = [item for item in _cd_breadcrumb_chain(svc, cd_path)
-                           if item.is_root or item.path == cd_path or _cd_can(item.path)]
-            root_folder = svc.registry.get_root_folder()
-        except Exception:
-            ui.label("Не удалось загрузить список файлов.").classes("text-negative")
-            ui.button("Повторить", icon="refresh", on_click=render_fn)
-            ui.button("В корень", icon="home", on_click=lambda: _cd_open_folder(""))
-            return
+        can_write = data.writable
+        child_folders, child_files = data.folders, data.files
+        direct_shares, breadcrumbs, root_folder = data.direct_shares, data.breadcrumbs, data.root
 
         def _render_cd_header_breadcrumbs() -> None:
             if page_state.header_breadcrumbs is None:
@@ -1790,13 +1829,7 @@ def render_explorer_screen(
                     children: List[CloudDriveFolder] = []
                     omitted_children = 0
                     if is_open:
-                        children, _unused_files = _cd_list_children(
-                            svc,
-                            folder.path,
-                            cfg=page_state.cfg,
-                            user=page_state.current_user,
-                            folders_only=True,
-                        )
+                        children = data.tree.get(folder.path, [])
                         if not page_state.explorer_show_hidden:
                             children = [child for child in children if not _is_hidden("cd", child.path)]
                         required_children = [child for child in children if child.path in ancestor_paths]
@@ -1911,14 +1944,7 @@ def render_explorer_screen(
                     ui.label("Корзина").classes("text-xl font-semibold flex-1")
                     ui.button("В корень", icon="arrow_back", on_click=lambda: _cd_open_folder("")).props("flat dense no-caps")
                     ui.button(icon="refresh", on_click=render_fn, color=None).props("flat round dense").tooltip("Обновить")
-                try:
-                    trash_items = _cd_visible_trash(page_state.cfg, page_state.current_user, svc, limit=250)
-                    editable = _cd_registry_acl_filter(page_state.cfg, page_state.current_user, trash_items,
-                                                       service=svc, required_level="editor")
-                    restorable = {item['path'] for item in editable}
-                except Exception:
-                    ui.label("Не удалось прочитать корзину.").classes("text-negative rag-card p-3")
-                    return
+                trash_items, restorable = data.trash, data.restorable
                 if not trash_items:
                     with ui.column().classes("w-full items-center justify-center py-12 gap-3"):
                         ui.icon("delete_outline", size="56px").classes("text-slate-300 dark:text-slate-600")
@@ -2260,9 +2286,8 @@ def render_explorer_screen(
 
     # ── Explorer screen body ─────────────────────────────────────────────
     # ── Cloud Drive registry mode ─────────────────────────────────────
-    _cd_svc = _cd_get_service(state.cfg)
-    if _cd_svc is not None:
-        _render_cd_explorer(state, _cd_svc)
+    if directory is not None:
+        _render_cd_explorer(state, directory)
         return
 
     # ── Legacy os-walk mode ───────────────────────────────────────────
@@ -2279,6 +2304,7 @@ def render_explorer_screen(
 
     def open_folder(path: Path) -> None:
         state.explorer_path = str(path)
+        ui.run_javascript(f"window.ragPushScreen({json.dumps(explorer_route(state))})")
         state.explorer_page = 0
         state.explorer_visible_count = _EXPLORER_PAGE_SIZE
         state.explorer_selected_paths = []

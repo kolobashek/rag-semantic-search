@@ -185,6 +185,56 @@ def test_screen_back_forward_keeps_url_and_active_screen_together(office, pages)
     assert admin.evaluate("window.historyTestMarker") is True
 
 
+def test_all_screen_routes_and_settings_history_without_reload(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, _, password = office
+    page, _ = pages
+    page.set_viewport_size({"width": 1440, "height": 900})
+    sign_in(page, url, "pilot-smoke-admin", password)
+    tabs = page.locator(".rag-hdr-nav")
+    tabs.locator(".active[data-rag-usage='navigation.shifts']").wait_for()
+    page.evaluate("window.historyTestMarker = true")
+
+    def check_screen(route):
+        screen, _, fragment = route.partition("#")
+        expect(page).to_have_url(f"{url}/{route}", timeout=15_000)
+        visible = page.locator("[data-rag-screen]:visible")
+        expect(visible).to_have_count(1, timeout=15_000)
+        expect(visible).to_have_attribute("data-rag-screen", screen, timeout=15_000)
+        if screen == "settings":
+            label = "Избранное" if fragment else "Профиль"
+            expect(visible.locator(".rag-settings-nav-item.active")).to_contain_text(label)
+            visible.locator(".rag-settings-content").get_by_text(label, exact=True).wait_for()
+        elif screen != "stats":
+            expect(tabs.locator(".active")).to_have_attribute("data-rag-usage", f"navigation.{screen}")
+        expect(page.locator("#rag-nav-loading")).to_be_hidden(timeout=15_000)
+        assert page.evaluate("window.historyTestMarker") is True
+
+    routes = ["shifts", "search", "explorer", "jobs", "index", "stats", "settings", "settings#settings-favorites"]
+    check_screen(routes[0])
+    for route in routes[1:]:
+        if route == "stats":
+            page.set_viewport_size({"width": 1024, "height": 900})
+            page.get_by_role("button", name="Открыть меню", exact=True).click()
+            page.locator(".rag-drawer [data-rag-usage='navigation.stats']").click()
+        elif route == "settings":
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.get_by_role("button", name="Открыть настройки", exact=True).click()
+        elif route == "settings#settings-favorites":
+            page.locator(".rag-settings-nav-item").get_by_text("Избранное", exact=True).click()
+        else:
+            tabs.locator(f"[data-rag-usage='navigation.{route}']").click()
+        check_screen(route)
+
+    for route in reversed(routes[:-1]):
+        page.go_back()
+        check_screen(route)
+    for route in routes[1:]:
+        page.go_forward()
+        check_screen(route)
+
+
 def test_invited_driver_only_sees_personal_telegram_and_public_qr(office, pages, tmp_path):
     _, url, auth, password = office
     admin, employee = pages
