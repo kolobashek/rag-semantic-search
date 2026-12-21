@@ -3111,6 +3111,33 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .rag-shift-sort.ordered, .rag-shift-sort:hover { color: var(--rag-accent); }
         .rag-shift-sort.ordered .rag-shift-order { opacity: 1; }
+        .rag-shift-view {
+          --shift-selection-gap: max(12px, env(safe-area-inset-bottom, 0px));
+          padding-bottom: calc(var(--shift-selection-height, 0px) + env(safe-area-inset-bottom, 0px));
+        }
+        .rag-shift-selection {
+          position: fixed;
+          z-index: 900;
+          inset: auto 0 var(--shift-selection-gap);
+          margin-inline: auto;
+          width: min(1500px, calc(100% - 48px));
+          max-height: 40dvh;
+          overflow: auto;
+          padding: 8px 12px;
+          border: 1px solid var(--rag-border-strong);
+          border-radius: 12px;
+          background: var(--rag-surface-strong);
+          color: var(--rag-text);
+          box-shadow: 0 4px 24px rgba(0, 0, 0, .23);
+        }
+        .rag-shift-selection .q-btn { padding-inline: 7px; }
+        .rag-shift-selection .q-icon.on-left { margin-right: 5px; }
+        @media (max-width: 760px) {
+          .rag-shift-selection { width: calc(100% - 16px); padding: 6px 8px; }
+          .rag-shift-selection .q-btn { font-size: 13px; padding-inline: 6px; }
+          .rag-shift-selection .rag-shift-clear .block { display: none !important; }
+          .rag-shift-selection .rag-shift-clear .q-icon { margin: 0; }
+        }
 
         .q-btn:focus-visible,
         .q-field:focus-within,

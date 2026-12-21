@@ -1000,7 +1000,7 @@ def render_work_shifts(state: PageState) -> None:
             ui.button("Расчёт за месяц", icon="payments", on_click=payroll_only)
         return
 
-    with ui.column().classes("w-full min-w-0 gap-2"):
+    with ui.column().classes("rag-shift-view w-full min-w-0 gap-2") as shift_view:
         with ui.row().classes("w-full items-center gap-2"):
             ui.label("Смены и путевые листы").classes("text-xl font-semibold mr-auto")
             with ui.row().classes("items-center gap-2"):
@@ -1131,12 +1131,18 @@ def render_work_shifts(state: PageState) -> None:
             </q-badge></q-td>''')
         table.add_slot("body-cell-conflict", """<q-td :props="props"><q-badge v-if="props.row.conflict"
             color="negative" :label="props.row.conflict" /></q-td>""")
-        with ui.row().classes("rag-shift-selection w-full flex-wrap items-center gap-1 sticky bottom-0 z-10 p-2 rounded-lg shadow-md").style(
-                "background:var(--rag-surface-strong); border:1px solid var(--rag-border-strong); max-height:40dvh; overflow:auto") as selection_bar:
+        with ui.row().classes("rag-shift-selection flex-wrap items-center gap-1").props(
+                'role=region aria-label="Действия с выбранными сменами"') as selection_bar:
+            # Keep the last row and paginator reachable even when actions wrap onto more lines.
+            ui.element("q-resize-observer").props(":debounce=0").on("resize", js_handler=f"""
+                ({{height}}) => document.getElementById('c{shift_view.id}')?.style
+                    .setProperty('--shift-selection-height', height + 'px')
+            """)
             with ui.row().classes("w-full items-center gap-2"):
                 selected_total = ui.label().classes("text-sm font-semibold mr-auto")
                 scope_hint = ui.label("Для правки и удаления выберите смены одной организации.").classes("text-sm")
-                ui.button("Снять выделение", icon="close", on_click=clear_selection).props("flat dense no-caps data-rag-local")
+                ui.button("Снять выделение", icon="close", on_click=clear_selection).classes("rag-shift-clear").props(
+                    'flat dense no-caps data-rag-local aria-label="Снять выделение"')
             action_buttons["open"] = ui.button("Открыть смену", icon="open_in_new", on_click=open_selected).props("outline no-caps")
             action_buttons["edit"] = ui.button("Изменить смену", icon="edit", on_click=lambda: edit()).props("no-caps")
             if admin:
