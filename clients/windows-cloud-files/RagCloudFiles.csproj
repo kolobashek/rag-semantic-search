@@ -15,12 +15,14 @@
     <RootNamespace>RagCloudFiles</RootNamespace>
     <ApplicationIcon>..\..\assets\brand\ico\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.6.23</Version>
-    <AssemblyVersion>0.6.23.0</AssemblyVersion>
-    <FileVersion>0.6.23.0</FileVersion>
+    <Version>0.6.25</Version>
+    <AssemblyVersion>0.6.25.0</AssemblyVersion>
+    <FileVersion>0.6.25.0</FileVersion>
     <Product>RAG Cloud Files</Product>
     <Company>TSK-NSK</Company>
     <Description>Files On-Demand client for RAG Cloud Drive</Description>
+    <SwitcherSource>$(MSBuildProjectDirectory)\..\local-switcher</SwitcherSource>
+    <SwitcherOutput>$(BaseIntermediateOutputPath)$(Configuration)\LocalSwitcher.exe</SwitcherOutput>
   </PropertyGroup>
 
   <ItemGroup>
@@ -33,10 +35,6 @@
 
   <!-- Keep the keyboard hook in its own .NET Framework process. The published
        Windows client still consists of a single updateable executable. -->
-  <PropertyGroup>
-    <SwitcherSource>$(MSBuildProjectDirectory)\..\local-switcher</SwitcherSource>
-    <SwitcherOutput>$(BaseIntermediateOutputPath)$(Configuration)\LocalSwitcher.exe</SwitcherOutput>
-  </PropertyGroup>
   <ItemGroup>
     <SwitcherInputs Include="$(SwitcherSource)\*.cs;$(SwitcherSource)\switcher.ico;$(SwitcherSource)\build.ps1" />
     <EmbeddedResource Include="$(SwitcherOutput)" LogicalName="RagCloudFiles.LocalSwitcher.exe" />

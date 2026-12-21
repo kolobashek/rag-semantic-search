@@ -795,8 +795,16 @@ packaging\install_cloud_files.ps1 -Server https://catalog.example.org
 python -m rag_catalog.cli.cloud_files_release --public-url https://catalog.example.org
 ```
 
+Если веб-модуль запущен задачей **RAG Catalog Server** в другом сеансе и
+launcher не может подтвердить его процесс, используйте
+`python -m rag_catalog.cli.launcher restart-web --via-recovery`. Ближайшая
+проверка перезапустит только веб-модуль после сверки процесса и адреса.
+Запрос действует пять минут. Результат виден в `recovery.last_web_restart`
+команды `python -m rag_catalog.cli.launcher status`. После перезапуска
+повторно проверьте оба манифеста.
+
 Для ускорения обновления всех зарегистрированных дисков Windows активных
-пользователей добавьте `--apply 0.6.23` (укажите фактическую версию).
+пользователей добавьте `--apply 0.6.25` (укажите фактическую версию).
 Отключённые ПК получат запрос при подключении. `requested` и `pending` обозначают
 запрос, `confirmed` означает свежий ответ нужной версии, а не успешную синхронизацию.
 Клиент пар папок в эту выдачу не входит.

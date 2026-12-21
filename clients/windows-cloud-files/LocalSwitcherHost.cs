@@ -33,12 +33,17 @@ internal static class LocalSwitcherHost
         return target;
     }
 
-    private static Process Launch(string arguments) =>
-        Process.Start(new ProcessStartInfo(Extract(DirectoryPath), arguments)
+    private static Process Launch(string arguments)
+    {
+        // A previous instance may have declined exit to protect unsaved changes.
+        // Use it until the user finishes editing and Windows releases its executable.
+        using Process? hosted = FindHostedInstance();
+        return Process.Start(new ProcessStartInfo(hosted is null ? Extract(DirectoryPath) : Executable, arguments)
         {
             UseShellExecute = false,
             WorkingDirectory = DirectoryPath,
         }) ?? throw new InvalidOperationException("Не удалось запустить LocalSwitcher.");
+    }
 
     public static void OpenSettings()
     {

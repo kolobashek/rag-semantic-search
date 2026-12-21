@@ -217,7 +217,11 @@ namespace LocalSwitcher
                 return PlanUndo(target, left + right.Substring(0, back), selection, target.EndPosition, target.AutomationField);
             }
             if (!auto) return PlanManual(left, right, selection, truncated);
-            return PlanForField(target, left, selection, truncated, paragraphStart, true, prose);
+            Change planned = PlanForField(target, left, selection, truncated, paragraphStart, true, prose);
+            // Avoid leaving a partially converted word on PCs without the destination layout.
+            if (planned != null && planned.SwitchLayout && InputNative.FindLayout(planned.ToRussian) == IntPtr.Zero)
+                return null;
+            return planned;
         }
 
         private static bool ManualEmptyDocument(string document)

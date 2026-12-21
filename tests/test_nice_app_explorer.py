@@ -19,6 +19,7 @@ import rag_catalog.ui.explorer_view as explorer_view
 import rag_catalog.ui.helpers as ui_helpers
 import rag_catalog.ui.state as ui_state
 import rag_catalog.ui.system as ui_system
+from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION
 from rag_catalog.core.cloud_drive.service import CloudDriveService
 from rag_catalog.core.index_state_db import IndexStateDB
 from rag_catalog.core.telemetry_db import TelemetryDB
@@ -866,6 +867,10 @@ def test_resolve_index_recovery_stage_prefers_running_stage_over_note(tmp_path) 
 
 
 def test_recover_background_tasks_restarts_dead_index_and_ocr(monkeypatch, tmp_path) -> None:
+    # Telemetry also checks worker PIDs before finalizing a run. Fixture PIDs
+    # must not depend on unrelated processes running on the test computer.
+    monkeypatch.setattr("rag_catalog.core.telemetry_db._pid_alive", lambda pid: False)
+    monkeypatch.setattr(ui_system, "_read_runtime_marker", lambda kind: None)
     db_path = tmp_path / "telemetry.db"
     db = TelemetryDB(str(db_path))
     index_run_id = db.start_index_run(
@@ -954,6 +959,7 @@ def test_recover_background_tasks_does_not_restart_when_process_is_alive(monkeyp
 
 
 def test_recover_background_tasks_does_not_restart_index_while_ocr_is_alive(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("rag_catalog.core.telemetry_db._pid_alive", lambda pid: int(pid) == 20202)
     db_path = tmp_path / "telemetry.db"
     db = TelemetryDB(str(db_path))
     index_run_id = db.start_index_run(
@@ -2277,6 +2283,7 @@ def test_browser_upload_modern_event_checks_access_again_before_commit(tmp_path,
     import asyncio
     from pathlib import Path
     from types import SimpleNamespace
+
     from rag_catalog.ui import explorer_view
 
     async def inline(fn, *args, **kwargs):
@@ -2412,7 +2419,7 @@ def test_slow_changes_timings_exclude_request_data(tmp_path, monkeypatch, caplog
 def test_sync_client_version_advertises_files_on_demand_channel() -> None:
     result = cloud_api.api_sync_client_version()
 
-    assert result["cloud_files_version"] == "0.6.23"
+    assert result["cloud_files_version"] == CLOUD_FILES_VERSION
     assert "format=cloud-files-exe" in result["cloud_files_download_url"]
     assert result["cloud_files_download_url"] == explorer_view._CLOUD_FILES_DOWNLOAD_URL
     assert isinstance(result["has_cloud_files_exe"], bool)
@@ -2434,7 +2441,7 @@ def test_explorer_exposes_files_on_demand_windows_client() -> None:
     assert "on_click=cloud_files_install_dialog.close" in source
     assert "new_tab=False" in source
     assert "format=cloud-files-exe" in explorer_view._CLOUD_FILES_DOWNLOAD_URL
-    assert "v=0.6.23" in explorer_view._CLOUD_FILES_DOWNLOAD_URL
+    assert parse_qs(urlsplit(explorer_view._CLOUD_FILES_DOWNLOAD_URL).query)["v"] == [CLOUD_FILES_VERSION]
 
 
 def test_cloud_drive_acl_revision_tracks_permissions_and_groups() -> None:

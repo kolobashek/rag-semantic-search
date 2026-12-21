@@ -146,6 +146,7 @@ namespace LocalSwitcher
         bool CorrectComposerWord(Target target, bool auto)
         {
             var hit = target.MaxWordMatch;
+            if (auto && InputNative.FindLayout(hit.ToRussian) == IntPtr.Zero) return false;
             var session = hit.Session;
             if (composer != session || target.Window != session.Target.Window || target.Focus != session.Target.Focus ||
                 !session.Target.IsCurrent() || !Eligible(target, auto) || !NoPacketModifiers() ||
