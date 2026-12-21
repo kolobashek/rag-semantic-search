@@ -236,7 +236,7 @@ def price_lines(conn, values, old, items):
     return json.dumps(result, ensure_ascii=False)
 
 
-def conflicts(conn, rows, scope, params):
+def conflicts(conn, rows, scope, params, *, matches=None):
     if not rows:
         return
     days = {date.fromisoformat(r["work_date"]) for r in rows}
@@ -291,7 +291,9 @@ def conflicts(conn, rows, scope, params):
                     )
                 if overlap:
                     warnings.add(key[0])
-                    break
+                    if matches is None:
+                        break
+                    matches.setdefault(other["id"], {}).setdefault(row["id"], set()).add(key[0])
         row["conflict"] = ", ".join(sorted(warnings))
 
 

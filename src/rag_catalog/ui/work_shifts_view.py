@@ -15,9 +15,12 @@ from nicegui import run, ui
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_shifts
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
+from rag_catalog.core.shift_trash import RETENTION_DAYS
 from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes
 
+from .shift_batch_dialog import show_batch_edit
 from .shift_comments import comment_button, show_comments
+from .shift_trash_view import show_shift_trash
 from .shift_payroll_view import open_payroll
 from .state import PageState, _log_app_event
 from .work_shifts_admin import (edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
@@ -111,8 +114,12 @@ def render_work_shifts(state: PageState) -> None:
         manager = row.get("organization_id") in managed_orgs
         states = {r["status"] for r in rows}
         can_change = bool(rows) and all(r["organization_id"] in managed_orgs for r in rows)
+        same_scope = len({r["organization_id"] for r in rows}) == 1
+        multiple = len(rows) > 1
         allowed = {
-            "edit": status is not None, "submitted": can_change and states == {"draft"}, "delete": manager and status is not None,
+            "open": status is not None, "edit": status is not None,
+            "batch": multiple and can_change and same_scope,
+            "submitted": can_change and states == {"draft"}, "delete": can_change and same_scope,
             "approved": can_change and states <= {"draft", "submitted"}, "history": status is not None,
             "attachments": status is not None, "comments": manager and status is not None,
             "waybill": status is not None and row.get("entry_type", "vehicle") == "vehicle",
@@ -120,7 +127,14 @@ def render_work_shifts(state: PageState) -> None:
             "draft": can_change and states <= {"submitted", "approved"},
         }
         for key, button in action_buttons.items():
+            if key == "batch":
+                button.set_visibility(multiple)
+            elif key in ("open", "edit", "history", "attachments", "comments", "waybill", "print"):
+                button.set_visibility(not multiple)
             button.set_enabled(not busy and allowed[key])
+        if admin:
+            action_buttons["delete"].set_text("Удалить выбранные" if multiple else "Удалить смену")
+        scope_hint.set_visibility(multiple and can_change and not same_scope)
         selection_bar.set_visibility(bool(rows))
         selected_total.set_text(f"Выбрано: {len(rows)} · Работа: {sum(r['work_minutes'] for r in rows) / 60:g} ч · "
                                 f"Ремонт: {sum(r['repair_minutes'] for r in rows) / 60:g} ч")
@@ -666,20 +680,24 @@ def render_work_shifts(state: PageState) -> None:
 
     async def change(action):
         rows = selection()
-        if not rows or journal is None or busy or (action == "delete" and len(rows) != 1):
+        if not rows or journal is None or busy:
             return
         versions = [(r["id"], r["revision"]) for r in rows]
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg").style("background: var(--rag-surface-strong)"):
-            title = {"delete": "Удалить смену?", "draft": "Вернуть в черновик?",
+            title = {"delete": "Переместить смену в корзину?", "draft": "Вернуть в черновик?",
                      "submitted": "Отправить на проверку?", "approved": "Подтвердить смену?"}[action]
             if len(rows) > 1:
-                title = {"draft": "Вернуть выбранные смены в черновики?", "submitted": "Отправить смены на проверку?",
+                title = {"delete": "Переместить выбранные смены в корзину?",
+                         "draft": "Вернуть выбранные смены в черновики?", "submitted": "Отправить смены на проверку?",
                          "approved": "Подтвердить выбранные смены?"}[action]
                 title += f" ({len(rows)})"
             ui.label(title).classes("text-lg font-semibold")
+            if action == "delete":
+                ui.label(f"Смены вместе с путевыми листами можно восстановить в течение {RETENTION_DAYS} дней.")
             with ui.column().classes("w-full gap-2 overflow-y-auto").style("max-height: 40vh"):
                 for row in rows:
                     ui.label(f"№{row['id']} · {row['work_date']} · {row['employee_name']} · {row['equipment']} · "
+                             f"путевой лист {row['waybill_number'] or '—'} · "
                              f"{row['workplace']} · {row['hours']} ч").classes("break-words")
                     if row.get("conflict"):
                         ui.label(f"Пересечения: {row['conflict']}").classes("text-negative")
@@ -694,7 +712,8 @@ def render_work_shifts(state: PageState) -> None:
                 confirm.disable()
                 try:
                     if action == "delete":
-                        await call(journal.delete, *versions[0])
+                        await call(journal.batch_delete, versions)
+                        ui.notify(f"В корзину перемещено смен: {len(versions)}", type="positive")
                     else:
                         await call(journal.transition_many, versions, action, reason.value or "")
                     dialog.close()
@@ -706,7 +725,7 @@ def render_work_shifts(state: PageState) -> None:
 
             with ui.row():
                 ui.button("Отмена", on_click=dialog.close).props("flat")
-                confirm = ui.button("Подтвердить", on_click=execute)
+                confirm = ui.button("В корзину" if action == "delete" else "Подтвердить", on_click=execute)
         dialog.open()
 
     async def comments():
@@ -715,15 +734,15 @@ def render_work_shifts(state: PageState) -> None:
             await show_comments(journal, call, error, row["organization_id"], "shift", row["id"],
                                 f"Смена №{row['id']} · {row['work_date']} · {row['employee_name']}")
 
-    async def history():
-        row = selected()
+    async def history(*, record=None):
+        row = record or selected()
         if row is None or journal is None:
             return
         try:
             events = await call(journal.history, row["id"])
             with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl").style("background: var(--rag-surface-strong)"):
                 ui.label(f"История смены №{row['id']}").classes("text-lg font-semibold")
-                labels = dict(STATUS_LABELS, create="Создана", edit="Изменена", delete="Удалена")
+                labels = dict(STATUS_LABELS, create="Создана", edit="Изменена", delete="Удалена", restore="Восстановлена")
                 with ui.column().classes("w-full max-h-96 overflow-auto"):
                     for event in reversed(events):
                         action = event["reason"] if event["waybill_template"] else labels[event["action"]]
@@ -735,8 +754,8 @@ def render_work_shifts(state: PageState) -> None:
         except Exception as exc:
             error(exc)
 
-    async def attachments():
-        row = selected()
+    async def attachments(*, record=None):
+        row = record or selected()
         if row is None or journal is None:
             return
         try:
@@ -806,13 +825,77 @@ def render_work_shifts(state: PageState) -> None:
         except Exception as exc:
             error(exc)
 
-    async def issue_waybill():
-        row = selected()
+    async def issue_waybill(*, record=None):
+        row = record or selected()
         if row and journal:
-            table.selected = []
-            table.update()
-            update_actions()
+            if record is None:
+                clear_selection()
             await show_shift_waybill(journal, call, row, edit, row["organization_id"] in managed_orgs, refresh, error)
+
+    async def open_selected():
+        row = selected()
+        if row:
+            await open_record(row["id"])
+
+    def clear_selection():
+        table.selected = []
+        table.update()
+        update_actions()
+
+    async def open_record(shift_id, *, waybill=False):
+        if busy or journal is None:
+            return
+        try:
+            row = await call(journal.get, shift_id)
+            if waybill and row["entry_type"] == "vehicle":
+                await issue_waybill(record=row)
+                return
+            events = await call(journal.history, shift_id)
+        except Exception as exc:
+            error(exc)
+            return
+        with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl").style("background:var(--rag-surface-strong)"):
+            with ui.row().classes("w-full items-center gap-2"):
+                ui.label(f"Смена №{shift_id} · {row['work_date']}").classes("text-lg font-semibold mr-auto")
+                ui.badge(STATUS_LABELS[row["status"]])
+                ui.button(icon="close", on_click=dialog.close).props('flat round dense aria-label="Закрыть карточку"')
+            ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
+            with ui.column().classes("w-full gap-2 overflow-auto").style("max-height:50vh"):
+                with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 w-full gap-3"):
+                    for label, key in (("Сотрудник", "employee_name"), ("Номер смены", "shift_number"),
+                                       ("Техника", "equipment"), ("Госномер", "registration_number"),
+                                       ("Организация", "organization"), ("Контрагент", "partner"),
+                                       ("Объект", "workplace"), ("Путевой лист", "waybill_number"),
+                                       ("Назначенный сотрудник", "assigned_employee_name"),
+                                       ("Назначенная техника", "assigned_equipment"), ("Начало", "time_from"),
+                                       ("Окончание", "time_to"), ("Рейсы", "trips"), ("Другие виды", "extra_time")):
+                        if row.get(key):
+                            with ui.column().classes("min-w-0 gap-0"):
+                                ui.label(label).classes("rag-meta")
+                                ui.label(str(row[key])).classes("break-words w-full")
+                ui.separator()
+                ui.label(" · ".join(f"{label} {row[key] // 60}:{row[key] % 60:02}" for label, key in
+                                    (("Работа", "work_minutes"), ("Ремонт", "repair_minutes"), ("Перерывы", "break_minutes"))))
+                for line in json.loads(row["work_lines"]):
+                    ui.label(f"{line['work']} · {line['quantity']} {line['unit']}")
+                for line in json.loads(row["cargo_lines"]):
+                    ui.label(f"ТН {line['number']} · {line['kg']} кг")
+                if row["comment"]:
+                    ui.label(row["comment"]).classes("whitespace-pre-wrap break-words w-full")
+            with ui.row().classes("w-full items-center gap-1"):
+                if row["organization_id"] in managed_orgs:
+                    comment_button(journal, call, error, row["organization_id"], "shift", shift_id,
+                                   f"Смена №{shift_id} · {row['work_date']} · {row['employee_name']}")
+                ui.button("История", icon="history", on_click=lambda: history(record=row)).props("flat no-caps")
+                ui.button("Фото и сканы", icon="attach_file", on_click=lambda: attachments(record=row)).props("flat no-caps")
+                if row["entry_type"] == "vehicle":
+                    ui.button("Путевой лист", icon="description", on_click=lambda: dialog.submit("waybill")).props("outline no-caps")
+                ui.button("Изменить", icon="edit", on_click=lambda: dialog.submit("edit")).props("no-caps")
+        choice = await dialog
+        if choice == "edit":
+            await edit(shift_id=shift_id)
+        elif choice == "waybill":
+            await issue_waybill(record=row)
 
     async def export():
         if journal is None:
@@ -864,6 +947,10 @@ def render_work_shifts(state: PageState) -> None:
                                     ui.button(label, on_click=lambda u=unit, p=prev: choose_period(u, p)).props("flat dense no-caps")
                 ui.button(icon="refresh", on_click=lambda: refresh(True)).props(
                     'flat round aria-label="Применить фильтры"').tooltip("Применить фильтры")
+            if admin:
+                trash_button = ui.button("Корзина", icon="delete_outline",
+                    on_click=lambda: show_shift_trash(journal, call, managed_orgs, refresh, error)).props("flat no-caps")
+                trash_button.disable()
             new_button = ui.button("Новая смена", icon="add", on_click=lambda: edit(new=True)).props(
                 "no-caps data-rag-usage=shifts.create")
             new_button.disable()
@@ -921,7 +1008,8 @@ def render_work_shifts(state: PageState) -> None:
         column_labels = {c["name"]: c["label"] for c in columns}
         sort_controls()
         table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple",
-                         on_select=update_actions).classes("rag-shift-journal w-full max-w-full").props("flat bordered wrap-cells")
+                         on_select=update_actions).classes("rag-shift-journal w-full max-w-full").props(
+                             'flat bordered wrap-cells hide-selected-banner no-data-label="Нет смен за выбранный период"')
         table.style(f"--journal-width: {48 + sum(c['width'] for c in columns)}px")
         table.add_slot("header-cell", """
             <q-th :props="props" class="text-left" :style="{width: props.col.width + 'px'}">
@@ -937,6 +1025,25 @@ def render_work_shifts(state: PageState) -> None:
               </q-btn>
             </q-th>""")
         table.on("ordercolumn", lambda event: sort_column(event.args))
+        table.add_slot("body-cell-work_date", """
+            <q-td :props="props">
+              <button type="button" class="text-primary cursor-pointer hover:underline" data-rag-local
+                      :aria-label="'Открыть смену №' + props.row.id"
+                      @click.stop="$parent.$emit('openshift', props.row.id)">{{ props.value }}
+                <q-tooltip>Открыть карточку смены</q-tooltip>
+              </button>
+            </q-td>""")
+        table.add_slot("body-cell-waybill_number", """
+            <q-td :props="props">
+              <button v-if="props.row.entry_type === 'vehicle'" type="button" data-rag-local
+                      class="text-primary cursor-pointer hover:underline"
+                      :aria-label="'Открыть путевой лист ' + (props.value || ('смены №' + props.row.id))"
+                      @click.stop="$parent.$emit('openwaybill', props.row.id)">{{ props.value || 'Оформить' }}</button>
+            </q-td>""")
+        table.on("openshift", lambda event: open_record(event.args))
+        table.on("openwaybill", lambda event: open_record(event.args, waybill=True))
+        table.on("rowDblclick", lambda event: open_record(event.args),
+                 js_handler="(event, row) => {if (!event.target.closest('button,.q-checkbox')) emit(row.id)}")
         table.add_slot('body-cell-status_label', '''
             <q-td :props="props"><q-badge :color="props.row.status === 'approved' ? 'positive' : 'negative'"
             :label="props.row.status_label" />
@@ -948,13 +1055,21 @@ def render_work_shifts(state: PageState) -> None:
             </q-badge></q-td>''')
         table.add_slot("body-cell-conflict", """<q-td :props="props"><q-badge v-if="props.row.conflict"
             color="negative" :label="props.row.conflict" /></q-td>""")
-        with ui.row().classes("w-full flex-wrap items-center gap-1 sticky bottom-0 z-10 py-1").style(
-                "background: var(--rag-surface-strong)") as selection_bar:
-            selected_total = ui.label().classes("text-sm font-medium mr-auto")
-            action_buttons["edit"] = ui.button(icon="edit", on_click=lambda: edit()).props('flat aria-label="Изменить смену"').tooltip("Изменить смену")
+        with ui.row().classes("rag-shift-selection w-full flex-wrap items-center gap-1 sticky bottom-0 z-10 p-2 rounded-lg shadow-md").style(
+                "background:var(--rag-surface-strong); border:1px solid var(--rag-border-strong); max-height:40dvh; overflow:auto") as selection_bar:
+            with ui.row().classes("w-full items-center gap-2"):
+                selected_total = ui.label().classes("text-sm font-semibold mr-auto")
+                scope_hint = ui.label("Для правки и удаления выберите смены одной организации.").classes("text-sm")
+                ui.button("Снять выделение", icon="close", on_click=clear_selection).props("flat dense no-caps data-rag-local")
+            action_buttons["open"] = ui.button("Открыть смену", icon="open_in_new", on_click=open_selected).props("outline no-caps")
+            action_buttons["edit"] = ui.button("Изменить смену", icon="edit", on_click=lambda: edit()).props("no-caps")
             if admin:
-                action_buttons["comments"] = ui.button(icon="forum", on_click=comments).props(
-                    'flat aria-label="Комментарии к смене"').tooltip("Комментарии к смене")
+                action_buttons["batch"] = ui.button("Изменить выбранные", icon="edit",
+                    on_click=lambda: show_batch_edit(journal, call, selection(), refresh, error)).props("no-caps")
+                action_buttons["delete"] = ui.button("Удалить смену", icon="delete_outline", color="negative",
+                    on_click=lambda: change("delete")).props("outline no-caps")
+                action_buttons["comments"] = ui.button("Комментарии", icon="forum", on_click=comments).props(
+                    'flat no-caps aria-label="Комментарии к смене"')
                 action_buttons["submitted"] = ui.button("На проверку", icon="send", on_click=lambda: change("submitted")).props("flat")
                 action_buttons["approved"] = ui.button("Подтвердить", icon="check", on_click=lambda: change("approved")).props("flat")
                 action_buttons["draft"] = ui.button("В черновик", icon="undo", on_click=lambda: change("draft")).props("flat")
@@ -962,8 +1077,6 @@ def render_work_shifts(state: PageState) -> None:
             action_buttons["attachments"] = ui.button("Фото и сканы", icon="attach_file", on_click=attachments).props("flat")
             action_buttons["waybill"] = ui.button("Оформить путевой лист", icon="description", on_click=issue_waybill).props("flat")
             action_buttons["print"] = ui.button(icon="print",on_click=print_card).props('flat aria-label="Версия для печати"').tooltip("Скачать карточку для печати")
-            if admin:
-                action_buttons["delete"] = ui.button(icon="delete", on_click=lambda: change("delete")).props('flat color=negative aria-label="Удалить смену"').tooltip("Удалить смену")
             update_actions()
         with ui.row().classes("w-full items-center justify-end"):
             previous = ui.button(icon="chevron_left", on_click=lambda: paginate(-1)).props("flat")
@@ -984,6 +1097,7 @@ def render_work_shifts(state: PageState) -> None:
             export_button.enable()
             if admin:
                 registers_button.set_enabled(bool(managed_orgs))
+                trash_button.set_enabled(bool(managed_orgs))
                 manage_button.set_enabled(bool(managed_orgs))
                 sheet_button.set_enabled(bool(managed_orgs))
             update_employee_options()

@@ -552,8 +552,9 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     for i in (0, 1):
         rows.nth(i).get_by_role("checkbox").click()
     expect(page.get_by_text("Выбрано: 2 · Работа: 3 ч · Ремонт: 2 ч", exact=True)).to_be_visible()
-    for name in ("Удалить смену", "Изменить смену", "Оформить путевой лист"):
-        expect(page.get_by_role("button", name=name, exact=True)).to_be_disabled()
+    for name in ("Удалить выбранные", "Изменить выбранные"):
+        expect(page.get_by_role("button", name=name, exact=True)).to_be_enabled()
+    expect(page.get_by_role("button", name="Оформить путевой лист", exact=True)).to_be_hidden()
     page.get_by_role("button", name="Подтвердить", exact=True).click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_contain_text("Подтвердить выбранные смены? (2)")

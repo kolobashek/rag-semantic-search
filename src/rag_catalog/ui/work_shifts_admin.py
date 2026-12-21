@@ -522,7 +522,8 @@ async def show_shift_administration(state, journal):
             events.clear()
             with events:
                 for event in result["rows"]:
-                    action = {**STATUS_LABELS, "create": "Создание", "edit": "Изменение", "delete": "Удаление"}[event["action"]]
+                    action = {**STATUS_LABELS, "create": "Создание", "edit": "Изменение",
+                              "delete": "Удаление", "restore": "Восстановление"}[event["action"]]
                     with ui.expansion(f"№{event['shift_id']} · {action} · {event_signature(event)}").classes("w-full"):
                         if event["reason"]:
                             ui.label(event["reason"]).classes("break-words")

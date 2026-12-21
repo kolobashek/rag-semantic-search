@@ -123,6 +123,19 @@ def _scope_sql(user, *, management=False):
     return "(" + condition + ")", params
 
 
+def _shift_versions(selections, *, allow_empty=False) -> dict[int, int]:
+    """Validate id/revision pairs before any operation on a page of selected shifts."""
+    if not isinstance(selections, (list, tuple)) or len(selections) > 50 or (not selections and not allow_empty):
+        raise ValueError("Выберите от 1 до 50 смен")
+    if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 or
+           any(type(n) is not int or not 1 <= n < 2**63 for n in pair) for pair in selections):
+        raise ValueError("Укажите номер и версию каждой смены")
+    versions = dict(selections)
+    if len(versions) != len(selections):
+        raise ValueError("Выберите разные смены")
+    return versions
+
+
 def _day(value: str) -> str:
     try:
         parsed = date.fromisoformat(value)
@@ -558,6 +571,50 @@ class WorkShiftJournal:
         )
         return _journal_row(row)
 
+    def _prepare_assignment(self, conn, user, values, old, *, strict):
+        org, employee = values["organization_id"], values["employee"]
+        if values["entry_type"] == "vehicle" and any(
+            values[k] != old.get(k) for k in ("employee", "equipment", "work_date")
+        ):
+            self._check_assignment(conn, org, employee, values["equipment_key"], values["work_date"], strict)
+        assigned = values["assigned_employee"]
+        if any(values[k] != old.get(k) for k in ("organization", "work_date", "employee", "assigned_employee")):
+            eligible = self._eligible_staff(conn, org, values["organization"], values["work_date"])
+            if eligible is not None and (employee not in eligible or (assigned and assigned not in eligible)):
+                raise ValueError("Сотрудник не оформлен в выбранной организации на дату смены")
+        if assigned == old.get("assigned_employee"):
+            values["assigned_employee_name"] = old["assigned_employee_name"]
+        else:
+            values["assigned_employee_name"] = self._employee_name(conn, user, org, assigned) if assigned else ""
+        if values["entry_type"] == "attendance" and (values["equipment"] or values["assigned_equipment"]):
+            raise ValueError("В табеле явки не указывают технику")
+        for key, plate in (("equipment", "registration_number"), ("assigned_equipment", "assigned_registration_number")):
+            if old and old[key] == values[key]:
+                values[plate] = old[plate]
+                continue
+            ref = conn.execute("""SELECT registration_number FROM shift_references WHERE kind='equipment'
+                AND organization_id=? AND name_key=? AND archived=0""", (org, values[key].casefold())).fetchone()
+            if key == "assigned_equipment" and values[key] and not ref:
+                raise ValueError("Назначенная техника отсутствует в справочнике")
+            values[plate] = ref[0] if ref else ""
+
+    @staticmethod
+    def _save_references(conn, values, old):
+        # A free-text legacy shift must not create an employer with an empty roster.
+        for kind in ("equipment", "workplace", "partner"):
+            if values[kind] and values[kind] != old.get(kind):
+                conn.execute("INSERT OR IGNORE INTO shift_references(organization_id,kind,name,name_key) VALUES(?,?,?,?)",
+                             (values["organization_id"], kind, values[kind], values[kind].casefold()))
+
+    def _edit(self, conn, user, old, values):
+        shift_payroll.reset_changed_prices(conn, old, values, user["username"])
+        if old["status"] != "draft":
+            values["status"] = "submitted"
+        changed = {key: value for key, value in values.items() if key == "updated_at" or old[key] != value}
+        setters = ",".join(f"{key}=?" for key in changed)
+        conn.execute(f"UPDATE shifts SET {setters}, revision=revision+1 WHERE id=?", (*changed.values(), old["id"]))
+        return self._event(conn, old["id"], user, "edit")
+
     def save(self, token: str, data: dict, *, shift_id: int | None = None, revision: int | None = None,
              source_event_id: str = "", require_equipment_category=False) -> dict:
         user = self._user(token)
@@ -603,34 +660,12 @@ class WorkShiftJournal:
                 values.update(organization_id=org, employee=employee, employee_name=self._employee_name(
                     conn, user, org, employee, previous=old.get("employee")),
                               updated_at=datetime.now(timezone.utc).isoformat(), status="draft" if manager else "submitted")
-                if values["entry_type"]=="vehicle" and (old.get("employee"),old.get("equipment"),old.get("work_date")) != (
-                        employee,values["equipment"],values["work_date"]):
-                    self._check_assignment(conn,org,employee,values["equipment_key"],values["work_date"],require_equipment_category)
                 for key in ("assigned_employee", "assigned_equipment"):
                     value = str(data.get(key, old.get(key)) or "").strip()
                     if not manager and value != old.get(key, ""):
                         raise PermissionError("Назначение изменяет диспетчер")
                     values[key] = value
-                assigned = values["assigned_employee"]
-                if any(values[k] != old.get(k) for k in ("organization", "work_date", "employee", "assigned_employee")):
-                    eligible = self._eligible_staff(conn, org, values["organization"], values["work_date"])
-                    if eligible is not None and (employee not in eligible or (assigned and assigned not in eligible)):
-                        raise ValueError("Сотрудник не оформлен в выбранной организации на дату смены")
-                if assigned == old.get("assigned_employee"):
-                    values["assigned_employee_name"] = old["assigned_employee_name"]
-                else:
-                    values["assigned_employee_name"] = self._employee_name(conn, user, org, assigned) if assigned else ""
-                if values["entry_type"] == "attendance" and values["assigned_equipment"]:
-                    raise ValueError("В табеле явки не указывают технику")
-                for key, plate in (("equipment","registration_number"),("assigned_equipment","assigned_registration_number")):
-                    if old and old[key] == values[key]:
-                        values[plate] = old[plate]
-                        continue
-                    ref = conn.execute("""SELECT registration_number FROM shift_references WHERE kind='equipment'
-                        AND organization_id=? AND name_key=? AND archived=0""", (org, values[key].casefold())).fetchone()
-                    if key == "assigned_equipment" and values[key] and not ref:
-                        raise ValueError("Назначенная техника отсутствует в справочнике")
-                    values[plate] = ref[0] if ref else ""
+                self._prepare_assignment(conn, user, values, old, strict=require_equipment_category)
                 values["time_from"], values["time_to"] = ops.shift_times(
                     data.get("time_from",old.get("time_from")), data.get("time_to",old.get("time_to")))
                 values["time_lines"] = shift_time.prepare(conn, values, old, data.get("extra_minutes"))
@@ -655,35 +690,19 @@ class WorkShiftJournal:
                     raise ValueError("Для перевозки по ТН используется тариф за рейс, без дублирующих работ")
                 values["cargo_lines"] = json.dumps(cargo, ensure_ascii=False) if "cargo" in data else old.get("cargo_lines", "[]")
                 if manager:
-                    for kind in REFERENCE_LABELS:
-                        # A free-text legacy shift must not create an employer with an empty roster.
-                        if kind == "organization":
-                            continue
-                        if values[kind] and values[kind] != old.get(kind):
-                            conn.execute("INSERT OR IGNORE INTO shift_references(organization_id,kind,name,name_key) VALUES(?,?,?,?)",
-                                         (org, kind, values[kind], values[kind].casefold()))
-                if shift_id is None:
-                    values["created_at"] = values["updated_at"]
-                    fields = ",".join(values)
-                    placeholders = ",".join("?" for _ in values)
-                    shift_id = conn.execute(
-                        f"INSERT INTO shifts({fields}) VALUES({placeholders})", tuple(values.values()),
-                    ).lastrowid
-                    if source_event_id:
-                        conn.execute("INSERT INTO shift_create_requests(source_event_id, actor, shift_id) VALUES(?,?,?)",
-                                     (source_event_id, user["username"], shift_id))
-                    action = "create"
-                else:
-                    shift_payroll.reset_changed_prices(conn, old, values, user["username"])
-                    if old["status"] != "draft":
-                        values["status"] = "submitted"
-                    setters = ",".join(f"{key}=?" for key in values)
-                    conn.execute(
-                        f"UPDATE shifts SET {setters}, revision=revision+1 WHERE id=?",
-                        (*values.values(), shift_id),
-                    )
-                    action = "edit"
-                return self._event(conn, shift_id, user, action)
+                    self._save_references(conn, values, old)
+                if shift_id is not None:
+                    return self._edit(conn, user, old, values)
+                values["created_at"] = values["updated_at"]
+                fields = ",".join(values)
+                placeholders = ",".join("?" for _ in values)
+                shift_id = conn.execute(
+                    f"INSERT INTO shifts({fields}) VALUES({placeholders})", tuple(values.values()),
+                ).lastrowid
+                if source_event_id:
+                    conn.execute("INSERT INTO shift_create_requests(source_event_id, actor, shift_id) VALUES(?,?,?)",
+                                 (source_event_id, user["username"], shift_id))
+                return self._event(conn, shift_id, user, "create")
         except sqlite3.IntegrityError:
             raise ValueError("Для сотрудника, даты, номера смены и техники уже существует запись") from None
 
@@ -693,15 +712,12 @@ class WorkShiftJournal:
     def transition_many(self, token: str, selections: list[tuple[int, int]], status: str, reason: str = "") -> list[dict]:
         """A page of selected shifts is one decision, including its audit trail."""
         user = self._user(token)
-        if not 1 <= len(selections) <= 50 or len({key for key, _ in selections}) != len(selections):
-            raise ValueError("Выберите от 1 до 50 разных смен")
-        if any(type(rev) is not int or rev < 1 for _, rev in selections):
-            raise ValueError("Не указана версия смены")
+        versions = _shift_versions(selections)
         reason = str(reason).strip()
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             results = []
-            for shift_id, revision in selections:
+            for shift_id, revision in versions.items():
                 try:
                     row = self._row(conn, user, shift_id, revision)
                     if not _manager(user, row["organization_id"]) or status not in STATUS_LABELS or row["status"] == status:
@@ -725,20 +741,71 @@ class WorkShiftJournal:
                 results.append(self._event(conn, shift_id, user, status, reason))
             return results
 
-    def delete(self, token: str, shift_id: int, revision: int) -> None:
+    def _batch_rows(self, conn, user, selections):
+        rows = []
+        for shift_id, revision in _shift_versions(selections).items():
+            try:
+                row = self._row(conn, user, shift_id, revision)
+            except ValueError as exc:
+                raise ValueError(f"Смена №{shift_id} уже изменена. Обновите журнал и повторите выбор.") from exc
+            if not _manager(user, row["organization_id"]):
+                raise PermissionError("Изменение выбранных смен доступно диспетчеру")
+            rows.append(row)
+        if len({row["organization_id"] for row in rows}) != 1:
+            raise ValueError("Выберите смены одной организации журнала")
+        return rows
+
+    def batch_edit(self, token: str, selections: list[tuple[int, int]], changes: dict) -> list[dict]:
+        """Apply one patch to the selected shifts, preserving stored work, time and cargo snapshots."""
         user = self._user(token)
-        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
-            raise ValueError("Не указана версия смены")
+        if not isinstance(changes, dict) or not changes or changes.keys() - {"partner", "workplace", "employee", "equipment"}:
+            raise ValueError("Выберите поля для изменения: контрагент, объект, сотрудник или техника")
+        if any(not isinstance(value, str) or not 1 <= len(value.strip()) <= 200 for value in changes.values()):
+            raise ValueError("Укажите новые значения выбранных полей (до 200 символов)")
+        patch = {key: value.strip() for key, value in changes.items()}
+        if "employee" in patch:
+            patch["employee"] = patch["employee"].lower()
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = self._row(conn, user, shift_id, revision)
-            if not _manager(user, row["organization_id"]):
-                raise PermissionError("Удаление доступно диспетчеру")
-            conn.execute(
-                "UPDATE shifts SET deleted=1, revision=revision+1, updated_at=? WHERE id=?",
-                (datetime.now(timezone.utc).isoformat(), shift_id),
-            )
-            self._event(conn, shift_id, user, "delete")
+            results = []
+            for old in self._batch_rows(conn, user, selections):
+                if all(old[key] == value for key, value in patch.items()):
+                    continue
+                values = {**old, **patch, "updated_at": datetime.now(timezone.utc).isoformat()}
+                try:
+                    if values["employee"] != old["employee"]:
+                        values["employee_name"] = self._employee_name(
+                            conn, user, old["organization_id"], values["employee"])
+                    if values["equipment"] != old["equipment"]:
+                        values["equipment_key"] = values["equipment"].casefold()
+                    self._prepare_assignment(conn, user, values, old, strict=True)
+                    if any(values[key] != old[key] for key in ("equipment", "workplace")):
+                        # The new context must accept the existing work lines. Never silently reprice them.
+                        ops.price_lines(conn, values, old, json.loads(old["work_lines"]))
+                    self._save_references(conn, values, old)
+                    results.append(self._edit(conn, user, old, values))
+                except ValueError as exc:
+                    raise ValueError(f"Смена №{old['id']}: {exc}. Изменения не сохранены.") from exc
+                except sqlite3.IntegrityError:
+                    raise ValueError(f"Смена №{old['id']}: у сотрудника уже есть такая смена на этой технике. "
+                                     "Изменения не сохранены.") from None
+            return results
+
+    def delete(self, token: str, shift_id: int, revision: int) -> None:
+        self.batch_delete(token, [(shift_id, revision)])
+
+    def batch_delete(self, token: str, selections: list[tuple[int, int]]) -> list[dict]:
+        user = self._user(token)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            results = []
+            now = datetime.now(timezone.utc).isoformat()
+            for row in self._batch_rows(conn, user, selections):
+                conn.execute(
+                    "UPDATE shifts SET deleted=1, revision=revision+1, updated_at=? WHERE id=?", (now, row["id"]),
+                )
+                results.append(self._event(conn, row["id"], user, "delete"))
+            return results
 
     def _comment_target(self, conn, user, org, kind, key):
         # Never route a private thread through the public shift snapshot or its history.
