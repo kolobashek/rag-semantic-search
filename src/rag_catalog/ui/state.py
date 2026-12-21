@@ -58,6 +58,7 @@ class PageState:
     selection_summary_text: str = ""
     selection_summary_loading: bool = False
     settings_section: str = "profile"
+    shift_filters: Dict[str, Any] = field(default_factory=dict)
     displayed_count: int = 10
     active_type_filter: Optional[str] = None
     explorer_path: Optional[str] = None

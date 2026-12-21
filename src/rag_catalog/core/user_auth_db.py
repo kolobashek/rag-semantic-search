@@ -2077,6 +2077,26 @@ class UserAuthDB(EmployeeOnboarding):
                     (usr, payload, _utc_now()),
                 )
 
+    def save_settings_section(self, *, username: str, section: str, settings: Dict[str, Any]) -> None:
+        """Replace one section atomically, retaining JSON nulls and changes from other tabs."""
+        usr = (username or "").strip().lower()
+        if not usr:
+            return
+        if section not in {"shifts", "ui", "explorer"}:
+            raise ValueError("Unknown settings section")
+        payload = json.dumps({section: settings}, ensure_ascii=False)
+        path = f"$.{section}"
+        with self._lock, self._connect() as conn:
+            conn.execute("""
+                INSERT INTO user_settings (username, settings_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET settings_json=json_set(
+                    CASE WHEN NOT json_valid(settings_json) THEN '{}'
+                         WHEN json_type(settings_json)='object' THEN settings_json ELSE '{}' END,
+                    ?, json_extract(excluded.settings_json, ?)),
+                    updated_at=excluded.updated_at
+            """, (usr, payload, _utc_now(), path, path))
+
     def reset_user_settings(self, *, username: str) -> None:
         usr = (username or "").strip().lower()
         if not usr:

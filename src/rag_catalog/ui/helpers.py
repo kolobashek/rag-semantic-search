@@ -2833,6 +2833,7 @@ def _load_user_state(state: PageState) -> None:
         return
     auth_db = _get_auth_db(state)
     settings = auth_db.get_user_settings(username=username)
+    state.shift_filters = settings.get("shifts") if isinstance(settings.get("shifts"), dict) else {}
     explorer = settings.get("explorer") if isinstance(settings.get("explorer"), dict) else {}
     if explorer:
         state.explorer_view = str(explorer.get("view") or state.explorer_view)
@@ -2871,8 +2872,7 @@ def _save_ui_settings(state: PageState) -> None:
     ui_settings = settings.get("ui") if isinstance(settings.get("ui"), dict) else {}
     ui_settings["theme"] = state.theme if state.theme in {"light", "dark"} else "light"
     ui_settings["ai_search_expand"] = bool(state.ai_search_expand)
-    settings["ui"] = ui_settings
-    auth_db.save_user_settings(username=username, settings=settings)
+    auth_db.save_settings_section(username=username, section="ui", settings=ui_settings)
 
 
 def _save_explorer_settings(state: PageState) -> None:
@@ -2880,8 +2880,7 @@ def _save_explorer_settings(state: PageState) -> None:
     if not username:
         return
     auth_db = _get_auth_db(state)
-    settings = auth_db.get_user_settings(username=username)
-    settings["explorer"] = {
+    explorer = {
         "view": state.explorer_view,
         "sort": state.explorer_sort,
         "desc": state.explorer_desc,
@@ -2889,5 +2888,5 @@ def _save_explorer_settings(state: PageState) -> None:
         "hidden_paths": list(dict.fromkeys(str(path) for path in state.explorer_hidden_paths if str(path or "").strip())),
         "show_hidden": bool(state.explorer_show_hidden),
     }
-    auth_db.save_user_settings(username=username, settings=settings)
-    _log_app_event(state, "explorer", "save_settings", details=settings["explorer"])
+    auth_db.save_settings_section(username=username, section="explorer", settings=explorer)
+    _log_app_event(state, "explorer", "save_settings", details=explorer)

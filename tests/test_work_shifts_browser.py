@@ -560,7 +560,21 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     expect(dialog).to_contain_text("Подтвердить выбранные смены? (2)")
     dialog.get_by_role("button", name="Подтвердить", exact=True).click()
     expect(rows.filter(has_text="Подтверждено")).to_have_count(2)
+    rows.first.get_by_role("checkbox").click()
+    expect(page.get_by_text(re.compile("^Выбрано: 1 ·"))).to_be_visible()
+    page.reload()
+    expect(rows).to_have_count(2)
+    expect(rows.first).to_contain_text("BULK-0")
+    expect(rows.first.get_by_role("checkbox")).not_to_be_checked()
+    for key in ("Объект", "Сотрудник"):
+        expect(page.get_by_role("button", name="Убрать сортировку: " + key, exact=True)).to_be_visible()
     page.get_by_role("button", name="Сбросить сортировку", exact=True).click()
+    expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
+    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
+    expect(rows).to_have_count(3)
+    page.reload()
+    expect(rows).to_have_count(3)
     expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
 
 
@@ -597,11 +611,16 @@ def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
     end.fill(today.isoformat())
     page.get_by_role("button", name="Применить фильтры").click()
     expect(rows).to_have_count(2)
+    page.reload()
+    expect(rows).to_have_count(2)
+    expect(start).to_have_value(first.isoformat())
+    expect(end).to_have_value(today.isoformat())
     page.set_viewport_size({"width": 390, "height": 780})
     period.click()
     page.get_by_role("button", name="Сегодня", exact=True).click()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text(f"RANGE-{today}")
+    assert auth.get_user_settings(username=ADMIN)["shifts"]["period"] == "day"
     page.screenshot(path=str(tmp_path / "period-mobile.png"))
 
 
@@ -631,7 +650,14 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     options.first.click()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("LOOKUP-1")
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_label("Статус", exact=True).click()
+    page.get_by_role("option", name="Черновик", exact=True).click()
+    caption = page.locator(".q-expansion-item .q-item__label--caption").filter(has_text="Шумилов")
+    expect(caption).to_contain_text("Черновик")
+    page.reload()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("LOOKUP-1")
+    expect(caption).to_contain_text("Черновик")
     expect(search).to_be_hidden()
     expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Шумилов Виктор Семёнович")
     page.get_by_text("Фильтры и действия", exact=True).click()
@@ -643,3 +669,31 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     search.press("Escape")
     search.locator("xpath=ancestor::label").locator(".q-field__focusable-action").click()
     expect(rows).to_have_count(2)
+    page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
+    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_have_count(0)
+
+
+def test_journal_page_survives_new_browser_session(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, other = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for i in range(51):
+        journal.save(token, dict(organization_id="north", organization=ORG, work_date=date.today().isoformat(),
+                                 shift_number=1, equipment=f"Самосвал {i}", workplace="Площадка 51",
+                                 hours=1, waybill_number=f"PAGE-{i}"))
+    sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_label("Фильтр по объекту", exact=True).fill("Площадка 51")
+    page.get_by_role("option", name="Площадка 51", exact=True).click()
+    expect(page.get_by_text("1–50 из 51", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Следующая страница", exact=True).click()
+    expect(page.get_by_text("51–51 из 51", exact=True)).to_be_visible()
+    sign_in(other, url, ADMIN, password)
+    expect(other.get_by_text("51–51 из 51", exact=True)).to_be_visible()
+    expect(other.locator(".rag-shift-journal tbody tr")).to_have_count(1)
+    other.get_by_text("Фильтры и действия", exact=True).click()
+    other.get_by_role("button", name="Сбросить фильтры", exact=True).click()
+    expect(other.get_by_text(re.compile("^1–50 из "))).to_be_visible()

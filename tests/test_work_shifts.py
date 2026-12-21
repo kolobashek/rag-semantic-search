@@ -137,6 +137,19 @@ def test_calendar_period_boundaries(day, unit, previous, first, last):
     assert (start.isoformat(), end.isoformat()) == (first, last)
 
 
+def test_saved_period_advances_but_manual_dates_stay_fixed():
+    from datetime import date
+    from rag_catalog.ui.work_shifts_view import _saved_dates
+
+    today = date(2027, 1, 4)
+    assert _saved_dates({"period": "week", "previous": True}, today) == (
+        "week", True, "2026-12-28", "2027-01-03")
+    manual = {"period": "manual", "date_from": "2026-11-03", "date_to": "2026-12-11"}
+    assert _saved_dates(manual, today) == ("manual", False, "2026-11-03", "2026-12-11")
+    for bad in ({}, {"period": "manual"}, dict(manual, date_from="2027-01-01"), dict(manual, date_to=None)):
+        assert _saved_dates(bad, today) == ("month_to_date", False, "2027-01-01", "2027-01-04")
+
+
 def test_editor_round_trips_every_whole_minute():
     for minutes in range(1441):
         assert _minutes(minutes / 60) == minutes

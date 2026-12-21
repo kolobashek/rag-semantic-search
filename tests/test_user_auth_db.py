@@ -609,6 +609,20 @@ def test_user_settings_are_saved_reset_and_isolated(tmp_path) -> None:
     assert db.get_user_settings(username="other")["explorer"]["view"] == "Таблица"
 
 
+def test_shift_settings_survive_file_reset_and_theme_changes(tmp_path):
+    db = UserAuthDB(str(tmp_path / "users.db"))
+    prefs = {"workplace": "Участок 2", "sort_by": ["-employee"], "offset": 50}
+    db.save_settings_section(username="ADMIN", section="shifts", settings=prefs)
+    db.save_settings_section(username="admin", section="explorer", settings={"ext": ".pdf"})
+    db.save_settings_section(username="admin", section="ui", settings={"theme": "dark"})
+    db.save_settings_section(username="admin", section="explorer", settings={})
+    assert db.get_user_settings(username="admin")["shifts"] == prefs
+    db.save_settings_section(username="admin", section="shifts", settings={"workplace": None})
+    assert db.get_user_settings(username="admin") == {
+        "shifts": {"workplace": None}, "explorer": {}, "ui": {"theme": "dark"}}
+    assert db.get_user_settings(username="other") == {}
+
+
 def test_user_favorites_support_files_folders_dedupe_and_isolation(tmp_path) -> None:
     db = UserAuthDB(str(tmp_path / "users.db"))
 

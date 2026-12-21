@@ -2538,7 +2538,8 @@ def render_settings_screen(
                     ).classes("rag-meta")
 
                     def reset_explorer() -> None:
-                        auth_db.reset_user_settings(username=str(user.get("username") or ""))
+                        auth_db.save_settings_section(username=str(user.get("username") or ""),
+                                                      section="explorer", settings={})
                         state.explorer_view = "Таблица"
                         state.explorer_sort = "По имени"
                         state.explorer_desc = False

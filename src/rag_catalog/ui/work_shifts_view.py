@@ -22,7 +22,7 @@ from .shift_batch_dialog import show_batch_edit
 from .shift_comments import comment_button, show_comments
 from .shift_trash_view import show_shift_trash
 from .shift_payroll_view import open_payroll
-from .state import PageState, _log_app_event
+from .state import PageState, _get_auth_db, _log_app_event, _username
 from .work_shifts_admin import (edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
                                 show_month_sheet, show_shift_administration, show_shift_history)
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
@@ -54,6 +54,23 @@ def _journal_period(today: date, unit: str, *, previous: bool = False) -> tuple[
     start = date(month // 12, month % 12 + 1, 1)
     following = date((month + span) // 12, (month + span) % 12 + 1, 1)
     return start, following - timedelta(days=1)
+
+
+def _saved_dates(saved, today):
+    period = saved.get("period")
+    if period in [key for key, *_ in _JOURNAL_PERIODS]:
+        previous = saved.get("previous") is True
+        first, last = _journal_period(today, period, previous=previous)
+        return period, previous, first.isoformat(), last.isoformat()
+    if period == "manual":
+        try:
+            first = date.fromisoformat(saved["date_from"])
+            last = date.fromisoformat(saved["date_to"])
+            if first <= last:
+                return "manual", False, first.isoformat(), last.isoformat()
+        except (KeyError, TypeError, ValueError):
+            pass
+    return "month_to_date", False, today.replace(day=1).isoformat(), today.isoformat()
 
 
 def _cargo_editor(notes, trips):
@@ -95,13 +112,19 @@ def _cargo_editor(notes, trips):
 def render_work_shifts(state: PageState) -> None:
     journal = None
     users = {}
-    offset = 0
+    username = _username(state)
+    saved = state.shift_filters
+    period, previous_period, date_from, date_to = _saved_dates(saved, date.today())
+    offset = saved.get("offset", 0)
+    if type(offset) is not int or not 0 <= offset < 2**63 or offset % 50:
+        offset = 0
     total = 0
     busy = False
     action_buttons = {}
     admin = can_manage_shifts(state.current_user)
     managed_orgs = {}
     sort_by = []
+    initializing = True
 
     def selection():
         ids = {row["id"] for row in table.selected}
@@ -164,10 +187,52 @@ def render_work_shifts(state: PageState) -> None:
                     employee=employee_filter.value or "", status=status_filter.value or "")
 
     async def choose_period(unit, previous):
+        nonlocal period, previous_period, date_from, date_to
         first, last = _journal_period(date.today(), unit, previous=previous)
-        start.set_value(first.isoformat())
-        end.set_value(last.isoformat())
+        period, previous_period = unit, previous
+        date_from, date_to = first.isoformat(), last.isoformat()
+        start.set_value(date_from)
+        end.set_value(date_to)
         await refresh(True)
+
+    async def reset_filters():
+        nonlocal period, previous_period, date_from, date_to, initializing
+        initializing = True
+        try:
+            period, previous_period, date_from, date_to = _saved_dates({}, date.today())
+            start.set_value(date_from)
+            end.set_value(date_to)
+            employee_filter.set_value("")
+            place_filter.set_value(None)
+            status_filter.set_value("")
+            sort_by.clear()
+            sort_controls.refresh()
+        finally:
+            initializing = False
+        await refresh(True)
+
+    async def remember(requested):
+        nonlocal period, previous_period
+        if (requested["date_from"], requested["date_to"]) != (date_from, date_to):
+            period, previous_period = "manual", False
+        prefs = dict(requested, period=period, previous=previous_period, offset=offset,
+                     sort_by=list(requested["sort_by"]))
+        if period != "manual":
+            del prefs["date_from"], prefs["date_to"]
+        if prefs == state.shift_filters or username != _username(state) or table.is_deleted:
+            return
+        if not state.shift_filters and period == "month_to_date" and not (
+            prefs["employee"] or prefs["workplace"] is not None or prefs["status"] or sort_by or offset
+        ):
+            return
+        try:
+            await run.io_bound(_get_auth_db(state).save_settings_section, username=username,
+                               section="shifts", settings=prefs)
+            if username == _username(state):
+                state.shift_filters = prefs
+        except Exception:
+            logger.exception("Could not save shift filters")
+            ui.notify("Фильтры применены, но не сохранены. Повторите обновление.", type="warning")
 
     def show_active_filters(requested):
         labels = []
@@ -217,7 +282,7 @@ def render_work_shifts(state: PageState) -> None:
 
     async def refresh(reset=False):
         nonlocal offset, total, busy
-        if journal is None or busy:
+        if journal is None or busy or initializing:
             return
         busy = True
         update_actions()
@@ -233,6 +298,12 @@ def render_work_shifts(state: PageState) -> None:
                     continue
                 total = result["count"]
                 if not offset or offset < total:
+                    await remember(requested)
+                    if table.is_deleted or username != _username(state):
+                        return
+                    if requested != filters():
+                        offset = 0
+                        continue
                     break
                 offset = max(0, ((total - 1) // 50) * 50)
             places = dict.fromkeys(result["workplaces"])
@@ -932,10 +1003,9 @@ def render_work_shifts(state: PageState) -> None:
     with ui.column().classes("w-full min-w-0 gap-2"):
         with ui.row().classes("w-full items-center gap-2"):
             ui.label("Смены и путевые листы").classes("text-xl font-semibold mr-auto")
-            today = date.today()
             with ui.row().classes("items-center gap-2"):
-                start = ui.input("С", value=today.replace(day=1).isoformat()).props("type=date dense outlined stack-label")
-                end = ui.input("По", value=today.isoformat()).props("type=date dense outlined stack-label")
+                start = ui.input("С", value=date_from).props("type=date dense outlined stack-label")
+                end = ui.input("По", value=date_to).props("type=date dense outlined stack-label")
                 for field in (start, end):
                     field.classes("w-36").on("keydown.enter", lambda: refresh(True))
             with ui.row().classes("items-center gap-1"):
@@ -969,6 +1039,7 @@ def render_work_shifts(state: PageState) -> None:
                     'dense outlined stack-label placeholder="Все объекты" behavior=menu').classes("w-64 max-w-full")
                 status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус",
                                           on_change=lambda: refresh(True)).props("dense outlined").classes("w-48")
+                ui.button("Сбросить фильтры", icon="filter_alt_off", on_click=reset_filters).props("flat no-caps")
             with ui.row().classes("w-full items-center gap-1"):
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
                                            on_click=lambda: show_waybill_library(journal, call, managed_orgs, error)).props("flat no-caps")
@@ -1006,6 +1077,11 @@ def render_work_shifts(state: PageState) -> None:
             ("extra_time", "Другие виды, ч:мин", 144), ("trips", "Рейсы", 74), ("tonnes", "Груз, т", 75),
             ("unloaded_tonnes", "Выгрузка, т", 112), ("breaks", "Перерывы", 110), ("conflict", "Пересечения", 135))]
         column_labels = {c["name"]: c["label"] for c in columns}
+        if isinstance(saved.get("sort_by"), list):
+            for spec in saved["sort_by"]:
+                key = spec.removeprefix("-") if isinstance(spec, str) else None
+                if key in column_labels and key not in sort_by and "-" + key not in sort_by:
+                    sort_by.append(spec)
         sort_controls()
         table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple",
                          on_select=update_actions).classes("rag-shift-journal w-full max-w-full").props(
@@ -1079,14 +1155,16 @@ def render_work_shifts(state: PageState) -> None:
             action_buttons["print"] = ui.button(icon="print",on_click=print_card).props('flat aria-label="Версия для печати"').tooltip("Скачать карточку для печати")
             update_actions()
         with ui.row().classes("w-full items-center justify-end"):
-            previous = ui.button(icon="chevron_left", on_click=lambda: paginate(-1)).props("flat")
+            previous = ui.button(icon="chevron_left", on_click=lambda: paginate(-1)).props(
+                'flat aria-label="Предыдущая страница"')
             previous.tooltip("Предыдущая страница").disable()
             page_label = ui.label("0 из 0")
-            following = ui.button(icon="chevron_right", on_click=lambda: paginate(1)).props("flat")
+            following = ui.button(icon="chevron_right", on_click=lambda: paginate(1)).props(
+                'flat aria-label="Следующая страница"')
             following.tooltip("Следующая страница").disable()
 
     async def initialize():
-        nonlocal journal, users, managed_orgs
+        nonlocal journal, users, managed_orgs, initializing
         try:
             journal = await load_shift_journal(state)
             if financial:
@@ -1101,6 +1179,16 @@ def render_work_shifts(state: PageState) -> None:
                 manage_button.set_enabled(bool(managed_orgs))
                 sheet_button.set_enabled(bool(managed_orgs))
             update_employee_options()
+            employee = saved.get("employee")
+            if admin and isinstance(employee, str) and employee in users:
+                employee_filter.set_value(employee)
+            place = saved.get("workplace")
+            if isinstance(place, str) and len(place) <= 200:
+                place_filter.set_options({place: place or "Без объекта"}, value=place)
+            status = saved.get("status")
+            if isinstance(status, str) and status in STATUS_LABELS:
+                status_filter.set_value(status)
+            initializing = False
             new_button.enable()
             await refresh()
         except Exception as exc:
