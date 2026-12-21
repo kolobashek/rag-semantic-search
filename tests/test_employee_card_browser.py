@@ -13,6 +13,7 @@ from rag_catalog.ui.work_shifts_admin import _possible_namesake
 def directory(office, page):
     _, url, _, password = office
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()

@@ -18,6 +18,7 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
     token = auth.create_session(username="time-manager")
     journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
     sign_in(page, url, "time-manager", password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
     form, child = page.get_by_role("dialog").first, page.get_by_role("dialog").nth(1)
     types = form.get_by_role("button", name="Виды времени", exact=True)

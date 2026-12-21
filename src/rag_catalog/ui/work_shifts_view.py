@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from nicegui import run, ui
@@ -26,6 +26,31 @@ from .work_shifts_documents import show_shift_waybill, show_waybill_library, sho
 from .work_shifts_pay import shift_work_editor
 
 logger = logging.getLogger(__name__)
+
+_JOURNAL_PERIODS = (
+    ("day", "Сегодня", "Вчера"),
+    ("week", "Эта неделя", "Прошлая неделя"),
+    ("month", "Этот месяц", "Прошлый месяц"),
+    ("quarter", "Этот квартал", "Прошлый квартал"),
+    ("year", "Этот год", "Прошлый год"),
+)
+
+
+def _journal_period(today: date, unit: str, *, previous: bool = False) -> tuple[date, date]:
+    """Inclusive calendar dates for the journal, with Monday as the start of the week."""
+    if unit == "day":
+        day = today - timedelta(days=int(previous))
+        return day, day
+    if unit == "week":
+        start = today - timedelta(days=today.weekday(), weeks=int(previous))
+        return start, start + timedelta(days=6)
+    span = {"month": 1, "quarter": 3, "year": 12}[unit]
+    month = today.year * 12 + (today.month - 1) // span * span
+    if previous:
+        month -= span
+    start = date(month // 12, month % 12 + 1, 1)
+    following = date((month + span) // 12, (month + span) % 12 + 1, 1)
+    return start, following - timedelta(days=1)
 
 
 def _cargo_editor(notes, trips):
@@ -96,7 +121,7 @@ def render_work_shifts(state: PageState) -> None:
         }
         for key, button in action_buttons.items():
             button.set_enabled(not busy and allowed[key])
-        selected_total.set_visibility(bool(rows))
+        selection_bar.set_visibility(bool(rows))
         selected_total.set_text(f"Выбрано: {len(rows)} · Работа: {sum(r['work_minutes'] for r in rows) / 60:g} ч · "
                                 f"Ремонт: {sum(r['repair_minutes'] for r in rows) / 60:g} ч")
 
@@ -123,6 +148,22 @@ def render_work_shifts(state: PageState) -> None:
         return dict(date_from=start.value or "", date_to=end.value or "",
                     workplace=place_filter.value, sort_by=tuple(sort_by),
                     employee=employee_filter.value or "", status=status_filter.value or "")
+
+    async def choose_period(unit, previous):
+        first, last = _journal_period(date.today(), unit, previous=previous)
+        start.set_value(first.isoformat())
+        end.set_value(last.isoformat())
+        await refresh(True)
+
+    def show_active_filters(requested):
+        labels = []
+        if requested["employee"]:
+            labels.append(users.get(requested["employee"], requested["employee"]))
+        if requested["workplace"] is not None:
+            labels.append(requested["workplace"] or "Без объекта")
+        if requested["status"]:
+            labels.append(STATUS_LABELS[requested["status"]])
+        tools.props["caption"] = " · ".join(labels)
 
     async def sort_column(key, *, remove=False):
         if key is None:
@@ -198,6 +239,7 @@ def render_work_shifts(state: PageState) -> None:
                                status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
             table.selected = []
             table.update()
+            show_active_filters(requested)
             summary.set_text(f"Смен: {total} · Работа: {result['work_minutes'] / 60:g} ч · "
                              f"Ремонт: {result['repair_minutes'] / 60:g} ч · "
                              f"Перерывы: {result['break_minutes'] / 60:g} ч")
@@ -804,74 +846,93 @@ def render_work_shifts(state: PageState) -> None:
             ui.button("Расчёт за месяц", icon="payments", on_click=payroll_only)
         return
 
-    with ui.column().classes("w-full min-w-0 gap-4"):
-        with ui.row().classes("w-full items-center justify-between"):
-            ui.label("Смены и путевые листы").classes("text-xl font-semibold")
-            with ui.row():
-                new_button = ui.button("Новая смена", icon="add", on_click=lambda: edit(new=True)).props("data-rag-usage=shifts.create")
-                new_button.disable()
+    with ui.column().classes("w-full min-w-0 gap-2"):
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.label("Смены и путевые листы").classes("text-xl font-semibold mr-auto")
+            today = date.today()
+            with ui.row().classes("items-center gap-2"):
+                start = ui.input("С", value=today.replace(day=1).isoformat()).props("type=date dense outlined stack-label")
+                end = ui.input("По", value=today.isoformat()).props("type=date dense outlined stack-label")
+                for field in (start, end):
+                    field.classes("w-36").on("keydown.enter", lambda: refresh(True))
+            with ui.row().classes("items-center gap-1"):
+                with ui.button("Период", icon="date_range").props("outline no-caps data-rag-local"):
+                    with ui.menu().props("auto-close"):
+                        with ui.grid(columns=2).classes("gap-1 p-2").style("width:min(360px, 96vw)"):
+                            for unit, current, previous in _JOURNAL_PERIODS:
+                                for prev, label in ((False, current), (True, previous)):
+                                    ui.button(label, on_click=lambda u=unit, p=prev: choose_period(u, p)).props("flat dense no-caps")
+                ui.button(icon="refresh", on_click=lambda: refresh(True)).props(
+                    'flat round aria-label="Применить фильтры"').tooltip("Применить фильтры")
+            new_button = ui.button("Новая смена", icon="add", on_click=lambda: edit(new=True)).props(
+                "no-caps data-rag-usage=shifts.create")
+            new_button.disable()
+        with ui.expansion("Фильтры и действия", icon="tune").props("dense").classes("w-full") as tools:
+            with ui.row().classes("w-full items-center gap-2"):
+                employee_filter = ui.select(
+                    {}, label="Сотрудник", with_input=True, clearable=True, on_change=lambda: refresh(True),
+                ).props('dense outlined stack-label placeholder="Все сотрудники" behavior=menu').classes("w-80 max-w-full")
+                with employee_filter.add_slot("prepend"):
+                    ui.icon("search").tooltip("Поиск по фамилии, имени или отчеству")
+                with employee_filter.add_slot("no-option"):
+                    ui.label("Сотрудник не найден").classes("px-4 py-2 text-sm")
+                employee_filter.set_visibility(admin)
+                place_filter = ui.select({}, label="Фильтр по объекту", with_input=True, clearable=True,
+                                         on_change=lambda: refresh(True)).props(
+                    'dense outlined stack-label placeholder="Все объекты" behavior=menu').classes("w-64 max-w-full")
+                status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус",
+                                          on_change=lambda: refresh(True)).props("dense outlined").classes("w-48")
+            with ui.row().classes("w-full items-center gap-1"):
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
-                                           on_click=lambda: show_waybill_library(journal, call, managed_orgs, error)).props("flat")
+                                           on_click=lambda: show_waybill_library(journal, call, managed_orgs, error)).props("flat no-caps")
                 library_button.disable()
-                export_button = ui.button(icon="download", on_click=export).props('flat aria-label="Выгрузить CSV"').tooltip("Выгрузить CSV")
-                export_button.disable()
                 if admin:
                     registers_button = ui.button("Реестры путевых листов", icon="summarize",
                                                  on_click=lambda: show_waybill_registers(
-                                                     journal, call, managed_orgs, error, edit, refresh, (start.value or "")[:7]))
+                                                     journal, call, managed_orgs, error, edit, refresh, (start.value or "")[:7])).props("flat no-caps")
                     registers_button.disable()
-                    manage_button = ui.button("Управление", icon="manage_accounts", on_click=lambda: show_shift_administration(state, journal))
-                    sheet_button = ui.button("Табель",icon="calendar_month", on_click=lambda: show_month_sheet(journal,call,error))
+                    manage_button = ui.button("Управление", icon="manage_accounts",
+                                              on_click=lambda: show_shift_administration(state, journal)).props("flat no-caps")
+                    sheet_button = ui.button("Табель", icon="calendar_month",
+                                             on_click=lambda: show_month_sheet(journal, call, error)).props("flat no-caps")
                     manage_button.disable()
                     sheet_button.disable()
                 if financial:
                     payroll_button = ui.button("Расчёт за месяц", icon="payments",
-                                               on_click=lambda: open_payroll(journal, call, error))
+                                               on_click=lambda: open_payroll(journal, call, error)).props("flat no-caps")
                     payroll_button.disable()
-        with ui.row().classes("w-full items-end gap-3"):
-            start = ui.input("С", value=date.today().replace(day=1).isoformat()).props("type=date")
-            end = ui.input("По", value=date.today().isoformat()).props("type=date")
-            employee_filter = ui.select(
-                {}, label="Сотрудник", with_input=True, clearable=True, on_change=lambda: refresh(True),
-            ).props('stack-label placeholder="Все сотрудники" behavior=menu').classes("w-80 max-w-full")
-            with employee_filter.add_slot("prepend"):
-                ui.icon("search").tooltip("Поиск по фамилии, имени или отчеству")
-            with employee_filter.add_slot("no-option"):
-                ui.label("Сотрудник не найден").classes("px-4 py-2 text-sm")
-            employee_filter.set_visibility(admin)
-            place_filter = ui.select({}, label="Фильтр по объекту", with_input=True, clearable=True,
-                                     on_change=lambda: refresh(True)).props(
-                'stack-label placeholder="Все объекты" behavior=menu').classes("w-64 max-w-full")
-            status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус",
-                                      on_change=lambda: refresh(True)).classes("w-48")
-            ui.button(icon="refresh", on_click=lambda: refresh(True)).props('flat aria-label="Применить фильтры"').tooltip("Применить фильтры")
+                export_button = ui.button("Выгрузить CSV", icon="download", on_click=export).props("flat no-caps")
+                export_button.disable()
         summary = ui.label("Загрузка журнала...").classes("text-sm")
         progress = ui.linear_progress().props("indeterminate").classes("w-full")
-        with ui.expansion("Часы по объектам и сотрудникам", icon="table_chart").classes("w-full"):
+        with ui.expansion("Часы по объектам и сотрудникам", icon="table_chart").props("dense").classes("w-full"):
             groups = ui.table(columns=[dict(name=k, field=k, label=label, align=align) for k, label, align in (
                 ("workplace", "Объект", "left"), ("employee_name", "Сотрудник", "left"),
                 ("count", "Смен", "right"), ("hours", "Работа, ч", "right"),
                 ("repair", "Ремонт, ч", "right"), ("breaks", "Перерывы, ч", "right"))],
                 rows=[], row_key="key", pagination=10).props("flat dense wrap-cells").classes("w-full")
-        columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
-            ("work_date", "Дата"), ("status_label", "Статус"), ("shift_number", "Смена"), ("employee_name", "Сотрудник"),
-            ("organization", "Организация"), ("equipment", "Техника"), ("workplace", "Объект"), ("partner", "Контрагент"),
-            ("waybill_number", "Путевой лист"), ("hours", "Работа, ч"), ("repair", "Ремонт, ч"),
-            ("extra_time", "Другие виды, ч:мин"),
-            ("trips", "Рейсы"), ("tonnes", "Груз, т"), ("unloaded_tonnes", "Выгрузка, т"),
-            ("breaks", "Перерывы"),("conflict","Пересечения"))]
+        columns = [dict(name=key, field=key, label=label, align="left", width=width) for key, label, width in (
+            ("work_date", "Дата", 90), ("status_label", "Статус", 108), ("shift_number", "Смена", 74),
+            ("employee_name", "Сотрудник", 128), ("organization", "Организация", 112),
+            ("equipment", "Техника", 106), ("workplace", "Объект", 108), ("partner", "Контрагент", 134),
+            ("waybill_number", "Путевой лист", 115), ("hours", "Работа, ч", 90), ("repair", "Ремонт, ч", 91),
+            ("extra_time", "Другие виды, ч:мин", 144), ("trips", "Рейсы", 74), ("tonnes", "Груз, т", 75),
+            ("unloaded_tonnes", "Выгрузка, т", 112), ("breaks", "Перерывы", 110), ("conflict", "Пересечения", 135))]
         column_labels = {c["name"]: c["label"] for c in columns}
         sort_controls()
-        selected_total = ui.label().classes("text-sm font-medium")
         table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple",
-                         on_select=update_actions).classes("w-full max-w-full").props("flat bordered wrap-cells")
+                         on_select=update_actions).classes("rag-shift-journal w-full max-w-full").props("flat bordered wrap-cells")
+        table.style(f"--journal-width: {48 + sum(c['width'] for c in columns)}px")
         table.add_slot("header-cell", """
-            <q-th :props="props" class="text-left">
-              <q-btn dense flat no-caps size="sm" :aria-label="'Сортировать: ' + props.col.label"
+            <q-th :props="props" class="text-left" :style="{width: props.col.width + 'px'}">
+              <q-btn dense flat no-caps no-wrap class="rag-shift-sort" :class="{ordered: props.col.level}"
+                :aria-label="'Сортировать: ' + props.col.label"
                 @click.stop="$parent.$emit('ordercolumn', props.col.name)">
-                {{ props.col.label }}
-                <q-icon :name="props.col.level ? (props.col.reverse ? 'arrow_downward' : 'arrow_upward') : 'unfold_more'" />
-                <strong v-if="props.col.level">{{ props.col.level }}</strong>
+                <span>{{ props.col.label }}</span>
+                <span class="rag-shift-order" aria-hidden="true">
+                  <q-icon size="15px" :name="props.col.level ? (props.col.reverse ? 'arrow_downward' : 'arrow_upward') : 'unfold_more'" />
+                  <strong v-if="props.col.level">{{ props.col.level }}</strong>
+                </span>
                 <q-tooltip>{{ props.col.level ? 'Изменить направление' : 'Добавить в сортировку' }}</q-tooltip>
               </q-btn>
             </q-th>""")
@@ -887,7 +948,9 @@ def render_work_shifts(state: PageState) -> None:
             </q-badge></q-td>''')
         table.add_slot("body-cell-conflict", """<q-td :props="props"><q-badge v-if="props.row.conflict"
             color="negative" :label="props.row.conflict" /></q-td>""")
-        with ui.row().classes("w-full flex-wrap items-center"):
+        with ui.row().classes("w-full flex-wrap items-center gap-1 sticky bottom-0 z-10 py-1").style(
+                "background: var(--rag-surface-strong)") as selection_bar:
+            selected_total = ui.label().classes("text-sm font-medium mr-auto")
             action_buttons["edit"] = ui.button(icon="edit", on_click=lambda: edit()).props('flat aria-label="Изменить смену"').tooltip("Изменить смену")
             if admin:
                 action_buttons["comments"] = ui.button(icon="forum", on_click=comments).props(

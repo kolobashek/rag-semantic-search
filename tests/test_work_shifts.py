@@ -117,6 +117,26 @@ def test_author_signatures_survive_profile_changes(journal, payload):
     assert journal.history("alice", row["id"])[-1]["actor_name"] == "New name"
 
 
+@pytest.mark.parametrize(("day", "unit", "previous", "first", "last"), [
+    ("2025-01-01", "day", False, "2025-01-01", "2025-01-01"),
+    ("2025-01-01", "day", True, "2024-12-31", "2024-12-31"),
+    ("2025-01-05", "week", False, "2024-12-30", "2025-01-05"),
+    ("2025-01-06", "week", True, "2024-12-30", "2025-01-05"),
+    ("2024-02-14", "month", False, "2024-02-01", "2024-02-29"),
+    ("2025-01-01", "month", True, "2024-12-01", "2024-12-31"),
+    ("2024-12-31", "quarter", False, "2024-10-01", "2024-12-31"),
+    ("2024-02-29", "quarter", True, "2023-10-01", "2023-12-31"),
+    ("2024-01-01", "year", False, "2024-01-01", "2024-12-31"),
+    ("2024-02-29", "year", True, "2023-01-01", "2023-12-31"),
+])
+def test_calendar_period_boundaries(day, unit, previous, first, last):
+    from datetime import date
+    from rag_catalog.ui.work_shifts_view import _journal_period
+
+    start, end = _journal_period(date.fromisoformat(day), unit, previous=previous)
+    assert (start.isoformat(), end.isoformat()) == (first, last)
+
+
 def test_editor_round_trips_every_whole_minute():
     for minutes in range(1441):
         assert _minutes(minutes / 60) == minutes

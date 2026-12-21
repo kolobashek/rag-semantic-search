@@ -3095,6 +3095,22 @@ def _install_css(initial_theme: str = "light") -> None:
           text-transform: uppercase;
         }
         .q-table tbody tr:hover { background: var(--rag-hover); }
+        .rag-shift-journal .q-table { table-layout: fixed; min-width: var(--journal-width); }
+        .rag-shift-journal .q-table th:first-child { width: 48px; }
+        .rag-shift-journal .q-table th,
+        .rag-shift-journal .q-table td { padding-inline: 6px; overflow-wrap: anywhere; }
+        .rag-shift-journal .q-table td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .rag-shift-journal .rag-shift-sort {
+          width: 100%; padding: 0; min-height: 34px; font-size: 11px; font-weight: 600;
+          letter-spacing: normal; white-space: nowrap;
+        }
+        .rag-shift-sort .q-btn__content { justify-content: space-between; flex-wrap: nowrap; }
+        .rag-shift-sort .rag-shift-order {
+          display: inline-flex; align-items: center; flex: none; width: 23px; font-size: 9px;
+          font-variant-numeric: tabular-nums; opacity: .7;
+        }
+        .rag-shift-sort.ordered, .rag-shift-sort:hover { color: var(--rag-accent); }
+        .rag-shift-sort.ordered .rag-shift-order { opacity: 1; }
 
         .q-btn:focus-visible,
         .q-field:focus-within,

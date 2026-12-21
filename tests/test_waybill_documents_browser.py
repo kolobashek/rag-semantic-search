@@ -34,6 +34,7 @@ def test_imported_form_is_available_without_selecting_a_shift(office, pages):
     _, url, auth, password = office
     manager, driver = pages
     sign_in(manager, url, ADMIN, password)
+    manager.get_by_text("Фильтры и действия", exact=True).click()
     manager.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = manager.get_by_role("dialog")
     library.get_by_role("button", name="Импорт из Excel").click()
@@ -54,6 +55,7 @@ def test_imported_form_is_available_without_selecting_a_shift(office, pages):
     assert auth.admin_create_user(username="forms-driver", password=password, roles=["driver"],
                                   organization_id="north", must_change_password=False)
     sign_in(driver, url, "forms-driver", password)
+    driver.get_by_text("Фильтры и действия", exact=True).click()
     driver.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = driver.get_by_role("dialog")
     expect(library.get_by_role("button", name="Создать бланк")).to_be_hidden()
@@ -79,6 +81,7 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
         "partner": "Заказчик 75", "waybill_number": "ПЛ-75",
     })
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = page.get_by_role("dialog").filter(has=page.get_by_text("Бланки путевых листов", exact=True))
     library.get_by_role("button", name="Создать бланк", exact=True).click()
@@ -176,6 +179,7 @@ def test_review_draft_month_edit_and_reopen_waybill(office, pages):
         work_date="2025-11-19", shift_number=1, equipment="Т25", workplace="Карьер",
         partner="Заказчик 38", waybill_number="ПЛ-38", hours=3, repair_hours=8))
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
     select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
     select.get_by_label("Месяц", exact=True).fill("2025-11")
@@ -280,6 +284,7 @@ def test_edit_form_design_preserves_previously_issued_waybill(office, pages):
                                      workplace="База 225", partner="Получатель 225", waybill_number="ПЛ-225", hours=4))
     store.save(token, shift["id"], key, {"field_1": "Сохранённый рейс"}, 0, shift["revision"])
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов").click()
     library = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Книга всех бланков"))
     library.get_by_label("Бланк", exact=True).click()
@@ -318,6 +323,7 @@ def test_dispatcher_previews_and_edits_cell_in_standard_form(office, pages):
     token = auth.create_session(username=ADMIN)
     store = WaybillDocuments(WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth))
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов").click()
     library = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Книга всех бланков"))
     library.get_by_label("Бланк", exact=True).click()

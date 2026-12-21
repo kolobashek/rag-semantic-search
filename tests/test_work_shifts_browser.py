@@ -95,6 +95,7 @@ def test_hire_date_editor_targets_selected_organization(office, pages):
                                            hire_date=day)["ok"]
     journal.set_categories(token, "default", driver, ["truck"], licences=TRUCK_DOC)
     sign_in(page, url, root, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -119,6 +120,7 @@ def test_offline_hire_date_in_directory(office, pages):
     _, url, _, password = office
     page, _ = pages
     sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -151,6 +153,7 @@ def test_directory_employer_follows_journal_and_requires_hire_date(office, pages
         assert auth.create_employee_organization(admin_username=root, organization_id=key, name="Журнал " + name)["ok"]
         journal.save_reference(token, "organization", name, organization_id=key)
     sign_in(page, url, root, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -230,6 +233,7 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     form.get_by_role("button",name="Сохранить",exact=True).click()
     form.wait_for(state="hidden")
     expect(page.get_by_role("row").filter(has_text="INLINE-19").get_by_role("cell", name="7", exact=True)).to_be_visible()
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     person = form.get_by_role("row").filter(has_text="Тестовый машинист")
@@ -349,9 +353,11 @@ def test_payroll_button_for_designated_admin_but_not_other_admin(office, pages):
     admin = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
     auth.set_payroll_admin(admin)
     sign_in(allowed_page, url, admin, password)
+    allowed_page.get_by_text("Фильтры и действия", exact=True).click()
     allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
     allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
     sign_in(denied_page, url, ADMIN, password)
+    denied_page.get_by_text("Фильтры и действия", exact=True).click()
     denied_page.get_by_role("button", name="Табель", exact=True).wait_for()
     assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
 
@@ -365,6 +371,7 @@ def test_personal_payroll_access_for_dispatcher(office, pages):
     auth.set_payroll_delegate("payroll-dispatch", organization_id="north", enabled=True)
     for page, username in [(allowed_page, "payroll-dispatch"), (denied_page, "other-dispatch")]:
         sign_in(page, url, username, password)
+        page.get_by_text("Фильтры и действия", exact=True).click()
         page.get_by_role("button", name="Управление", exact=True).wait_for()
     allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
     allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
@@ -435,6 +442,7 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     expect(actual).to_have_value("Новый сотрудник Беты (без входа)")
     expect(child).to_have_count(0)
     form.get_by_role("button", name="Отмена", exact=True).click()
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Управление", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     row = form.get_by_role("row").filter(has_text="Новый сотрудник Беты")
@@ -496,7 +504,7 @@ def test_freight_note_editor_keeps_kg_and_derives_trips(office, pages):
     expect(dialog.get_by_label("Груз, кг", exact=True)).to_have_value("35150")
 
 
-def test_journal_sort_group_and_approve_many(office, pages):
+def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     from playwright.sync_api import expect
 
     _, url, auth, password = office
@@ -512,12 +520,30 @@ def test_journal_sort_group_and_approve_many(office, pages):
     sign_in(page, url, ADMIN, password)
     rows = page.get_by_role("row").filter(has_text="BULK-")
     expect(rows).to_have_count(3)
+    page.set_viewport_size({"width": 1562, "height": 900})
+    headers = page.locator(".rag-shift-journal .rag-shift-sort")
+    expect(headers).to_have_count(17)
+    page.evaluate("document.fonts.ready")
+
+    def header_geometry():
+        return headers.evaluate_all("""buttons => buttons.map(button => {
+            const label = button.querySelector('.q-btn__content > span').getBoundingClientRect();
+            const arrow = button.querySelector('.rag-shift-order').getBoundingClientRect();
+            return [button.offsetWidth, Math.round(arrow.left - label.right),
+                    Math.round(label.y + label.height / 2 - arrow.y - arrow.height / 2)];
+        })""")
+
+    geometry = header_geometry()
+    page.screenshot(path=str(tmp_path / 'journal.png'))
+    assert all(gap >= 0 and abs(delta) <= 1 for _, gap, delta in geometry), geometry
     for key in ("Объект", "Сотрудник"):
         page.get_by_role("button", name="Сортировать: " + key, exact=True).click()
         expect(page.get_by_role("button", name="Убрать сортировку: " + key, exact=True)).to_be_visible()
     expect(rows).to_have_text([re.compile(f"BULK-{i}") for i in (1, 0, 2)])
+    assert header_geometry() == geometry
     page.get_by_role("button", name="Сортировать: Сотрудник", exact=True).click()
     expect(rows.first).to_contain_text("BULK-0")
+    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_label("Фильтр по объекту", exact=True).fill("Участок 2")
     page.get_by_role("option", name="Участок 2", exact=True).click()
     expect(rows).to_have_count(2)
@@ -537,6 +563,47 @@ def test_journal_sort_group_and_approve_many(office, pages):
     expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
 
 
+def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
+    from playwright.sync_api import expect
+    from rag_catalog.ui.work_shifts_view import _JOURNAL_PERIODS, _journal_period
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    today = date.today()
+    last_year = today.replace(year=today.year - 1, month=12, day=31)
+    for day in (last_year, today):
+        journal.save(token, dict(organization_id="north", organization=ORG, work_date=day.isoformat(),
+                                 shift_number=1, equipment="Тест периода", workplace="Стройка",
+                                 hours=3, waybill_number=f"RANGE-{day}"))
+    sign_in(page, url, ADMIN, password)
+    rows = page.get_by_role("row").filter(has_text="RANGE-")
+    expect(rows).to_have_count(1)
+    expect(page.get_by_label("Фильтр по объекту", exact=True)).to_be_hidden()
+    start = page.get_by_label("С", exact=True)
+    end = page.get_by_label("По", exact=True)
+    period = page.get_by_role("button", name="Период", exact=True)
+    for unit, current, previous in _JOURNAL_PERIODS:
+        for label in (current, previous):
+            first, last = _journal_period(today, unit, previous=label == previous)
+            period.click()
+            page.get_by_role("button", name=label, exact=True).click()
+            expect(start).to_have_value(first.isoformat())
+            expect(end).to_have_value(last.isoformat())
+            expect(rows).to_have_count(sum(first <= day <= last for day in (last_year, today)))
+    expect(rows).to_contain_text(f"RANGE-{last_year}")
+    end.fill(today.isoformat())
+    page.get_by_role("button", name="Применить фильтры").click()
+    expect(rows).to_have_count(2)
+    page.set_viewport_size({"width": 390, "height": 780})
+    period.click()
+    page.get_by_role("button", name="Сегодня", exact=True).click()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text(f"RANGE-{today}")
+    page.screenshot(path=str(tmp_path / "period-mobile.png"))
+
+
 def test_search_employee_in_journal_by_partial_name(office, pages):
     from playwright.sync_api import expect
 
@@ -552,6 +619,7 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     sign_in(page, url, ADMIN, password)
     rows = page.get_by_role("row").filter(has_text="LOOKUP-")
     expect(rows).to_have_count(2)
+    page.get_by_text("Фильтры и действия", exact=True).click()
     search = page.get_by_label("Сотрудник", exact=True)
     search.fill("шУмиЛ")
     options = page.get_by_role("option").filter(has_text="Шумилов")
@@ -562,6 +630,10 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     options.first.click()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("LOOKUP-1")
+    page.get_by_text("Фильтры и действия", exact=True).click()
+    expect(search).to_be_hidden()
+    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Шумилов Виктор Семёнович")
+    page.get_by_text("Фильтры и действия", exact=True).click()
     search.fill("петров")
     page.get_by_role("option").filter(has_text="Шумилов Андрей").click()
     expect(rows).to_contain_text("LOOKUP-0")
