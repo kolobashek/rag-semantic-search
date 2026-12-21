@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import calendar
-import csv
-import io
 import json
 import re
 import sqlite3
@@ -1278,27 +1276,21 @@ class WorkShiftJournal:
         return item["conflict"]
 
     def export_csv(self, token: str, **filters) -> bytes:
+        return self.export_journal(token, "csv", **filters)
+
+    def export_journal(self, token: str, file_format: str, **filters) -> bytes:
+        from .shift_export import convert_office, render_table
+
+        if file_format not in {"csv", "xlsx", "xls", "docx", "txt", "pdf"}:
+            raise ValueError("Выберите формат выгрузки журнала.")
         data = self.list(token, **filters, limit=10001)
         if data["count"] > 10000:
             raise ValueError("В выгрузке больше 10 000 смен. Сократите период.")
-        stream = io.StringIO(newline="")
-        writer = csv.writer(stream, delimiter=";")
-        fields = ("id", "work_date", "shift_number", "employee_name", "organization", "equipment", "workplace",
-                  "partner", "waybill_number", "regular_hours", "breaks", "status", "comment",
-                  "assigned_employee_name","assigned_equipment","registration_number","assigned_registration_number","time_from","time_to",
-                  "repair_hours","trips","extra_time","tonnes","unloaded_tonnes")
-        writer.writerow(("ID", "Дата", "Смена", "Фактический исполнитель", "Организация", "Фактическая техника", "Объект", "Контрагент",
-                         "Путевой лист", "Работа, ч", "Перерывы, ч", "Статус", "Комментарий",
-                         "Сотрудник по назначению","Техника по назначению","Госномер фактической техники","Госномер по назначению",
-                         "Начало","Окончание","Ремонт, ч","Рейсы","Другие виды времени, ч:мин","Груз, т","Выгрузка, т"))
-        for row in data["rows"]:
-            row.update(breaks=row["break_minutes"] / 60,
-                       regular_hours=row["work_minutes"] / 60, repair_hours=row["repair_minutes"] / 60,
-                       status=STATUS_LABELS[row["status"]])
-            # Quoting does not stop spreadsheet formula evaluation.
-            values = [row[key] for key in fields]
-            writer.writerow([
-                "'" + value if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")) else value
-                for value in values
-            ])
-        return stream.getvalue().encode("utf-8-sig")
+        if file_format in {"csv", "xlsx", "xls"}:
+            return render_table(file_format, data["rows"])
+
+        from .shift_export_document import render_document
+
+        document = render_document("txt" if file_format == "txt" else "docx", data["rows"],
+                                   filters["date_from"], filters["date_to"])
+        return convert_office(document, "docx", "pdf") if file_format == "pdf" else document

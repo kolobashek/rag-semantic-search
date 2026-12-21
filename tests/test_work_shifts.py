@@ -99,6 +99,26 @@ def test_journal_work_minutes_threshold_and_empty_selectors(journal, payload):
             listing(journal, **invalid)
 
 
+def test_export_journal_includes_later_pages_and_respects_access_filters_and_sort(journal, payload):
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    for i in range(51):
+        journal.save("alice", dict(payload, equipment=f"Truck {i}", waybill_number=f"WB-{i:03}"))
+    journal.save("bob", dict(payload, waybill_number="WB-Private"))
+    journal.save("alice", dict(payload, waybill_number="WB-Outside", workplace="Site B", equipment="Truck B"))
+    filters = dict(date_from="2026-10-01", date_to="2026-10-31", workplace="Site A", sort_by=("-waybill_number",))
+    expected = [f"WB-{i:03}" for i in reversed(range(51))]
+    assert len(journal.list("alice", **filters)["rows"]) == 50
+    book = load_workbook(BytesIO(journal.export_journal("alice", "xlsx", **filters)), read_only=True)
+    assert [row[8] for row in book.active.iter_rows(min_row=3, values_only=True)] == expected
+    text = journal.export_journal("alice", "txt", **filters).decode("utf-8-sig")
+    assert "WB-Private" not in text and "WB-Outside" not in text
+    assert text.count("WB-") == 51 and text.index(expected[0]) < text.index(expected[-1])
+    with pytest.raises(ValueError):
+        journal.export_journal("alice", "exe", **filters)
+
+
 def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
     rows = [journal.save("admin", dict(payload, employee=name)) for name in ("alice", "bob")]
     first, second = versions = [(row["id"], 1) for row in rows]

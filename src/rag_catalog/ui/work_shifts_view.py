@@ -39,6 +39,14 @@ _JOURNAL_SELECTORS = {
 _WORK_HOURS = {"": "Все смены", "full": "Полные", "partial": "Неполные",
                "exact": "Ровно по норме", "over": "Сверх нормы"}
 _DEFAULT_NORM = 660
+_EXPORT_FORMATS = {
+    "xlsx": ("XLSX", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "xls": ("XLS", "application/vnd.ms-excel"),
+    "csv": ("CSV", "text/csv"),
+    "docx": ("Word (DOCX)", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "txt": ("Текст (TXT)", "text/plain"),
+    "pdf": ("PDF", "application/pdf"),
+}
 
 _JOURNAL_PERIODS = (
     ("day", "Сегодня", "Вчера"),
@@ -1005,14 +1013,24 @@ def render_work_shifts(state: PageState) -> None:
         elif choice == "waybill":
             await issue_waybill(record=row)
 
-    async def export():
-        if journal is None:
+    async def export(file_format):
+        if journal is None or not export_button.enabled:
             return
+        title, media_type = _EXPORT_FORMATS[file_format]
+        export_button.disable()
+        preparing = ui.notification(f"Готовим {title}…", spinner=True, timeout=None, position="top")
         try:
-            content = await call(journal.export_csv, **filters())
-            ui.download(content, f"shifts-{start.value}-{end.value}.csv", media_type="text/csv")
+            requested = filters()
+            content = await call(journal.export_journal, file_format, **requested)
+            if not export_button.is_deleted and username == _username(state):
+                name = f"shifts-{requested['date_from']}-{requested['date_to']}.{file_format}"
+                ui.download(content, name, media_type=media_type)
         except Exception as exc:
             error(exc)
+        finally:
+            preparing.dismiss()
+            if not export_button.is_deleted:
+                export_button.enable()
 
     async def paginate(delta):
         nonlocal offset
@@ -1113,7 +1131,11 @@ def render_work_shifts(state: PageState) -> None:
                     payroll_button = ui.button("Расчёт за месяц", icon="payments",
                                                on_click=lambda: open_payroll(journal, call, error)).props("flat no-caps")
                     payroll_button.disable()
-                export_button = ui.button("Выгрузить CSV", icon="download", on_click=export).props("flat no-caps")
+                with ui.button("Выгрузить", icon="download").props(
+                        "flat no-caps icon-right=arrow_drop_down data-rag-local") as export_button:
+                    with ui.menu().props("auto-close"):
+                        for ext, (label, _) in _EXPORT_FORMATS.items():
+                            ui.menu_item(label, on_click=lambda fmt=ext: export(fmt))
                 export_button.disable()
         summary = ui.label("Загрузка журнала...").classes("text-sm")
         progress = ui.linear_progress().props("indeterminate").classes("w-full")
