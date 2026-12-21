@@ -3095,22 +3095,49 @@ def _install_css(initial_theme: str = "light") -> None:
           text-transform: uppercase;
         }
         .q-table tbody tr:hover { background: var(--rag-hover); }
+        .rag-shift-journal .q-table > thead {
+          position: relative; z-index: 2;
+          background: var(--rag-surface-strong);
+          box-shadow: 0 1px var(--rag-border-strong);
+        }
+        .rag-shift-journal .q-table > thead th { color: var(--rag-text); }
+        @media print {
+          .rag-shift-journal .q-table > thead { transform: none !important; }
+        }
         .rag-shift-journal .q-table { table-layout: fixed; min-width: var(--journal-width); }
         .rag-shift-journal .q-table th:first-child { width: 48px; }
         .rag-shift-journal .q-table th,
         .rag-shift-journal .q-table td { padding-inline: 6px; overflow-wrap: anywhere; }
         .rag-shift-journal .q-table td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
-        .rag-shift-journal .rag-shift-sort {
-          width: 100%; padding: 0; min-height: 34px; font-size: 11px; font-weight: 600;
-          letter-spacing: normal; white-space: nowrap;
+        .rag-shift-heading {
+          display: flex; align-items: center; width: 100%; gap: 1px;
+          font-size: 11px; font-weight: 600; letter-spacing: normal;
         }
-        .rag-shift-sort .q-btn__content { justify-content: space-between; flex-wrap: nowrap; }
-        .rag-shift-sort .rag-shift-order {
-          display: inline-flex; align-items: center; flex: none; width: 23px; font-size: 9px;
-          font-variant-numeric: tabular-nums; opacity: .7;
+        .rag-shift-journal .rag-shift-heading button {
+          display: flex; align-items: center; height: 36px; min-height: 36px;
+          min-width: 0; padding: 0; white-space: nowrap; cursor: pointer;
+          color: inherit; background: transparent; font: inherit; text-transform: none;
+          border: 0; border-radius: 4px;
         }
-        .rag-shift-sort.ordered, .rag-shift-sort:hover { color: var(--rag-accent); }
-        .rag-shift-sort.ordered .rag-shift-order { opacity: 1; }
+        .rag-shift-heading .rag-shift-filter { flex: 1; justify-content: flex-start; }
+        .rag-shift-heading .rag-shift-sort {
+          flex: 0 0 25px; justify-content: center; font-size: 9px;
+          font-variant-numeric: tabular-nums; opacity: .8;
+        }
+        .rag-shift-journal .rag-shift-heading button:disabled { cursor: default; }
+        .rag-shift-heading button:not(:disabled):hover,
+        .rag-shift-journal .rag-shift-heading .filtered, .rag-shift-journal .rag-shift-heading .ordered {
+          background: var(--rag-hover); color: var(--rag-accent); opacity: 1;
+        }
+        .rag-shift-heading .filtered { box-shadow: inset 0 -2px var(--rag-accent); }
+        .q-menu.rag-column-filter {
+          width: min(348px, calc(100vw - 20px)); max-height: 85dvh;
+          background: var(--rag-surface-strong); color: var(--rag-text);
+          border: 1px solid var(--rag-border-strong); border-radius: 12px;
+          box-shadow: 0 8px 26px rgba(0,0,0,.2);
+        }
+        .rag-column-filter [role="option"] { padding-inline: 8px; overflow-wrap: anywhere; }
+        .rag-column-filter [aria-selected="true"] { background: var(--rag-hover); color: var(--rag-accent); }
         .rag-shift-view {
           --shift-selection-gap: max(12px, env(safe-area-inset-bottom, 0px));
           padding-bottom: calc(var(--shift-selection-height, 0px) + env(safe-area-inset-bottom, 0px));

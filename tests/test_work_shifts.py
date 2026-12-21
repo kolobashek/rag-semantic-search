@@ -99,6 +99,80 @@ def test_journal_work_minutes_threshold_and_empty_selectors(journal, payload):
             listing(journal, **invalid)
 
 
+def test_column_ranges_use_whole_minutes_and_kg_before_totals_pagination_and_export(journal, payload):
+    base = dict(payload, employee="alice", shift_number=2, waybill_number="LOAD-A", hours=11, breaks=14 / 60,
+                repair_hours=0.5, extra_minutes={"duty": 30}, trip_count=2,
+                cargo=[dict(number="1", kg=5000, unloaded_kg=6000), dict(number="2", kg=10001, unloaded_kg=10003)])
+    journal.save("dispatcher", base)
+    journal.save("dispatcher", dict(base, work_date="2026-10-07", waybill_number="LOAD-B", hours=661 / 60,
+                 repair_hours=31 / 60, breaks=0.25, extra_minutes={"duty": 31}, trip_count=1,
+                 cargo=[dict(number="3", kg=15002, unloaded_kg=16004)]))
+    journal.save("dispatcher", dict(base, shift_number=1, waybill_number="OTHER-SHIFT"))
+    journal.save("dispatcher", dict(base, work_date="2026-10-08", waybill_number="NO-WEIGHT", cargo=[]))
+    journal.save("dispatcher", dict(base, work_date="2026-10-09", waybill_number="NO-UNLOAD",
+                 trip_count=1, cargo=[dict(number="4", kg=15001)]))
+    ranges = dict(hours=[660, 661], repair=[30, 31], breaks=[14, 15], extra_time=(30, 31), trips=(1, 2),
+                  tonnes=(None, 15002), unloaded_tonnes=(16003, None))
+    filters = dict(work_hours="full", shift_number=2, ranges=ranges, sort_by=("trips", "-tonnes"))
+    result = listing(journal, "dispatcher", breakdown=True, limit=1, **filters)
+    assert result["count"] == 2 and result["work_minutes"] == 1321
+    assert result["groups"][0]["repair_minutes"] == 61 and result["break_minutes"] == 29
+    assert result["rows"][0]["waybill_number"] == "LOAD-B"
+    assert listing(journal, limit=1, offset=1, **filters)["rows"][0]["waybill_number"] == "LOAD-A"
+    exact = dict(hours=660, repair=30, breaks=14, extra_time=30, trips=2, tonnes=15001, unloaded_tonnes=16003)
+    for key, value in exact.items():
+        subset = listing(journal, **dict(filters, ranges={**ranges, key: [value, value]}))
+        assert [r["waybill_number"] for r in subset["rows"]] == ["LOAD-A"]
+    assert listing(journal, ranges={"tonnes": [0, None]})["count"] == 4
+    assert listing(journal, ranges={"unloaded_tonnes": [None, 16004]})["count"] == 3
+    csv = journal.export_journal("alice", "csv", date_from="2026-10-01", date_to="2026-10-31",
+                                 **filters).decode("utf-8-sig")
+    assert len(csv.splitlines()) == 3 and csv.index("LOAD-B") < csv.index("LOAD-A")
+
+
+def test_trip_filter_matches_derived_trips_and_zero_other_time(journal, payload):
+    row = journal.save("alice", payload)
+    with journal._connection() as conn:
+        conn.execute("""UPDATE shifts SET work_lines='[{"work":"Груз","quantity":"3.0","unit":"trip","rate_id":1}]'
+                     WHERE id=?""", (row["id"],))
+    found = listing(journal, ranges={"trips": [3, 3], "extra_time": [0, 0]})
+    assert found["rows"][0]["trips"] == 3
+    assert not listing(journal, ranges={"trips": [None, 2]})["count"]
+
+
+def test_conflict_filter_finds_authorized_neighbours_outside_all_filters(journal, payload):
+    journal.save("dispatcher", dict(payload, employee="bob", shift_number=3, work_date="2026-10-05",
+                 hours=3, partner="Другой", time_from="22:00", time_to="01:00"))
+    journal.save("dispatcher", dict(payload, employee="alice", hours=4, time_from="00:00", time_to="04:00"))
+    journal.save("dispatcher", dict(payload, employee="alice", hours=4, time_from="05:00", time_to="09:00",
+                 equipment="Truck B"))
+    filters = dict(date_from="2026-10-06", date_to="2026-10-06", partner="Customer", employee="alice",
+                   shift_number=1, ranges={"hours": [240, 240]}, breakdown=True, sort_by=("-conflict",))
+    result = journal.list("dispatcher", **filters, has_conflict=True)
+    assert result["count"] == 1 and result["work_minutes"] == 240
+    assert result["rows"][0]["conflict"] == "техника" and result["groups"][0]["count"] == 1
+    assert result["equipment_options"] == {"Truck A": "Truck A"}
+    clear = journal.list("dispatcher", **filters, has_conflict=False)
+    assert clear["count"] == 1 and clear["rows"][0]["equipment"] == "Truck B"
+    assert journal.list("dispatcher", **filters, limit=1)["rows"][0]["conflict"] == "техника"
+    private = journal.list("alice", **filters, has_conflict=True)
+    assert not private["count"] and not private["equipment_options"]
+    assert journal.list("alice", **filters, has_conflict=False)["count"] == 2
+    csv = journal.export_journal("alice", "csv", **filters, has_conflict=True).decode("utf-8-sig")
+    assert len(csv.splitlines()) == 1
+
+
+def test_reject_invalid_journal_column_filters(journal):
+    for bad in [{"shift_number": 0}, {"shift_number": 4}, {"shift_number": True}, {"has_conflict": 1},
+                {"has_conflict": "false"}, {"ranges": []}, {"ranges": {"hours DESC": [1, 2]}},
+                {"ranges": {"work_date": [1, 2]}}, {"ranges": {"hours": [0, 1441]}}]:
+        with pytest.raises(ValueError):
+            listing(journal, **bad)
+    for bad in (None, (), "01", [0], [1, 2, 3], [None, None], [True, 1], [1.5, 2], [-1, 0], [4, 3], [0, 2**63]):
+        with pytest.raises(ValueError):
+            listing(journal, ranges={"trips": bad})
+
+
 def test_export_journal_includes_later_pages_and_respects_access_filters_and_sort(journal, payload):
     from io import BytesIO
     from openpyxl import load_workbook

@@ -24,6 +24,8 @@ STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверк�
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 _WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
+_TIME_RANGES = {"hours", "repair", "extra_time", "breaks"}
+_RANGE_FIELDS = _TIME_RANGES | {"trips", "tonnes", "unloaded_tonnes"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
                 "work_minutes", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
@@ -43,7 +45,44 @@ _SORT_SQL = {
 }
 
 
-def _journal_order(conn, sort_by, where, params, scope, scope_params):
+def _journal_ranges(ranges):
+    """Bounds use stored minutes, whole trips and kilograms, without rounding."""
+    if ranges is None:
+        return
+    if not isinstance(ranges, dict) or not ranges.keys() <= _RANGE_FIELDS:
+        raise ValueError("Некорректные поля диапазона журнала")
+    for key, bounds in ranges.items():
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            raise ValueError("Укажите две границы диапазона")
+        low, high = bounds
+        maximum = 1440 if key in _TIME_RANGES else 2**63 - 1
+        if any(v is not None and (type(v) is not int or not 0 <= v <= maximum) for v in bounds):
+            raise ValueError("Некорректная граница диапазона")
+        if low is None and high is None:
+            raise ValueError("Укажите хотя бы одну границу диапазона")
+        if low is not None and high is not None:
+            if low > high:
+                raise ValueError("Нижняя граница диапазона больше верхней")
+            yield f"{_SORT_SQL[key]} BETWEEN ? AND ?", bounds
+        elif low is not None:
+            yield f"{_SORT_SQL[key]} >= ?", (low,)
+        else:
+            yield f"{_SORT_SQL[key]} <= ?", (high,)
+
+
+def _journal_conflicts(conn, where, params, scope, scope_params):
+    # Filters restrict the candidate rows only. Neighbours are limited by access rights.
+    matches = [dict(r) for r in conn.execute(
+        f"""SELECT id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
+        equipment,assigned_equipment,registration_number,assigned_registration_number FROM shifts WHERE {where}""",
+        params)]
+    ops.conflicts(conn, matches, scope, scope_params)
+    warnings = {r["id"]: r["conflict"] for r in matches}
+    conn.create_function("journal_conflict", 1, warnings.get, deterministic=True)
+    return warnings
+
+
+def _journal_order(sort_by):
     # Build ORDER BY from fixed expressions only. Apply it before LIMIT, including derived columns.
     seen = set()
     order = []
@@ -53,15 +92,7 @@ def _journal_order(conn, sort_by, where, params, scope, scope_params):
             raise ValueError("Некорректная сортировка журнала")
         seen.add(key)
         order.append(_SORT_SQL[key] + (" DESC" if spec.startswith("-") else " ASC"))
-    if "conflict" in seen:
-        matches = [dict(r) for r in conn.execute(
-            f"""SELECT id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
-            equipment,assigned_equipment,registration_number,assigned_registration_number FROM shifts WHERE {where}""",
-            params)]
-        ops.conflicts(conn, matches, scope, scope_params)
-        warnings = {r["id"]: r["conflict"] for r in matches}
-        conn.create_function("journal_conflict", 1, warnings.get)
-    return ", ".join([*order, "work_date DESC", "shift_number", "id DESC"])
+    return ", ".join([*order, "work_date DESC", "shift_number", "id DESC"]), "conflict" in seen
 
 
 def _journal_text(left, right):
@@ -1161,6 +1192,7 @@ class WorkShiftJournal:
     def list(self, token: str, *, date_from: str, date_to: str, employee: str = "", status: str = "",
              workplace: str | None = None, organization: str | None = None, equipment: str | None = None,
              partner: str | None = None, waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
+             shift_number: int | None = None, has_conflict: bool | None = None, ranges: dict | None = None,
              sort_by: tuple[str, ...] = (), breakdown: bool = False, offset: int = 0, limit: int = 50) -> dict:
         user = self._user(token)
         _day(date_from)
@@ -1172,6 +1204,11 @@ class WorkShiftJournal:
             raise ValueError("Некорректные параметры фильтров журнала")
         if work_hours not in ("", *_WORK_HOURS_SQL) or type(norm_minutes) is not int or not 1 <= norm_minutes <= 1440:
             raise ValueError("Выберите условие и норму работы от 1 минуты до 24 часов")
+        if shift_number is not None and (type(shift_number) is not int or not 1 <= shift_number <= 3):
+            raise ValueError("Номер смены должен быть от 1 до 3")
+        if has_conflict is not None and type(has_conflict) is not bool:
+            raise ValueError("Некорректный фильтр пересечений")
+        order, sort_conflicts = _journal_order(sort_by)
         conditions = ["deleted=0", "work_date>=?", "work_date<=?"]
         params = [date_from, date_to]
         scope, scope_params = _scope_sql(user)
@@ -1188,6 +1225,12 @@ class WorkShiftJournal:
         if work_hours:
             conditions.append(f"work_minutes{_WORK_HOURS_SQL[work_hours]}?")
             params.append(norm_minutes)
+        if shift_number is not None:
+            conditions.append("shift_number=?")
+            params.append(shift_number)
+        for condition, bounds in _journal_ranges(ranges):
+            conditions.append(condition)
+            params.extend(bounds)
         with self._connection() as conn:
             conn.execute("BEGIN")
             conn.create_collation("journal_text", _journal_text)
@@ -1195,8 +1238,13 @@ class WorkShiftJournal:
                 conn.create_function("journal_casefold", 1, str.casefold, deterministic=True)
                 conditions.append("instr(journal_casefold(waybill_number), ?) > 0")
                 params.append(waybill_query.casefold())
+            warnings = None
+            if has_conflict is not None:
+                warnings = _journal_conflicts(conn, " AND ".join(conditions), params, scope, scope_params)
+                conditions.append("journal_conflict(id) <> ''" if has_conflict else "journal_conflict(id) = ''")
             where, params, options = _journal_selection(conn, conditions, params, filters, breakdown)
-            order = _journal_order(conn, sort_by, where, params, scope, scope_params)
+            if sort_conflicts and warnings is None:
+                warnings = _journal_conflicts(conn, where, params, scope, scope_params)
             summary = dict(conn.execute(
                 f"SELECT count(*) AS count, coalesce(sum(work_minutes),0) AS work_minutes, "
                 f"coalesce(sum(repair_minutes),0) AS repair_minutes, "
@@ -1214,7 +1262,11 @@ class WorkShiftJournal:
                 f"SELECT * FROM shifts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )]
-            ops.conflicts(conn, summary["rows"], scope, scope_params)
+            if warnings is None:
+                ops.conflicts(conn, summary["rows"], scope, scope_params)
+            else:
+                for row in summary["rows"]:
+                    row["conflict"] = warnings[row["id"]]
             targets = {str(r["id"]): r for r in summary["rows"]
                        if _manager(user, r["organization_id"]) and r["status"] != "approved"}
             if targets:

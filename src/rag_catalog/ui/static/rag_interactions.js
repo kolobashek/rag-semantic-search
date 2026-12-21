@@ -16,6 +16,24 @@
       if (scrollPositions.size > 100) scrollPositions.delete(scrollPositions.keys().next().value);
     };
 
+    // Quasar scrolls the table horizontally, but the page owns vertical scrolling.
+    // Move the real header only on Y so its buttons and columns stay in the same grid.
+    const syncShiftHeader = () => {
+      if (location.pathname !== '/shifts') return;
+      const table = document.querySelector('.rag-shift-journal table.q-table');
+      if (!table?.tHead) return;
+      const rect = table.getBoundingClientRect();
+      if (!rect.height) return;
+      const top = document.querySelector('.rag-header-v2')?.getBoundingClientRect().bottom || 0;
+      const max = rect.height - table.tHead.getBoundingClientRect().height;
+      const offset = Math.max(0, Math.min(top - rect.top, max));
+      table.tHead.style.transform = offset ? `translateY(${offset}px)` : '';
+    };
+    window.addEventListener('scroll', syncShiftHeader, { passive: true });
+    window.addEventListener('resize', syncShiftHeader);
+    // Loading rows or changing the filters above them can move the grid without a scroll.
+    new ResizeObserver(syncShiftHeader).observe(document.body);
+
     window.ragHideBusy = (screen) => {
       if (screen && pending && pending.screen !== screen) return;
       clearTimeout(busyTimer);
@@ -31,6 +49,7 @@
         window.scrollTo({top: restoreY, behavior: 'instant'});
         restoreY = null;
       }
+      if (previous.screen === 'shifts') requestAnimationFrame(syncShiftHeader);
       previous.finish();
     };
 

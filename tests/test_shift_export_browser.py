@@ -28,12 +28,13 @@ def test_download_filtered_shift_journal_in_all_formats(office, pages):
     sign_in(page, url, ADMIN, password)
     rows = page.locator(".rag-shift-journal tbody").get_by_role("row")
     expect(rows).to_have_count(2)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_label("Фильтр по объекту", exact=True).fill("Мост")
+    page.get_by_role("button", name="Фильтр: Объект", exact=True).click()
+    page.locator(".rag-column-filter").get_by_label("Объект", exact=True).fill("Мост")
     page.get_by_role("option", name="Мост", exact=True).click()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("EXPORT-1")
 
+    page.get_by_text("Фильтры и действия", exact=True).click()
     export = page.get_by_role("button", name="Выгрузить", exact=True)
     menu = page.locator(".q-menu").filter(has=page.get_by_text("CSV", exact=True))
     formats = {"CSV": ".csv", "XLS": ".xls", "XLSX": ".xlsx", "Word (DOCX)": ".docx",

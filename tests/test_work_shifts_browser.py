@@ -521,15 +521,15 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     rows = page.get_by_role("row").filter(has_text="BULK-")
     expect(rows).to_have_count(3)
     page.set_viewport_size({"width": 1562, "height": 900})
-    headers = page.locator(".rag-shift-journal .rag-shift-sort")
+    headers = page.locator(".rag-shift-journal .rag-shift-heading")
     expect(headers).to_have_count(17)
     page.evaluate("document.fonts.ready")
 
     def header_geometry():
-        return headers.evaluate_all("""buttons => buttons.map(button => {
-            const label = button.querySelector('.q-btn__content > span').getBoundingClientRect();
-            const arrow = button.querySelector('.rag-shift-order').getBoundingClientRect();
-            return [button.offsetWidth, Math.round(arrow.left - label.right),
+        return headers.evaluate_all("""headings => headings.map(heading => {
+            const label = heading.querySelector('.rag-shift-filter').getBoundingClientRect();
+            const arrow = heading.querySelector('.rag-shift-sort').getBoundingClientRect();
+            return [heading.offsetWidth, Math.round(arrow.left - label.right),
                     Math.round(label.y + label.height / 2 - arrow.y - arrow.height / 2)];
         })""")
 
@@ -543,8 +543,8 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     assert header_geometry() == geometry
     page.get_by_role("button", name="Сортировать: Сотрудник", exact=True).click()
     expect(rows.first).to_contain_text("BULK-0")
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_label("Фильтр по объекту", exact=True).fill("Участок 2")
+    page.get_by_role("button", name="Фильтр: Объект", exact=True).click()
+    page.locator(".rag-column-filter").get_by_label("Объект", exact=True).fill("Участок 2")
     page.get_by_role("option", name="Участок 2", exact=True).click()
     expect(rows).to_have_count(2)
     page.get_by_text("Часы по объектам и сотрудникам", exact=True).click()
@@ -570,7 +570,6 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
         expect(page.get_by_role("button", name="Убрать сортировку: " + key, exact=True)).to_be_visible()
     page.get_by_role("button", name="Сбросить сортировку", exact=True).click()
     expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
-    page.get_by_text("Фильтры и действия", exact=True).click()
     page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
     expect(rows).to_have_count(3)
     page.reload()
@@ -595,7 +594,8 @@ def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
     sign_in(page, url, ADMIN, password)
     rows = page.get_by_role("row").filter(has_text="RANGE-")
     expect(rows).to_have_count(1)
-    expect(page.get_by_label("Фильтр по объекту", exact=True)).to_be_hidden()
+    expect(page.get_by_role("button", name="Фильтр: Объект", exact=True)).to_be_visible()
+    expect(page.locator(".rag-column-filter:visible")).to_have_count(0)
     start = page.get_by_label("С", exact=True)
     end = page.get_by_label("По", exact=True)
     period = page.get_by_role("button", name="Период", exact=True)
@@ -639,8 +639,10 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     sign_in(page, url, ADMIN, password)
     rows = page.get_by_role("row").filter(has_text="LOOKUP-")
     expect(rows).to_have_count(2)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    search = page.get_by_label("Сотрудник", exact=True)
+    employee = page.get_by_role("button", name="Фильтр: Сотрудник", exact=True)
+    popup = page.locator(".rag-column-filter:visible")
+    employee.click()
+    search = popup.get_by_label("Сотрудник", exact=True)
     search.fill("шУмиЛ")
     options = page.get_by_role("option").filter(has_text="Шумилов")
     expect(options).to_have_count(2)
@@ -650,7 +652,8 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     options.first.click()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("LOOKUP-1")
-    page.get_by_label("Статус", exact=True).click()
+    expect(popup).to_be_hidden()
+    page.get_by_role("button", name="Фильтр: Статус", exact=True).click()
     page.get_by_role("option", name="Черновик", exact=True).click()
     caption = page.locator(".q-expansion-item .q-item__label--caption").filter(has_text="Шумилов")
     expect(caption).to_contain_text("Черновик")
@@ -660,15 +663,20 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     expect(caption).to_contain_text("Черновик")
     expect(search).to_be_hidden()
     expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Шумилов Виктор Семёнович")
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    employee.click()
     search.fill("петров")
     page.get_by_role("option").filter(has_text="Шумилов Андрей").click()
     expect(rows).to_contain_text("LOOKUP-0")
+    employee.click()
     search.fill("несуществующий")
     expect(page.get_by_text("Сотрудник не найден", exact=True)).to_be_visible()
     search.press("Escape")
-    search.locator("xpath=ancestor::label").locator(".q-field__focusable-action").click()
+    expect(search).to_be_hidden()
+    expect(rows).to_contain_text("LOOKUP-0")
+    employee.click()
+    popup.get_by_role("button", name="Сбросить", exact=True).click()
     expect(rows).to_have_count(2)
+    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Черновик")
     page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
     expect(page.locator(".q-expansion-item .q-item__label--caption")).to_have_count(0)
 
@@ -685,12 +693,11 @@ def test_journal_page_survives_new_browser_session(office, pages):
                                  shift_number=1, equipment=f"Самосвал {i}", workplace="Площадка 51",
                                  hours=1, waybill_number=f"PAGE-{i}"))
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_label("Фильтр по объекту", exact=True).fill("Площадка 51")
+    page.get_by_role("button", name="Фильтр: Объект", exact=True).click()
+    page.locator(".rag-column-filter").get_by_label("Объект", exact=True).fill("Площадка 51")
     page.get_by_role("option", name="Площадка 51", exact=True).click()
     expect(page.get_by_text("1–50 из 51", exact=True)).to_be_visible()
 
-    page.get_by_text("Фильтры и действия", exact=True).click()
     page.set_viewport_size({"width": 1562, "height": 780})
     checks = page.locator(".rag-shift-journal tbody").get_by_role("checkbox")
     bar = page.locator(".rag-shift-selection")
@@ -725,6 +732,5 @@ def test_journal_page_survives_new_browser_session(office, pages):
     sign_in(other, url, ADMIN, password)
     expect(other.get_by_text("51–51 из 51", exact=True)).to_be_visible()
     expect(other.locator(".rag-shift-journal tbody tr")).to_have_count(1)
-    other.get_by_text("Фильтры и действия", exact=True).click()
     other.get_by_role("button", name="Сбросить фильтры", exact=True).click()
     expect(other.get_by_text(re.compile("^1–50 из "))).to_be_visible()
