@@ -18,6 +18,10 @@ def test_search_recovers_in_same_tab_after_index_becomes_available(tmp_path):
         executable = _browser_executable()
     except RuntimeError as exc:
         pytest.skip(str(exc))
+    catalog = tmp_path / 'catalog'
+    catalog.mkdir()
+    for number in range(6):
+        (catalog / f'Накладная {number}.txt').write_text('Тест', encoding='utf-8')
     contour = _prepare_contour(tmp_path, qdrant_url='')
     registry = contour['cloud_drive_service'].registry
     card = registry.get_file_by_path('Документы/Карточка предприятия.txt')
@@ -107,12 +111,27 @@ nice_app.ui.run(host='127.0.0.1', port=int(sys.argv[1]), reload=False, show=Fals
                     folder.dblclick(position={'x': 600, 'y': 20})
                     page.get_by_role('button', name='Карточка предприятия.txt', exact=True).wait_for()
                     page.locator('.cd-status-badge', has_text='Ошибка preview').first.wait_for()
+                    playwright.expect(page.locator('body')).to_have_css('overflow-y', 'hidden')
                     page.get_by_role('button', name='Поиск', exact=True).click()
                     box = page.locator('.rag-search-box input:not([type=checkbox]):visible').first
                     box.fill('Договор')
                     page.locator('[data-rag-usage="search.submit"]:visible').click()
                     page.get_by_text('Поисковый индекс недоступен.', exact=False).wait_for()
                     (tmp_path / 'index-ready').touch()
+                    # The cached Files screen must no longer lock the document after navigation.
+                    box.fill('Накладная')
+                    box.press('Enter')
+                    page.get_by_text('точных совпадений: 6', exact=False).wait_for()
+                    results = page.locator('.rag-result:visible')
+                    playwright.expect(results).to_have_count(6)
+                    for width in (1280, 700):
+                        page.set_viewport_size({'width': width, 'height': 600})
+                        page.evaluate('window.scrollTo(0, 0)')
+                        playwright.expect(results.last).not_to_be_in_viewport()
+                        page.mouse.move(width // 2, 450)
+                        page.mouse.wheel(0, 5000)
+                        playwright.expect(results.last).to_be_in_viewport()
+                    page.set_viewport_size({'width': 1280, 'height': 720})
                     box.fill('Договор поставки')
                     box.press('Enter')
                     page.get_by_text('Договор поставки.txt', exact=False).first.wait_for()
@@ -128,6 +147,7 @@ nice_app.ui.run(host='127.0.0.1', port=int(sys.argv[1]), reload=False, show=Fals
                     result.locator('.cd-status-badge', has_text='Ошибка preview').wait_for()
                     result.get_by_role('button', name='В Cloud Drive', exact=True).click()
                     page.get_by_role('button', name='Карточка предприятия.txt', exact=True).wait_for()
+                    playwright.expect(page.locator('body')).to_have_css('overflow-y', 'hidden')
                     page.screenshot(path=str(tmp_path / 'explorer-location.png'), full_page=True)
                 finally:
                     browser.close()

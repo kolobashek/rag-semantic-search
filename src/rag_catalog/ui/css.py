@@ -577,19 +577,19 @@ def _install_css(initial_theme: str = "light") -> None:
           min-height: 360px;
           overflow: hidden;
         }
-        body:has(.rag-explorer-v2-layout),
-        body:has(.rag-explorer-v2-layout) .q-page {
+        body:has(.explorer-active .rag-explorer-v2-layout),
+        body:has(.explorer-active .rag-explorer-v2-layout) .q-page {
           overflow: hidden;
         }
-        body:has(.rag-explorer-v2-layout) .q-page > .nicegui-content {
+        body:has(.explorer-active .rag-explorer-v2-layout) .q-page > .nicegui-content {
           padding-top: 0;
           padding-bottom: 0;
         }
-        .rag-page:has(.rag-explorer-v2-layout) {
+        .rag-page.explorer-active:has(.rag-explorer-v2-layout) {
           padding-top: 0;
           padding-bottom: 0;
         }
-        .rag-page:has(.rag-explorer-v2-layout) > .w-full {
+        .rag-page.explorer-active:has(.rag-explorer-v2-layout) > .w-full {
           gap: 8px;
         }
         .rag-explorer-tree,
@@ -1457,17 +1457,17 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         @media (max-width: 760px) {
           .rag-page { width: calc(100vw - 20px); padding-top: 18px; }
-          body:has(.rag-explorer-v2-layout) .q-page > .nicegui-content {
+          body:has(.explorer-active .rag-explorer-v2-layout) .q-page > .nicegui-content {
             padding-top: 4px;
             padding-bottom: 0;
           }
-          .rag-page:has(.rag-explorer-v2-layout) {
+          .rag-page.explorer-active:has(.rag-explorer-v2-layout) {
             padding-top: 4px;
             padding-bottom: 0;
             min-height: 0;
             overflow: hidden;
           }
-          .rag-page:has(.rag-explorer-v2-layout) > .w-full {
+          .rag-page.explorer-active:has(.rag-explorer-v2-layout) > .w-full {
             gap: 8px;
             min-height: 0;
           }

@@ -609,7 +609,11 @@ def _build_page(
         return screen_containers.get(state.screen) or content
 
     def update_page_mode() -> None:
-        page_root.classes(remove="search search-empty search-active")
+        # Hidden screens stay mounted, so the presence of the explorer cannot determine scroll mode.
+        page_root.classes(remove="search search-empty search-active explorer-active")
+        if state.screen == "explorer":
+            page_root.classes(add="explorer-active")
+            return
         if state.screen != "search":
             return
         page_root.classes(add="search")

@@ -164,8 +164,10 @@ def test_desktop_explorer_breadcrumbs_are_compact_but_separate_from_actions() ->
     assert "flex: 0 1 auto" in css_source
     assert "max-width: min(360px, 32vw)" in css_source
     assert "width: min(720px, 100%)" not in css_source
-    assert "body:has(.rag-explorer-v2-layout) .q-page > .nicegui-content" in css_source
-    assert ".rag-page:has(.rag-explorer-v2-layout)" in css_source
+    assert "body:has(.explorer-active .rag-explorer-v2-layout) .q-page > .nicegui-content" in css_source
+    assert ".rag-page.explorer-active:has(.rag-explorer-v2-layout)" in css_source
+    assert "body:has(.rag-explorer-v2-layout)" not in css_source
+    assert ".rag-page:has(.rag-explorer-v2-layout)" not in css_source
     assert "padding-top: 0" in css_source
     assert "padding-top: 6px" not in css_source
     assert "_render_cd_inline_breadcrumbs()\n            with ui.row().classes(\"rag-explorer-actionline\"):" in explorer_source
