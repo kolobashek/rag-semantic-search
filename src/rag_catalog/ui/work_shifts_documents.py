@@ -609,13 +609,9 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
             status.set_text("Не удалось загрузить список смен.")
             report(exc)
 
-    async def download_month():
-        scope, period = organization.value, month.value
-        try:
-            content = await call(store.month_book, scope, period)
-            await _deliver(content, f"Реестры путевых листов — {managed_orgs[scope]} — {period}", False)
-        except Exception as exc:
-            report(exc)
+    async def preview_month():
+        if organization.value and month.value:
+            await _month_book_preview(store, call, organization.value, month.value, report)
 
     async def register_comments():
         if partner.value in overview:
@@ -637,25 +633,132 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
         if all(args):
             await _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh, report)
 
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg").style("background:var(--rag-surface-strong)"):
         ui.label("Реестры путевых листов").classes("text-lg font-semibold")
         organization = _organization_selector(managed_orgs)
         organization.set_visibility(len(managed_orgs) > 1)
         month = ui.input("Месяц", value=initial_month or date.today().strftime("%Y-%m")).props("type=month")
+        month_book = ui.button("Книга реестров за месяц", icon="library_books",
+                               on_click=preview_month).props("outline no-caps")
+        ui.separator()
         partner = ui.select([], label="Контрагент", with_input=True).classes("w-full")
         status = ui.label().props("role=status")
         with ui.row():
             review_button = ui.button("Проверить смены", icon="fact_check", on_click=review)
             comments = ui.button("Комментарии", icon="forum", on_click=register_comments).props("flat no-caps")
             button = ui.button("Открыть реестр", on_click=open_register)
-            month_book = ui.button("Книга реестров за месяц", icon="library_books",
-                                   on_click=download_month).props("flat").tooltip("Книга по всем контрагентам организации")
             ui.button("Закрыть", on_click=dialog.close).props("flat")
         organization.on_value_change(refresh)
         month.on_value_change(refresh)
         partner.on_value_change(update_actions)
     dialog.open()
     await refresh()
+
+
+def _show_register_rows(doc):
+    rows = doc["rows"]
+    fields = ["work_date", "waybill_number", "shift_number", "equipment", "registration_number",
+              "employee_name", "workplace", "work", "hours", "duty_hours", "tonnes", "trips",
+              "fuel_used", "fuel_filled", "rate_with_vat", "duty_rate_with_vat", "tonne_rate"]
+    columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left")
+               for k in fields if any(r.get(k) not in (None, "") for r in rows)]
+    with ui.dialog() as detail, ui.card().classes("w-full max-w-7xl").style("background:var(--rag-surface-strong)"):
+        ui.label(f'{doc["organization"]} · {doc["partner"]} · {doc["month"]}').classes("text-lg font-semibold")
+        _register_table(rows, columns)
+        ui.button("Закрыть", on_click=detail.close).props("flat no-caps")
+    detail.on("hide", detail.delete)
+    detail.open()
+
+
+async def _month_book_preview(store, call, scope, period, report):
+    documents = []
+    busy = False
+
+    def show_rows():
+        rows = []
+        for i, doc in enumerate(documents):
+            if issuer.value and doc["organization"].casefold() != issuer.value.casefold():
+                continue
+            lines = doc["rows"]
+            rows.append(dict(id=i, organization=doc["organization"], partner=doc["partner"], count=len(lines),
+                             hours=round(sum(r.get("hours") or 0 for r in lines), 3),
+                             tonnes=round(sum(r.get("tonnes") or 0 for r in lines), 3) or "—",
+                             source="Сохранённый реестр" if doc["revision"] else "Подтверждённые смены"))
+        table.update_rows(rows)
+        table.pagination = {**table.pagination, "page": 1}
+        summary.set_text(f'Исполнителей: {len({r["organization"].casefold() for r in rows})} · '
+                         f'Реестров: {len(rows)} · Смен: {sum(r["count"] for r in rows)}')
+        download.set_enabled(bool(rows) and not busy)
+
+    def show_details(event):
+        i = event.args
+        if not busy and any(row["id"] == i for row in table.rows):
+            _show_register_rows(documents[i])
+
+    async def load_or_download(export=False):
+        nonlocal busy, documents
+        if busy:
+            return
+        busy = True
+        for control in (issuer, download, reload_button):
+            control.disable()
+        progress.set_visibility(True)
+        try:
+            if export:
+                chosen = issuer.value or None
+                content = await call(store.month_book, scope, period, issuer=chosen, expected=documents)
+                if not dialog.is_deleted:
+                    await _deliver(content, f"Реестры — {chosen or 'Все исполнители'} — {period}", False)
+            else:
+                result = await call(store.month_preview, scope, period)
+                if dialog.is_deleted:
+                    return
+                documents = result
+                names = {doc["organization"].casefold(): doc["organization"] for doc in documents}
+                if issuer.value:
+                    names.setdefault(issuer.value.casefold(), issuer.value)
+                selected = names.get((issuer.value or "").casefold(), "")
+                issuer.set_options({"": "Все исполнители", **{v: v for v in names.values()}}, value=selected)
+                show_rows()
+        except Exception as exc:
+            if not dialog.is_deleted:
+                report(exc)
+                if not documents:
+                    summary.set_text("Не удалось загрузить книгу. Нажмите «Обновить».")
+        finally:
+            busy = False
+            if not dialog.is_deleted:
+                progress.set_visibility(False)
+                reload_button.enable()
+                issuer.set_enabled(bool(documents))
+                download.set_enabled(bool(table.rows))
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl").style("background:var(--rag-surface-strong)"):
+        ui.label(f"Книга реестров · {period}").classes("text-lg font-semibold")
+        with ui.row().classes("w-full items-center gap-2"):
+            issuer = ui.select({"": "Все исполнители"}, value="", label="Исполнитель",
+                               on_change=show_rows).classes("grow min-w-0").props("outlined dense")
+            reload_button = ui.button("Обновить", icon="refresh", on_click=lambda: load_or_download()).props("flat no-caps")
+            download = ui.button("Скачать Excel", icon="download", on_click=lambda: load_or_download(True)).props("no-caps")
+        summary = ui.label("Загрузка реестров…").props("role=status")
+        progress = ui.linear_progress(show_value=False).props("indeterminate").classes("w-full")
+        columns = [dict(name=k, field=k, label=label, align="right" if k in {"count", "hours", "tonnes"} else "left")
+                   for k, label in (("organization", "Исполнитель"), ("partner", "Контрагент"), ("count", "Смен"),
+                                    ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("source", "Источник"), ("details", ""))]
+        table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
+            'flat bordered wrap-cells no-data-label="Нет реестров для выбранного исполнителя и месяца"')
+        table.add_slot("body-cell-details", """
+            <q-td :props="props">
+              <q-btn flat dense no-caps color="primary" label="Состав" icon="list_alt" aria-label="Состав"
+                @click="$parent.$emit('details', props.row.id)" />
+            </q-td>""")
+        table.on("details", show_details)
+        ui.label("В Excel попадут все реестры по выбранному фильтру. Для каждой пары исполнителя и контрагента "
+                 "создаётся отдельный лист.").classes("rag-meta")
+        ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+    dialog.on("hide", dialog.delete)
+    dialog.open()
+    await load_or_download()
 
 
 async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh_options, report):
@@ -735,6 +838,17 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
     except Exception as exc:
         dialog.close()
         report(exc)
+
+
+def _register_table(rows, columns, on_select=None):
+    table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single" if on_select else None,
+                     pagination=15, on_select=on_select).classes("w-full").props("flat bordered wrap-cells")
+    if any(r.get("other_time") for r in rows):
+        table.columns.append(dict(name="other_time", field="other_time", label="Другие работы", align="left"))
+        table.add_slot("body-cell-other_time", """
+            <q-td :props="props"><div v-for="item in props.row.other_time">
+                {{ item.work }}: {{ +item.hours.toFixed(3) }} ч</div></q-td>""")
+    return table
 
 
 def _register_editor(store, call, args, document, report):
@@ -823,13 +937,7 @@ def _register_editor(store, call, args, document, report):
         if any(r.get("tonnes") for r in rows):
             fields += ["tonnes", "tonne_rate"]
         columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left") for k in fields]
-        table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single", pagination=15,
-                         on_select=lambda: change.set_enabled(bool(table.selected))).classes("w-full").props("flat bordered wrap-cells")
-        if any(r.get("other_time") for r in rows):
-            table.columns.append(dict(name="other_time", field="other_time", label="Другие работы", align="left"))
-            table.add_slot("body-cell-other_time", """
-                <q-td :props="props"><div v-for="item in props.row.other_time">
-                    {{ item.work }}: {{ +item.hours.toFixed(3) }} ч</div></q-td>""")
+        table = _register_table(rows, columns, lambda: change.set_enabled(bool(table.selected)))
         with ui.row():
             change = ui.button("Изменить строку", icon="edit", on_click=edit_row)
             change.disable()

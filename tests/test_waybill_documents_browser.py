@@ -159,11 +159,74 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
     sheet = downloaded_book(exported).active
     assert any(cell.value == "ПЛ-75/1" for row in sheet for cell in row)
     register.get_by_role("button", name="Закрыть").click()
+    select.get_by_role("button", name="Книга реестров за месяц").click()
+    preview = page.get_by_role("dialog").filter(has_text="Книга реестров ·")
+    expect(preview.get_by_role("row").filter(has_text="Заказчик 75")).to_contain_text(ORG)
     with page.expect_download() as monthly:
-        select.get_by_role("button", name="Книга реестров за месяц").click()
+        preview.get_by_role("button", name="Скачать Excel", exact=True).click()
     book = downloaded_book(monthly)
     assert "Заказчик 75" in book.sheetnames
     assert any(cell.value == "ПЛ-75/1" for row in book["Заказчик 75"] for cell in row)
+
+
+def test_month_book_preview_filters_issuers_and_exports_visible_registers(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    # This journal has dated employer rosters. Keep the module's other journal independent.
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    scope, admin = "book-branch", "book-admin"
+    assert auth.create_employee_organization(admin_username=root, organization_id=scope, name="Филиал 45")["ok"]
+    assert auth.admin_create_user(username=admin, password=password, roles=["admin"], organization_id=scope,
+                                  platform_admin=False, must_change_password=False)
+    token = auth.create_session(username=admin)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    docs = [("ТСК", "Заказчик 451", "ПЛ-451"), ("Спецмаш", "Заказчик 452", "ПЛ-452")]
+    for issuer, _, _ in docs:
+        journal.save_reference(token, "organization", issuer, organization_id=scope)
+    employers = {r["name"]: r["id"] for r in journal.references(token) if r["kind"] == "organization"}
+    for day, (issuer, partner, number) in enumerate(docs, 1):
+        journal.save_employment(token, organization_id=scope, employee=admin, employer_id=employers[issuer],
+                                hired_on="2025-07-01")
+        shift = journal.save(token, dict(organization_id=scope, organization=issuer, employee=admin,
+            work_date=f"2025-08-0{day}", shift_number=1, equipment="Самосвал 45", workplace="Карьер",
+            partner=partner, waybill_number=number, hours=day + 3))
+        journal.transition(token, shift["id"], shift["revision"], "approved")
+
+    sign_in(page, url, admin, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
+    select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
+    select.get_by_label("Месяц", exact=True).fill("2025-08")
+    select.get_by_role("button", name="Книга реестров за месяц").click()
+    preview = page.get_by_role("dialog").filter(has_text="Книга реестров · 2025-08")
+    expect(preview.get_by_text("Все исполнители", exact=True)).to_be_visible()
+    rows = preview.get_by_role("row").filter(has_text="Заказчик 45")
+    expect(rows).to_have_count(2)
+    for issuer, partner, number in docs:
+        row = rows.filter(has_text=partner)
+        expect(row).to_contain_text(issuer)
+        row.get_by_role("button", name="Состав", exact=True).click()
+        details = page.get_by_role("dialog").filter(has=page.get_by_text(number, exact=True))
+        expect(details.get_by_role("row").filter(has_text="ПЛ-45")).to_have_count(1)
+        details.get_by_role("button", name="Закрыть", exact=True).click()
+
+    def exported_registers():
+        with page.expect_download() as download:
+            preview.get_by_role("button", name="Скачать Excel", exact=True).click()
+        return sorted((ws["A2"].value.removeprefix("Исполнитель: "), ws["A3"].value.removeprefix("Заказчик: "),
+                       ws["B6"].value) for ws in downloaded_book(download))
+
+    assert exported_registers() == sorted(docs)
+    preview.get_by_label("Исполнитель", exact=True).click()
+    page.get_by_role("option", name="Спецмаш", exact=True).click()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("Заказчик 452")
+    assert exported_registers() == [docs[1]]
+    preview.get_by_label("Исполнитель", exact=True).click()
+    page.get_by_role("option", name="Все исполнители", exact=True).click()
+    expect(rows).to_have_count(2)
 
 
 def test_review_draft_month_edit_and_reopen_waybill(office, pages):

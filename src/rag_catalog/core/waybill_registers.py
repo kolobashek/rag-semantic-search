@@ -87,18 +87,17 @@ def _clean(row, month):
     return clean
 
 
-def _source(conn, org, month, partner):
+def _source_rows(conn, org, month, *, partner=None, snapshots=()):
     from .waybill_documents import equipment_parts, register_details
 
-    rows = []
-    issuers = set()
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
             workplace, employee_name, shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
             cargo_lines, partner
-            FROM shifts WHERE {_ELIGIBLE} AND partner=?
+            FROM shifts WHERE {_ELIGIBLE} AND partner<>'' AND (? IS NULL OR partner=?)
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
-            (org, *(day.isoformat() for day in _dates(month)), partner)):
-        issuers.add(shift["organization"])
+            (org, *(day.isoformat() for day in _dates(month)), partner, partner)):
+        if (shift["partner"], shift["organization"].casefold()) in snapshots:
+            continue
         lines = [v for v in json.loads(shift["work_lines"]) if not shift_time.internal(v["work"])]
         trips = shift["trip_count"] or trips_in_lines(lines)
         worked = describe_work_lines(lines)
@@ -151,10 +150,19 @@ def _source(conn, org, month, partner):
                     pass  # Free-text fields on a printed form may contain units or explanatory notes.
         projection = json.dumps([shift["organization"], row], ensure_ascii=False, sort_keys=True)
         row["origin_revision"] = hashlib.sha256(projection.encode()).hexdigest()
+        yield shift["partner"], shift["organization"], row
+
+
+def _source(conn, org, month, partner):
+    rows = []
+    issuer = ""
+    for _, name, row in _source_rows(conn, org, month, partner=partner):
+        if issuer and name.casefold() != issuer.casefold():
+            raise ValueError("Смены оформлены от разных исполнителей. Откройте «Книгу реестров за месяц» "
+                             "и выберите исполнителя для просмотра и выгрузки.")
+        issuer = issuer or name
         rows.append(row)
-    if len({name.casefold() for name in issuers}) > 1:
-        raise ValueError("Смены оформлены от разных исполнителей. Уточните организацию в журнале смен.")
-    return next(iter(issuers), ""), rows
+    return issuer, rows
 
 
 class WaybillRegisters:
@@ -305,16 +313,43 @@ class WaybillRegisters:
             raise ValueError(_CONFLICT)
         return _workbook([doc], monthly=False)
 
-    def month_book(self, token, organization_id, month):
+    def month_preview(self, token, organization_id, month):
+        """One sheet per issuer and partner within a single authorized journal."""
         self._authorize(token, organization_id)
+        documents = {}
         with self.journal._connection() as conn:
             conn.execute("BEGIN")
-            documents = [self._read(conn, organization_id, month, partner)
-                         for partner in self._partners(conn, organization_id, month)]
+            for partner, issuer, revision, raw in conn.execute("""
+                    SELECT partner, organization, revision, rows_json FROM shift_waybill_registers
+                    WHERE organization_id=? AND month=?""", (organization_id, month)):
+                documents[partner, issuer.casefold()] = dict(organization_id=organization_id, month=month,
+                    organization=issuer, partner=partner, revision=revision, rows=json.loads(raw))
+            # A saved statement freezes only its own issuer, even for a shared customer.
+            snapshots = set(documents)
+            for partner, issuer, row in _source_rows(conn, organization_id, month, snapshots=snapshots):
+                key = (partner, issuer.casefold())
+                if key not in documents:
+                    documents[key] = dict(organization_id=organization_id, month=month, organization=issuer,
+                                          partner=partner, revision=0, rows=[])
+                documents[key]["rows"].append(row)
+        return sorted(documents.values(), key=lambda d: (d["organization"].casefold(), d["partner"].casefold(),
+                                                         d["partner"]))
+
+    def month_book(self, token, organization_id, month, *, issuer=None, expected=None):
+        def selected(docs):
+            if issuer is None:
+                return docs
+            if not isinstance(issuer, str) or not issuer.strip():
+                raise ValueError("Выберите исполнителя.")
+            return [doc for doc in docs if doc["organization"].casefold() == issuer.casefold()]
+
+        documents = selected(self.month_preview(token, organization_id, month))
+        if expected is not None and documents != selected(expected):
+            raise ValueError("Состав или данные книги изменились. Обновите просмотр перед скачиванием.")
         if not documents:
+            if issuer is not None:
+                raise ValueError("У выбранного исполнителя за этот месяц нет реестров.")
             raise ValueError("За этот месяц нет реестров и подтверждённых смен с контрагентом.")
-        if len({doc["organization"].casefold() for doc in documents}) > 1:
-            raise ValueError("Смены оформлены от разных исполнителей. Уточните организацию в журнале смен.")
         return _workbook(documents, monthly=True)
 
 
@@ -383,8 +418,10 @@ def _workbook(documents, *, monthly):
     book = Workbook()
     book.remove(book.active)
     used = {"history"}  # Reserved worksheet name in Excel.
+    multiple_issuers = len({doc["organization"].casefold() for doc in documents}) > 1
     for doc in documents:
-        title = _sheet_title(doc["partner"], used) if monthly else "Реестр"
+        name = f'{doc["organization"][:14]} — {doc["partner"]}' if multiple_issuers else doc["partner"]
+        title = _sheet_title(name, used) if monthly else "Реестр"
         _write_sheet(book.create_sheet(title), doc)
     out = BytesIO()
     book.save(out)

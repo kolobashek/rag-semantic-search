@@ -282,3 +282,71 @@ def test_month_book_preserves_snapshots_uses_live_unsaved_rows_and_isolates_orga
         regs.month_book("south-dispatcher", *scope[1:])
     with pytest.raises(ValueError):
         regs.month_book("dispatcher", "north", "2025-01")
+
+
+@pytest.fixture
+def two_issuers(app):
+    journal, regs = app
+    for name in ("Север", "Спецмаш"):
+        journal.save_reference("dispatcher", "organization", name, organization_id="north")
+    for ref in journal.references("dispatcher"):
+        journal.save_employment("dispatcher", organization_id="north", employee="driver",
+                                employer_id=ref["id"], hired_on="2026-01-01")
+    return journal, regs
+
+
+def test_month_book_separates_same_customer_by_issuer_and_filters_exports(two_issuers):
+    journal, regs = two_issuers
+    scope = ARGS[:3]
+    shift(journal, waybill_number="С-01")
+    shift(journal, day="2026-11-04", organization="Спецмаш", waybill_number="СМ-02")
+    shift(journal, day="2026-11-05", organization="СПЕЦМАШ", waybill_number="СМ-03")
+    shift(journal, day="2026-11-06", organization="Спецмаш", approved=False)
+    shift(journal, org="south")
+    for token in ("driver", "south-dispatcher"):
+        with pytest.raises(PermissionError):
+            regs.month_preview(token, *scope[1:])
+        with pytest.raises(PermissionError):
+            regs.month_book(token, *scope[1:], issuer="Спецмаш")
+    with pytest.raises(ValueError, match="разных исполнителей"):
+        regs.open(*ARGS)
+    preview = regs.month_preview(*scope)
+    assert [(doc["organization"], doc["partner"], doc["revision"], len(doc["rows"])) for doc in preview] == [
+        ("Север", "Заказчик", 0, 1), ("Спецмаш", "Заказчик", 0, 2)]
+    book = load_workbook(BytesIO(regs.month_book(*scope, expected=preview)))
+    assert book.sheetnames == ["Север — Заказчик", "Спецмаш — Заказчик"]
+    for sheet, doc in zip(book, preview):
+        assert sheet["A2"].value == "Исполнитель: " + doc["organization"]
+        assert sheet["A3"].value == "Заказчик: Заказчик"
+        assert sheet.cell(6 + len(doc["rows"]), 1).value == "Всего"
+    selected = load_workbook(BytesIO(regs.month_book(*scope, issuer="спецмаш", expected=preview)))
+    assert selected.sheetnames == ["Заказчик"]
+    assert selected.active["B6"].value == "СМ-02"
+    assert selected.active["B7"].value == "СМ-03"
+    with pytest.raises(ValueError, match="нет реестров"):
+        regs.month_book(*scope, issuer="Юг")
+
+
+def test_month_preview_keeps_saved_issuer_and_rechecks_selected_rows(two_issuers):
+    journal, regs = two_issuers
+    scope = ARGS[:3]
+    shift(journal)
+    rows = regs.open(*ARGS)["rows"]
+    rows[0]["waybill_number"] = "Исправлено"
+    saved = regs.save(*ARGS, 0, rows)
+    shift(journal, day="2026-11-04", waybill_number="Новая смена после сохранения")
+    shift(journal, day="2026-11-05", organization="Спецмаш", waybill_number="СМ-01")
+    preview = regs.month_preview(*scope)
+    assert preview[0] == saved
+    assert preview[1]["organization"] == "Спецмаш" and preview[1]["revision"] == 0
+    assert preview[1]["rows"][0]["waybill_number"] == "СМ-01"
+    shift(journal, day="2026-11-06", organization="Спецмаш", partner="Другой заказчик")
+    for issuer in (None, "Спецмаш"):
+        with pytest.raises(ValueError, match="Обновите"):
+            regs.month_book(*scope, issuer=issuer, expected=preview)
+    first = load_workbook(BytesIO(regs.month_book(*scope, issuer="Север", expected=preview)))
+    assert first.sheetnames == ["Заказчик"]
+    assert first.active["B6"].value == "Исправлено" and first.active["A7"].value == "Всего"
+    regs.save(*ARGS, 1, [dict(rows[0], hours=1.5)])
+    with pytest.raises(ValueError, match="Обновите"):
+        regs.month_book(*scope, issuer="Север", expected=preview)
