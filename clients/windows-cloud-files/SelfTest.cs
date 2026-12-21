@@ -321,6 +321,17 @@ internal static class SelfTest
         try
         {
             ConfigStore store = new(Path.Combine(temporary, "config.json"));
+            Directory.CreateDirectory(temporary);
+            File.WriteAllText(store.ConfigPath, """{"start_with_windows":false}""");
+            Equal(true, store.LoadConfig().LocalSwitcherEnabled);
+            string switcher = LocalSwitcherHost.Extract(Path.Combine(temporary, "switcher"));
+            byte[] expected = File.ReadAllBytes(switcher);
+            Equal(true, expected.Length > 2 && expected[0] == 'M' && expected[1] == 'Z');
+            File.WriteAllText(switcher, "old version");
+            LocalSwitcherHost.Extract(Path.GetDirectoryName(switcher)!);
+            Equal(true, File.ReadAllBytes(switcher).SequenceEqual(expected));
+            using (FileStream held = File.OpenRead(switcher))
+                Equal(switcher, LocalSwitcherHost.Extract(Path.GetDirectoryName(switcher)!));
             ProviderConfig config = new()
             {
                 Server = "https://catalog.example",
@@ -331,6 +342,7 @@ internal static class SelfTest
                 MaxCacheSizeGb = 24,
                 MinimumFreeSpaceGb = 8,
                 StartWithWindows = false,
+                LocalSwitcherEnabled = false,
                 MountAsDrive = true,
                 DriveLetter = "S",
             };
@@ -342,6 +354,10 @@ internal static class SelfTest
             Equal(24, store.LoadConfig().MaxCacheSizeGb);
             Equal(8, store.LoadConfig().MinimumFreeSpaceGb);
             Equal(false, store.LoadConfig().StartWithWindows);
+            Equal(false, store.LoadConfig().LocalSwitcherEnabled);
+            config.LocalSwitcherEnabled = true;
+            store.SaveConfig(config);
+            Equal(true, store.LoadConfig().LocalSwitcherEnabled);
             Equal(true, store.LoadConfig().MountAsDrive);
             Equal("S", store.LoadConfig().DriveLetter);
             string root = Path.Combine(temporary, "root");

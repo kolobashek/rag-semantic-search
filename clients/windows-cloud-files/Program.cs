@@ -209,6 +209,11 @@ internal static class Program
 
         if (showTray)
         {
+            if (WindowsBootstrap.IsRunningInstalled && config.LocalSwitcherEnabled)
+            {
+                try { await LocalSwitcherHost.StartAsync(); }
+                catch (Exception ex) { AppLog.Error("Не удалось запустить LocalSwitcher.", ex); }
+            }
             trayThread = new Thread(() =>
             {
                 tray = new TrayApplicationContext(
@@ -223,6 +228,16 @@ internal static class Program
                     },
                     saveSettings: async selection =>
                     {
+                        bool switcherChanged = config.LocalSwitcherEnabled != selection.LocalSwitcherEnabled;
+                        if (switcherChanged)
+                        {
+                            if (selection.LocalSwitcherEnabled) await LocalSwitcherHost.StartAsync();
+                            else await LocalSwitcherHost.StopAsync();
+                        }
+                        bool policyChanged = config.KeepAllOffline != selection.KeepAllOffline
+                            || !config.OfflinePaths.SetEquals(selection.OfflinePaths)
+                            || config.MaxCacheSizeGb != selection.MaxCacheSizeGb
+                            || config.MinimumFreeSpaceGb != selection.MinimumFreeSpaceGb;
                         string oldRoot = config.RootPath;
                         config.RootPath = selection.RootPath;
                         config.KeepAllOffline = selection.KeepAllOffline;
@@ -234,13 +249,24 @@ internal static class Program
                         config.MinimumFreeSpaceGb = CachePolicy.NormalizeMinimumFreeSpaceGb(
                             selection.MinimumFreeSpaceGb);
                         config.StartWithWindows = selection.StartWithWindows;
+                        config.LocalSwitcherEnabled = selection.LocalSwitcherEnabled;
                         bool driveSettingsChanged = config.MountAsDrive != selection.MountAsDrive
                             || !config.DriveLetter.Equals(
                                 selection.DriveLetter,
                                 StringComparison.OrdinalIgnoreCase);
                         config.MountAsDrive = selection.MountAsDrive;
                         config.DriveLetter = selection.DriveLetter;
-                        store.SaveConfig(config);
+                        try { store.SaveConfig(config); }
+                        catch
+                        {
+                            if (switcherChanged)
+                            {
+                                config.LocalSwitcherEnabled = !selection.LocalSwitcherEnabled;
+                                if (config.LocalSwitcherEnabled) await LocalSwitcherHost.StartAsync();
+                                else await LocalSwitcherHost.StopAsync();
+                            }
+                            throw;
+                        }
                         WindowsBootstrap.SavePreferences(config);
 
                         if (!string.Equals(
@@ -254,6 +280,7 @@ internal static class Program
                             return;
                         }
 
+                        if (switcherChanged && !policyChanged) return;
                         CloudFilesProvider? provider;
                         lock (runtimeSync)
                         {
@@ -423,6 +450,11 @@ internal static class Program
             if (trayThread is not null && trayThread.IsAlive)
             {
                 trayThread.Join(TimeSpan.FromSeconds(10));
+            }
+            if (showTray && WindowsBootstrap.IsRunningInstalled && config.LocalSwitcherEnabled)
+            {
+                try { await LocalSwitcherHost.StopAsync(); }
+                catch (Exception ex) { AppLog.Error("Не удалось закрыть LocalSwitcher.", ex); }
             }
         }
 

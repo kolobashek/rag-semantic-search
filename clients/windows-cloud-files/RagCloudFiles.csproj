@@ -30,4 +30,20 @@
     </PackageReference>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
+
+  <!-- Keep the keyboard hook in its own .NET Framework process. The published
+       Windows client still consists of a single updateable executable. -->
+  <PropertyGroup>
+    <SwitcherSource>$(MSBuildProjectDirectory)\..\local-switcher</SwitcherSource>
+    <SwitcherOutput>$(BaseIntermediateOutputPath)$(Configuration)\LocalSwitcher.exe</SwitcherOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <SwitcherInputs Include="$(SwitcherSource)\*.cs;$(SwitcherSource)\switcher.ico;$(SwitcherSource)\build.ps1" />
+    <EmbeddedResource Include="$(SwitcherOutput)" LogicalName="RagCloudFiles.LocalSwitcher.exe" />
+  </ItemGroup>
+  <Target Name="BuildLocalSwitcher" BeforeTargets="PrepareForBuild"
+          Inputs="@(SwitcherInputs)" Outputs="$(SwitcherOutput)">
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(SwitcherOutput)'))" />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -File &quot;$(SwitcherSource)\build.ps1&quot; -OutputPath &quot;$(SwitcherOutput)&quot;" />
+  </Target>
 </Project>

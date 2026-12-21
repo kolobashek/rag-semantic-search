@@ -71,6 +71,7 @@ internal sealed class ConfigStore
         config.MaxCacheSizeGb = CachePolicy.NormalizeMaxCacheSizeGb(saved.MaxCacheSizeGb);
         config.MinimumFreeSpaceGb = CachePolicy.NormalizeMinimumFreeSpaceGb(saved.MinimumFreeSpaceGb);
         config.StartWithWindows = saved.StartWithWindows;
+        config.LocalSwitcherEnabled = saved.LocalSwitcherEnabled;
         config.MountAsDrive = saved.MountAsDrive;
         config.DriveLetter = VirtualDriveManager.NormalizeDriveLetter(saved.DriveLetter);
         config.ProtectedToken = saved.ProtectedToken;
@@ -149,6 +150,7 @@ internal sealed class ConfigStore
                 "MinimumFreeSpaceGb",
                 CachePolicy.DefaultMinimumFreeSpaceGb)));
         config.StartWithWindows = Convert.ToInt32(key.GetValue("StartWithWindows", 1)) != 0;
+        config.LocalSwitcherEnabled = Convert.ToInt32(key.GetValue("LocalSwitcherEnabled", 1)) != 0;
         config.MountAsDrive = Convert.ToInt32(key.GetValue("MountAsDrive", 1)) != 0;
         config.DriveLetter = VirtualDriveManager.NormalizeDriveLetter(
             Convert.ToString(key.GetValue("DriveLetter", "R")) ?? "R");

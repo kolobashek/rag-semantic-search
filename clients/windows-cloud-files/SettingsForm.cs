@@ -10,6 +10,7 @@ internal sealed record ClientSettingsSelection(
     int MaxCacheSizeGb,
     int MinimumFreeSpaceGb,
     bool StartWithWindows,
+    bool LocalSwitcherEnabled,
     bool MountAsDrive,
     string DriveLetter);
 
@@ -21,6 +22,7 @@ internal sealed class SettingsForm : Form
     private readonly NumericUpDown _maxCacheSizeGb;
     private readonly NumericUpDown _minimumFreeSpaceGb;
     private readonly CheckBox _startWithWindows;
+    private readonly CheckBox _localSwitcher;
     private readonly CheckBox _mountAsDrive;
     private readonly ComboBox _driveLetter;
     private readonly HashSet<string> _nestedOfflinePaths;
@@ -32,7 +34,7 @@ internal sealed class SettingsForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        ClientSize = new Size(620, 650);
+        ClientSize = new Size(620, 668);
         Font = new Font("Segoe UI", 9F);
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? "") ?? SystemIcons.Application;
         _nestedOfflinePaths = config.OfflinePaths
@@ -76,7 +78,7 @@ internal sealed class SettingsForm : Form
         {
             CheckOnClick = true,
             Location = new Point(24, 162),
-            Size = new Size(568, 170),
+            Size = new Size(568, 150),
             IntegralHeight = false,
         };
         foreach (string folder in availableFolders)
@@ -99,47 +101,47 @@ internal sealed class SettingsForm : Form
             Text = "Невыбранные папки остаются видимыми, но файлы загружаются только при открытии.",
             AutoSize = true,
             ForeColor = Color.DimGray,
-            Location = new Point(24, 344),
+            Location = new Point(24, 324),
         };
         Label cacheTitle = new()
         {
             Text = "Локальный кэш Files On-Demand",
             Font = new Font(Font, FontStyle.Bold),
             AutoSize = true,
-            Location = new Point(24, 376),
+            Location = new Point(24, 356),
         };
         Label maxCacheLabel = new()
         {
             Text = "Максимальный объём кэша",
             AutoSize = true,
-            Location = new Point(24, 409),
+            Location = new Point(24, 389),
         };
         _maxCacheSizeGb = new NumericUpDown
         {
             Minimum = 1,
             Maximum = 2048,
             Value = CachePolicy.NormalizeMaxCacheSizeGb(config.MaxCacheSizeGb),
-            Location = new Point(220, 404),
+            Location = new Point(220, 384),
             Size = new Size(86, 27),
         };
         Label maxCacheUnit = new()
         {
             Text = "ГБ",
             AutoSize = true,
-            Location = new Point(314, 409),
+            Location = new Point(314, 389),
         };
         Label freeSpaceLabel = new()
         {
             Text = "Оставлять свободными не менее",
             AutoSize = true,
-            Location = new Point(24, 447),
+            Location = new Point(24, 427),
         };
         _minimumFreeSpaceGb = new NumericUpDown
         {
             Minimum = 1,
             Maximum = 1024,
             Value = CachePolicy.NormalizeMinimumFreeSpaceGb(config.MinimumFreeSpaceGb),
-            Location = new Point(250, 442),
+            Location = new Point(250, 422),
             Size = new Size(86, 27),
         };
         _maxCacheSizeGb.Enabled = !_keepAllOffline.Checked;
@@ -153,7 +155,7 @@ internal sealed class SettingsForm : Form
         {
             Text = "ГБ",
             AutoSize = true,
-            Location = new Point(344, 447),
+            Location = new Point(344, 427),
         };
         Label cacheHint = new()
         {
@@ -161,7 +163,7 @@ internal sealed class SettingsForm : Form
                 + "Закреплённые офлайн-папки не очищаются и могут превысить лимит.",
             AutoSize = false,
             ForeColor = Color.DimGray,
-            Location = new Point(24, 478),
+            Location = new Point(24, 458),
             Size = new Size(568, 40),
         };
         _startWithWindows = new CheckBox
@@ -169,19 +171,40 @@ internal sealed class SettingsForm : Form
             Text = "Запускать вместе с Windows",
             Checked = config.StartWithWindows,
             AutoSize = true,
-            Location = new Point(24, 563),
+            Location = new Point(24, 543),
+        };
+        _localSwitcher = new CheckBox
+        {
+            Text = "LocalSwitcher — переключать раскладку RU/EN во всех приложениях",
+            Checked = config.LocalSwitcherEnabled,
+            AutoSize = true,
+            Location = new Point(24, 578),
+        };
+        LinkLabel switcherSettings = new()
+        {
+            Text = "Настроить…",
+            AutoSize = true,
+            Location = new Point(510, 579),
+            Enabled = config.LocalSwitcherEnabled,
+        };
+        _localSwitcher.CheckedChanged += (_, _) =>
+            switcherSettings.Enabled = config.LocalSwitcherEnabled && _localSwitcher.Checked;
+        switcherSettings.LinkClicked += (_, _) =>
+        {
+            try { LocalSwitcherHost.OpenSettings(); }
+            catch (Exception ex) { WindowsBootstrap.ShowError("Не удалось открыть LocalSwitcher.", ex); }
         };
         _mountAsDrive = new CheckBox
         {
             Text = "Показывать облако отдельным диском",
             Checked = config.MountAsDrive,
             AutoSize = true,
-            Location = new Point(24, 528),
+            Location = new Point(24, 508),
         };
         _driveLetter = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Location = new Point(314, 523),
+            Location = new Point(314, 503),
             Size = new Size(70, 28),
         };
         foreach (char letter in "RSTUVWXYZDEFGHIJKLMNOPQ")
@@ -194,14 +217,14 @@ internal sealed class SettingsForm : Form
         Button save = new()
         {
             Text = "Сохранить",
-            Location = new Point(406, 602),
+            Location = new Point(406, 620),
             Size = new Size(94, 32),
         };
         Button cancel = new()
         {
             Text = "Отмена",
             DialogResult = DialogResult.Cancel,
-            Location = new Point(510, 602),
+            Location = new Point(510, 620),
             Size = new Size(82, 32),
         };
         save.Click += (_, _) =>
@@ -233,6 +256,8 @@ internal sealed class SettingsForm : Form
             _mountAsDrive,
             _driveLetter,
             _startWithWindows,
+            _localSwitcher,
+            switcherSettings,
             save,
             cancel,
         ]);
@@ -285,6 +310,7 @@ internal sealed class SettingsForm : Form
                 decimal.ToInt32(_maxCacheSizeGb.Value),
                 decimal.ToInt32(_minimumFreeSpaceGb.Value),
                 _startWithWindows.Checked,
+                _localSwitcher.Checked,
                 _mountAsDrive.Checked,
                 VirtualDriveManager.NormalizeDriveLetter(
                     Convert.ToString(_driveLetter.SelectedItem) ?? "R"));

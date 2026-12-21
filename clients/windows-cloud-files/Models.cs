@@ -48,6 +48,9 @@ internal sealed class ProviderConfig
     [JsonPropertyName("start_with_windows")]
     public bool StartWithWindows { get; set; } = true;
 
+    [JsonPropertyName("local_switcher_enabled")]
+    public bool LocalSwitcherEnabled { get; set; } = true;
+
     [JsonPropertyName("mount_as_drive")]
     public bool MountAsDrive { get; set; } = true;
 

@@ -174,6 +174,7 @@ internal static class WindowsBootstrap
                 config.MinimumFreeSpaceGb,
                 RegistryValueKind.DWord);
             appKey.SetValue("StartWithWindows", config.StartWithWindows ? 1 : 0, RegistryValueKind.DWord);
+            appKey.SetValue("LocalSwitcherEnabled", config.LocalSwitcherEnabled ? 1 : 0, RegistryValueKind.DWord);
             appKey.SetValue("MountAsDrive", config.MountAsDrive ? 1 : 0, RegistryValueKind.DWord);
             appKey.SetValue("DriveLetter", config.DriveLetter, RegistryValueKind.String);
             appKey.SetValue("DeviceId", config.DeviceId, RegistryValueKind.String);

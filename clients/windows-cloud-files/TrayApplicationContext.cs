@@ -68,6 +68,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 _config.MaxCacheSizeGb,
                 _config.MinimumFreeSpaceGb,
                 _config.StartWithWindows,
+                _config.LocalSwitcherEnabled,
                 _config.MountAsDrive,
                 _config.DriveLetter);
             await SaveSettingsAsync(selection);
