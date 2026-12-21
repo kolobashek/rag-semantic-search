@@ -247,6 +247,10 @@ class WorkShiftJournal:
                 );
             """)
             conn.execute("BEGIN IMMEDIATE")
+            event_columns = {r["name"] for r in conn.execute("PRAGMA table_info(shift_events)")}
+            for column in ("actor_name", "waybill_template"):
+                if column not in event_columns:
+                    conn.execute(f"ALTER TABLE shift_events ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             if "organization_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
                 conn.execute("ALTER TABLE shifts ADD COLUMN organization_id TEXT NOT NULL DEFAULT 'default'")
             if "organization_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_references)")}:
@@ -544,11 +548,13 @@ class WorkShiftJournal:
             return _journal_row(self._row(conn, user, shift_id))
 
     @staticmethod
-    def _event(conn, shift_id, user, action, reason=""):
+    def _event(conn, shift_id, user, action, reason="", *, waybill_template="", created_at=None):
         row = dict(conn.execute("SELECT * FROM shifts WHERE id=?", (shift_id,)).fetchone())
         conn.execute(
-            "INSERT INTO shift_events(shift_id,actor,action,reason,snapshot,created_at) VALUES(?,?,?,?,?,?)",
-            (shift_id, user["username"], action, reason, json.dumps(row, ensure_ascii=False), row["updated_at"]),
+            """INSERT INTO shift_events(shift_id,actor,action,reason,snapshot,created_at,actor_name,waybill_template)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (shift_id, user["username"], action, reason, json.dumps(row, ensure_ascii=False),
+             created_at or row["updated_at"], user.get("display_name") or user["username"], waybill_template),
         )
         return _journal_row(row)
 
@@ -790,6 +796,16 @@ class WorkShiftJournal:
                 (org, kind, target, user["username"], user.get("display_name") or user["username"],
                  datetime.now(timezone.utc).isoformat(), body)).lastrowid
 
+    def _resolve_legacy_authors(self, events):
+        names = {}
+        for event in events:
+            if not event["actor_name"]:
+                login = event["actor"]
+                if login not in names:
+                    profile = self.auth.get_user(username=login) or {}
+                    names[login] = profile.get("display_name") or login
+                event["actor_name"] = names[login]
+
     def history(self, token: str, shift_id: int) -> list[dict]:
         user = self._user(token)
         with self._connection() as conn:
@@ -797,7 +813,8 @@ class WorkShiftJournal:
             if not row or not _manager(user, row["organization_id"]):
                 self._row(conn, user, shift_id)
             events = [dict(row) for row in conn.execute(
-                "SELECT actor,action,reason,snapshot,created_at FROM shift_events WHERE shift_id=? ORDER BY id",
+                """SELECT actor,actor_name,waybill_template,action,reason,snapshot,created_at
+                   FROM shift_events WHERE shift_id=? ORDER BY id""",
                 (shift_id,),
             )]
             previous = {}
@@ -812,6 +829,7 @@ class WorkShiftJournal:
                                     if previous.get(key) != snapshot.get(key)}
                 previous = snapshot
                 visible.append(event)
+            self._resolve_legacy_authors(visible)
             return visible
 
     def audit(self, token: str, *, offset: int = 0, limit: int = 50) -> dict:
@@ -835,6 +853,7 @@ class WorkShiftJournal:
                 row["snapshot"] = json.dumps(after, ensure_ascii=False)
                 row["changes"] = {key: [before.get(key), after.get(key)] for key in AUDIT_FIELDS
                                   if before.get(key) != after.get(key)}
+            self._resolve_legacy_authors(rows)
             return {"count": total, "rows": rows}
 
     def references(self, token: str, *, archived: bool = False) -> list[dict]:

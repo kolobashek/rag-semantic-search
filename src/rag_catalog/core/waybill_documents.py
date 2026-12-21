@@ -507,8 +507,16 @@ class WaybillDocuments:
             if changed:
                 status = "draft" if shift["status"] == "draft" and _manager(user, shift["organization_id"]) else "submitted"
                 conn.execute("UPDATE shifts SET status=?,revision=revision+1,updated_at=? WHERE id=?", (status, now, shift_id))
-                self.journal._event(conn, shift_id, user, "edit", "Изменены поля печатного путевого листа")
                 state["shift_revision"] += 1
+            org = shift["organization_id"]
+            labels = _fields(conn, org, template_id)
+            fields = [labels[k] for k, value in manual.items() if value != state["values"][k]]
+            verb = "Изменён" if revision else "Создан"
+            reason = f"{verb} путевой лист «{_template_name(conn, org, template_id)}»"
+            if fields:
+                reason += " · " + ", ".join(fields)
+            self.journal._event(conn, shift_id, user, "edit", reason,
+                                waybill_template=template_id, created_at=now)
             state["values"].update(manual)
             state["revision"] += 1
             return state

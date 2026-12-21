@@ -13,6 +13,7 @@ from rag_catalog.core.waybill_registers import WaybillRegisters
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .shift_comments import comment_button, show_comments
+from .work_shifts_admin import event_signature, shift_signatures
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -336,6 +337,7 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
     scope = shift["organization_id"]
     try:
         store = await run.io_bound(WaybillDocuments, journal)
+        events = await call(journal.history, shift["id"])
         options = await call(store.templates, scope, shift["id"])
         issued = await call(store.issued_templates, shift["id"])
         preferred = await call(store.preference, shift["id"])
@@ -354,8 +356,19 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
             remember.set_enabled(template.value in current_options and template.value != preferred)
             clear.set_visibility(bool(preferred))
 
+    def show_authors():
+        authors.clear()
+        with authors:
+            ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
+            edits = [e for e in reversed(events) if e["waybill_template"] == template.value]
+            if edits:
+                with ui.expansion("Путевой лист · " + event_signature(edits[0])).classes("w-full"):
+                    for event in edits:
+                        ui.label(event["reason"] + " · " + event_signature(event)).classes("text-sm break-words")
+
     async def selection_changed():
         key = template.value
+        show_authors()
         preference_controls()
         usage.set_text("")
         if key:
@@ -382,6 +395,8 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         saved = await edit_shift(shift_id=shift["id"], expected_revision=revision)
         if saved:
             shift.update(saved)
+            events[:] = await call(journal.history, shift["id"])
+            show_authors()
             if manager:
                 try:
                     preferred = await call(store.preference, shift["id"])
@@ -392,6 +407,8 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
 
     async def after_save():
         await refresh_journal()
+        events[:] = await call(journal.history, shift["id"])
+        show_authors()
         saved = await call(store.issued_templates, shift["id"])
         template.set_options(mark_saved(saved), value=template.value)
 
@@ -418,6 +435,7 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         initial = preferred if preferred in options else next(iter(options), None)
         recent = next((key for key in issued if key in options), initial)
         template = ui.select(mark_saved(issued), label="Бланк", value=recent).classes("w-full")
+        authors = ui.column().classes("w-full gap-1")
         usage = ui.label().classes("text-sm")
         if manager:
             rule_scope = ui.label().classes("text-sm")

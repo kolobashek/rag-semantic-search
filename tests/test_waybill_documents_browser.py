@@ -246,6 +246,7 @@ def test_edit_shift_from_waybill_keeps_manual_input_and_uses_employee_and_partne
     editor.get_by_label("Маршрут", exact=True).fill(route)
     editor.get_by_role("button", name="Изменить данные смены").click()
     shift_form = page.get_by_role("dialog").filter(has=page.get_by_text(f"Смена №{shift['id']}", exact=True))
+    expect(shift_form.get_by_text("Автор смены —")).to_contain_text(ADMIN)
     for field, choice in (("Сотрудник", "Второй водитель (без входа)"), ("Контрагент", "Получатель 224")):
         shift_form.get_by_label(field, exact=True).click()
         page.get_by_role("option", name=choice, exact=True).click()

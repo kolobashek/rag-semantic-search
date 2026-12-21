@@ -20,7 +20,7 @@ from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes
 from .shift_comments import comment_button, show_comments
 from .shift_payroll_view import open_payroll
 from .state import PageState, _log_app_event
-from .work_shifts_admin import (edit_employment, load_shift_journal, open_directory_editor,
+from .work_shifts_admin import (edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
                                 show_month_sheet, show_shift_administration, show_shift_history)
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
 from .work_shifts_pay import shift_work_editor
@@ -235,6 +235,7 @@ def render_work_shifts(state: PageState) -> None:
                         return
                     shift_id = selection["id"]
                 row = await call(journal.get, shift_id)
+                events = await call(journal.history, shift_id)
                 if expected_revision is not None and row["revision"] != expected_revision:
                     raise ValueError("Смена уже изменилась. Откройте путевой лист заново.")
             organizations = await call(journal.organizations)
@@ -249,6 +250,8 @@ def render_work_shifts(state: PageState) -> None:
                 if row and row["organization_id"] in managed_orgs:
                     comment_button(journal, call, error, row["organization_id"], "shift", row["id"],
                                    f"Смена №{row['id']} · {row['work_date']} · {row['employee_name']}")
+            if row:
+                ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
             with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full").style("max-height: 45vh; overflow-y: auto"):
                 inputs = {}
                 inputs["entry_type"] = ui.select({"vehicle": "Смена с техникой", "attendance": "Явка без техники"},
@@ -680,8 +683,9 @@ def render_work_shifts(state: PageState) -> None:
                 ui.label(f"История смены №{row['id']}").classes("text-lg font-semibold")
                 labels = dict(STATUS_LABELS, create="Создана", edit="Изменена", delete="Удалена")
                 with ui.column().classes("w-full max-h-96 overflow-auto"):
-                    for event in events:
-                        with ui.expansion(f"{event['created_at'][:19]} UTC · {event['actor']} · {labels[event['action']]}").classes("w-full"):
+                    for event in reversed(events):
+                        action = event["reason"] if event["waybill_template"] else labels[event["action"]]
+                        with ui.expansion(f"{action} · {event_signature(event)}").classes("w-full"):
                             ui.label(event["reason"] or "Без комментария")
                             show_shift_history(event)
                 ui.button("Закрыть", on_click=dialog.close).props("flat")

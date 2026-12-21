@@ -102,6 +102,21 @@ def test_create_edit_persist_and_history(journal, payload):
     assert '"work_minutes": 510' in history[0]["snapshot"]
 
 
+def test_author_signatures_survive_profile_changes(journal, payload):
+    from rag_catalog.ui.work_shifts_admin import shift_signatures
+
+    row = journal.save("alice", payload)
+    journal.save("dispatcher", dict(payload, hours=9, employee="alice"), shift_id=row["id"], revision=1)
+    journal.auth.get_user(username="dispatcher")["display_name"] = "New name"
+    events = journal.history("alice", row["id"])
+    assert [e["actor_name"] for e in events] == ["Alice", "Dispatcher"]
+    assert "Dispatcher (dispatcher)" in shift_signatures(events)
+    assert journal.audit("admin")["rows"][0]["actor_name"] == "Dispatcher"
+    with journal._connection() as conn:
+        conn.execute("UPDATE shift_events SET actor_name='' WHERE actor='dispatcher'")
+    assert journal.history("alice", row["id"])[-1]["actor_name"] == "New name"
+
+
 def test_editor_round_trips_every_whole_minute():
     for minutes in range(1441):
         assert _minutes(minutes / 60) == minutes

@@ -22,6 +22,26 @@ FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", w
                     break_minutes="Перерывы, мин", status="Статус", deleted="Удалена")
 
 
+def event_signature(event):
+    login = event["actor"]
+    name = event["actor_name"]
+    author = f"{name} ({login})" if name != login else login
+    return f"{author} · {event['created_at'][:19].replace('T', ' ')} UTC"
+
+
+def shift_signatures(events):
+    lines = []
+    for event in events:
+        if event["action"] == "create":
+            lines.append("Автор смены — " + event_signature(event))
+            break
+    for event in reversed(events):
+        if event["action"] == "edit" and not event["waybill_template"]:
+            lines.append("Последняя правка смены — " + event_signature(event))
+            break
+    return "\n".join(lines)
+
+
 def show_shift_history(event):
     for key, (before, after) in event["changes"].items():
         if key == "status":
@@ -503,7 +523,7 @@ async def show_shift_administration(state, journal):
             with events:
                 for event in result["rows"]:
                     action = {**STATUS_LABELS, "create": "Создание", "edit": "Изменение", "delete": "Удаление"}[event["action"]]
-                    with ui.expansion(f"№{event['shift_id']} · {event['created_at'][:19]} UTC · {event['actor']} · {action}").classes("w-full"):
+                    with ui.expansion(f"№{event['shift_id']} · {action} · {event_signature(event)}").classes("w-full"):
                         if event["reason"]:
                             ui.label(event["reason"]).classes("break-words")
                         show_shift_history(event)

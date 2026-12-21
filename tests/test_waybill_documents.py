@@ -41,6 +41,19 @@ def source_book():
     return wb
 
 
+def test_waybill_authors_and_noop_saves(service):
+    store, sid = service
+    key = store.add_template("dispatcher", "one", "Маршрут", workbook_bytes(source_book()))
+    state = store.draft("driver", sid, key)
+    for login, values in [("driver", {}), ("dispatcher", {"маршрут": "Карьер"}), ("driver", {})]:
+        state = store.save(login, sid, key, values, state["revision"], state["shift_revision"])
+    events = store.journal.history("driver", sid)
+    assert [e["actor"] for e in events if e["waybill_template"] == key] == ["driver", "dispatcher"]
+    assert "Создан" in events[1]["reason"]
+    assert "Маршрут" in events[2]["reason"]
+    assert "Карьер" not in events[2]["reason"]
+
+
 def test_saved_forms_and_org_workbook_retain_layout_and_literal_text(service):
     store, sid = service
     key = store.add_template("dispatcher", "one", "Сменная работа", workbook_bytes(source_book()))
