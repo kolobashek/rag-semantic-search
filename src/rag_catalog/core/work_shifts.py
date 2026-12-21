@@ -25,6 +25,7 @@ from .sqlite_runtime import prepare_sqlite_connection
 STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверке", "approved": "Подтверждено"}
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
+_WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
                 "work_minutes", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
@@ -71,6 +72,33 @@ def _journal_text(left, right):
                      enumerate(re.split(r"([0-9]+)", value.casefold().replace("ё", "е"))))
     a, b = key(left), key(right)
     return (a > b) - (a < b)
+
+
+def _journal_selection(conn, conditions, params, filters, breakdown):
+    """Each selector offers all matching values before pagination, ignoring only itself."""
+    def matching(exclude=None):
+        active = {k: v for k, v in filters.items() if k != exclude and v is not None}
+        where = " AND ".join([*conditions, *(f"{field}=?" for field in active)])
+        return where, [*params, *active.values()]
+
+    options = {}
+    if breakdown:
+        for field in ("workplace", "organization", "partner"):
+            where, values = matching(field)
+            options[field + "s"] = [row[0] for row in conn.execute(
+                f"SELECT DISTINCT {field} FROM shifts WHERE {where} ORDER BY {field} COLLATE journal_text, {field}",
+                values)]
+        where, values = matching("equipment")
+        equipment = {}
+        for name, plate in conn.execute(f"""
+                SELECT DISTINCT equipment, registration_number FROM shifts WHERE {where}
+                ORDER BY equipment COLLATE journal_text, equipment, registration_number""", values):
+            label = equipment.setdefault(name, name)
+            if plate and plate.casefold() not in label.casefold():
+                equipment[name] = f"{label} · гос. {plate}"
+        options["equipment_options"] = equipment
+    where, values = matching()
+    return where, values, options
 
 
 def _journal_row(row):
@@ -1133,13 +1161,19 @@ class WorkShiftJournal:
         return name
 
     def list(self, token: str, *, date_from: str, date_to: str, employee: str = "", status: str = "",
-             workplace: str | None = None, sort_by: tuple[str, ...] = (), breakdown: bool = False,
-             offset: int = 0, limit: int = 50) -> dict:
+             workplace: str | None = None, organization: str | None = None, equipment: str | None = None,
+             partner: str | None = None, waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
+             sort_by: tuple[str, ...] = (), breakdown: bool = False, offset: int = 0, limit: int = 50) -> dict:
         user = self._user(token)
         _day(date_from)
         _day(date_to)
         if date_from > date_to or offset < 0 or not 1 <= limit <= 10001 or status not in ("", *STATUS_LABELS):
             raise ValueError("Некорректные параметры журнала")
+        filters = dict(workplace=workplace, organization=organization, equipment=equipment, partner=partner)
+        if not isinstance(waybill_query, str) or any(v is not None and not isinstance(v, str) for v in filters.values()):
+            raise ValueError("Некорректные параметры фильтров журнала")
+        if work_hours not in ("", *_WORK_HOURS_SQL) or type(norm_minutes) is not int or not 1 <= norm_minutes <= 1440:
+            raise ValueError("Выберите условие и норму работы от 1 минуты до 24 часов")
         conditions = ["deleted=0", "work_date>=?", "work_date<=?"]
         params = [date_from, date_to]
         scope, scope_params = _scope_sql(user)
@@ -1153,16 +1187,17 @@ class WorkShiftJournal:
         if status:
             conditions.append("status=?")
             params.append(status)
+        if work_hours:
+            conditions.append(f"work_minutes{_WORK_HOURS_SQL[work_hours]}?")
+            params.append(norm_minutes)
         with self._connection() as conn:
             conn.execute("BEGIN")
             conn.create_collation("journal_text", _journal_text)
-            where = " AND ".join(conditions)
-            if breakdown:
-                options = [r[0] for r in conn.execute(
-                    f"SELECT DISTINCT workplace FROM shifts WHERE {where} ORDER BY workplace COLLATE journal_text", params)]
-            if workplace is not None:
-                where += " AND workplace=?"
-                params.append(workplace)
+            if waybill_query:
+                conn.create_function("journal_casefold", 1, str.casefold, deterministic=True)
+                conditions.append("instr(journal_casefold(waybill_number), ?) > 0")
+                params.append(waybill_query.casefold())
+            where, params, options = _journal_selection(conn, conditions, params, filters, breakdown)
             order = _journal_order(conn, sort_by, where, params, scope, scope_params)
             summary = dict(conn.execute(
                 f"SELECT count(*) AS count, coalesce(sum(work_minutes),0) AS work_minutes, "
@@ -1170,7 +1205,7 @@ class WorkShiftJournal:
                 f"coalesce(sum(break_minutes),0) AS break_minutes FROM shifts WHERE {where}", params,
             ).fetchone())
             if breakdown:
-                summary["workplaces"] = options
+                summary.update(options)
                 summary["groups"] = [dict(row) for row in conn.execute(
                     f"""SELECT workplace, employee, max(employee_name) AS employee_name, count(*) AS count,
                         sum(work_minutes) AS work_minutes, sum(repair_minutes) AS repair_minutes,

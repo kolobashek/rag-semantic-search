@@ -30,6 +30,16 @@ from .work_shifts_pay import shift_work_editor
 
 logger = logging.getLogger(__name__)
 
+_JOURNAL_SELECTORS = {
+    "organization": ("Организация", "Все организации", "Без организации"),
+    "equipment": ("Техника", "Вся техника", "Без техники"),
+    "partner": ("Контрагент", "Все контрагенты", "Без контрагента"),
+    "workplace": ("Фильтр по объекту", "Все объекты", "Без объекта"),
+}
+_WORK_HOURS = {"": "Все смены", "full": "Полные", "partial": "Неполные",
+               "exact": "Ровно по норме", "over": "Сверх нормы"}
+_DEFAULT_NORM = 660
+
 _JOURNAL_PERIODS = (
     ("day", "Сегодня", "Вчера"),
     ("week", "Эта неделя", "Прошлая неделя"),
@@ -182,9 +192,17 @@ def render_work_shifts(state: PageState) -> None:
         ui.notify(message, type="negative")
 
     def filters():
+        try:
+            minutes = _minutes(norm.value)
+            if not minutes:
+                raise ValueError
+        except ValueError:
+            raise ValueError("Укажите норму от 1 минуты до 24 часов, например 11 или 11,5.") from None
         return dict(date_from=start.value or "", date_to=end.value or "",
-                    workplace=place_filter.value, sort_by=tuple(sort_by),
-                    employee=employee_filter.value or "", status=status_filter.value or "")
+                    sort_by=tuple(sort_by), employee=employee_filter.value or "", status=status_filter.value or "",
+                    work_hours=work_hours.value or "", norm_minutes=minutes,
+                    waybill_query=(waybill_filter.value or "").strip(),
+                    **{key: control.value for key, control in selectors.items()})
 
     async def choose_period(unit, previous):
         nonlocal period, previous_period, date_from, date_to
@@ -203,7 +221,11 @@ def render_work_shifts(state: PageState) -> None:
             start.set_value(date_from)
             end.set_value(date_to)
             employee_filter.set_value("")
-            place_filter.set_value(None)
+            for control in selectors.values():
+                control.set_value(None)
+            waybill_filter.set_value("")
+            work_hours.set_value("")
+            norm.set_value(_DEFAULT_NORM / 60)
             status_filter.set_value("")
             sort_by.clear()
             sort_controls.refresh()
@@ -222,7 +244,9 @@ def render_work_shifts(state: PageState) -> None:
         if prefs == state.shift_filters or username != _username(state) or table.is_deleted:
             return
         if not state.shift_filters and period == "month_to_date" and not (
-            prefs["employee"] or prefs["workplace"] is not None or prefs["status"] or sort_by or offset
+            prefs["employee"] or any(prefs[key] is not None for key in selectors) or prefs["status"]
+            or prefs["waybill_query"] or prefs["work_hours"] or prefs["norm_minutes"] != _DEFAULT_NORM
+            or sort_by or offset
         ):
             return
         try:
@@ -238,10 +262,18 @@ def render_work_shifts(state: PageState) -> None:
         labels = []
         if requested["employee"]:
             labels.append(users.get(requested["employee"], requested["employee"]))
-        if requested["workplace"] is not None:
-            labels.append(requested["workplace"] or "Без объекта")
+        for key, control in selectors.items():
+            if requested[key] is not None:
+                labels.append(control.options[requested[key]])
         if requested["status"]:
             labels.append(STATUS_LABELS[requested["status"]])
+        if requested["waybill_query"]:
+            labels.append("Путевой лист № " + requested["waybill_query"])
+        if requested["work_hours"]:
+            comparison = {"full": "≥", "partial": "<", "exact": "=", "over": ">"}[requested["work_hours"]]
+            hours, minutes = divmod(requested["norm_minutes"], 60)
+            threshold = f"{hours} ч" + (f" {minutes} мин" if minutes else "")
+            labels.append(f'{_WORK_HOURS[requested["work_hours"]]} (работа {comparison} {threshold})')
         tools.props["caption"] = " · ".join(labels)
 
     async def sort_column(key, *, remove=False):
@@ -306,10 +338,15 @@ def render_work_shifts(state: PageState) -> None:
                         continue
                     break
                 offset = max(0, ((total - 1) // 50) * 50)
-            places = dict.fromkeys(result["workplaces"])
-            if requested["workplace"] is not None:
-                places[requested["workplace"]] = None
-            place_filter.set_options({key: key or "Без объекта" for key in places}, value=requested["workplace"])
+            for key, control in selectors.items():
+                choices = (dict(result["equipment_options"]) if key == "equipment"
+                           else {v: v for v in result[key + "s"]})
+                current = requested[key]
+                if current is not None:
+                    choices.setdefault(current, control.options.get(current, current))
+                if "" in choices:
+                    choices[""] = _JOURNAL_SELECTORS[key][2]
+                control.set_options(choices, value=current)
             groups.rows = [dict(r, key=i, workplace=r["workplace"] or "Без объекта",
                                 hours=round(r["work_minutes"] / 60, 2), repair=round(r["repair_minutes"] / 60, 2),
                                 breaks=round(r["break_minutes"] / 60, 2)) for i, r in enumerate(result["groups"])]
@@ -1025,20 +1062,37 @@ def render_work_shifts(state: PageState) -> None:
                 "no-caps data-rag-usage=shifts.create")
             new_button.disable()
         with ui.expansion("Фильтры и действия", icon="tune").props("dense").classes("w-full") as tools:
-            with ui.row().classes("w-full items-center gap-2"):
+            with ui.element("div").classes("grid w-full gap-2").style(
+                    "grid-template-columns: repeat(auto-fit,minmax(min(100%, 290px),1fr))"):
                 employee_filter = ui.select(
                     {}, label="Сотрудник", with_input=True, clearable=True, on_change=lambda: refresh(True),
-                ).props('dense outlined stack-label placeholder="Все сотрудники" behavior=menu').classes("w-80 max-w-full")
+                ).props('dense outlined stack-label placeholder="Все сотрудники" behavior=menu').classes("min-w-0")
                 with employee_filter.add_slot("prepend"):
                     ui.icon("search").tooltip("Поиск по фамилии, имени или отчеству")
                 with employee_filter.add_slot("no-option"):
                     ui.label("Сотрудник не найден").classes("px-4 py-2 text-sm")
                 employee_filter.set_visibility(admin)
-                place_filter = ui.select({}, label="Фильтр по объекту", with_input=True, clearable=True,
-                                         on_change=lambda: refresh(True)).props(
-                    'dense outlined stack-label placeholder="Все объекты" behavior=menu').classes("w-64 max-w-full")
+                selectors = {}
+                for key, (title, placeholder, _) in _JOURNAL_SELECTORS.items():
+                    selectors[key] = ui.select({}, label=title, with_input=True, clearable=True,
+                                               on_change=lambda: refresh(True)).props(
+                        f'dense outlined stack-label placeholder="{placeholder}" behavior=menu').classes("min-w-0")
                 status_filter = ui.select({"": "Все статусы", **STATUS_LABELS}, value="", label="Статус",
-                                          on_change=lambda: refresh(True)).props("dense outlined").classes("w-48")
+                                          on_change=lambda: refresh(True)).props("dense outlined").classes("min-w-0")
+                waybill_filter = ui.input("№ путевого листа", placeholder="Номер или его часть").props(
+                    "dense outlined stack-label clearable maxlength=200").classes("min-w-0")
+                with ui.row().classes("items-center gap-2 flex-nowrap min-w-0"):
+                    work_hours = ui.select(_WORK_HOURS, value="", label="Рабочее время",
+                                           on_change=lambda: refresh(True)).props("dense outlined").classes("grow min-w-0")
+                    norm = ui.number("Норма, ч", value=_DEFAULT_NORM / 60, min=1 / 60, max=24, step=0.5).props(
+                        "dense outlined").classes("w-24 shrink-0")
+                    norm.tooltip("Полная смена — от указанного числа часов работы. Ремонт и перерывы не учитываются.")
+                for field in (waybill_filter, norm):
+                    field.on("keydown.enter", lambda: refresh(True))
+                    field.on("change", lambda: refresh(True))
+                waybill_filter.on("clear", lambda: refresh(True))
+            with ui.row().classes("w-full items-center gap-1"):
+                ui.button("Применить", icon="filter_alt", on_click=lambda: refresh(True)).props("outline no-caps")
                 ui.button("Сбросить фильтры", icon="filter_alt_off", on_click=reset_filters).props("flat no-caps")
             with ui.row().classes("w-full items-center gap-1"):
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
@@ -1188,9 +1242,17 @@ def render_work_shifts(state: PageState) -> None:
             employee = saved.get("employee")
             if admin and isinstance(employee, str) and employee in users:
                 employee_filter.set_value(employee)
-            place = saved.get("workplace")
-            if isinstance(place, str) and len(place) <= 200:
-                place_filter.set_options({place: place or "Без объекта"}, value=place)
+            for key, control in selectors.items():
+                choice = saved.get(key)
+                if isinstance(choice, str) and len(choice) <= 200:
+                    control.set_options({choice: choice or _JOURNAL_SELECTORS[key][2]}, value=choice)
+            if isinstance(saved.get("waybill_query"), str):
+                waybill_filter.set_value(saved["waybill_query"][:200])
+            if isinstance(saved.get("work_hours"), str) and saved["work_hours"] in _WORK_HOURS:
+                work_hours.set_value(saved["work_hours"])
+            minutes = saved.get("norm_minutes")
+            if type(minutes) is int and 1 <= minutes <= 1440:
+                norm.set_value(minutes / 60)
             status = saved.get("status")
             if isinstance(status, str) and status in STATUS_LABELS:
                 status_filter.set_value(status)

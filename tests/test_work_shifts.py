@@ -52,6 +52,53 @@ def test_journal_global_multi_sort_filter_and_totals(journal, payload):
             listing(journal, "admin", sort_by=bad)
 
 
+def test_journal_combined_filters_and_facets_precede_pagination_and_export(journal, payload):
+    base = dict(payload, employee="alice", organization="Север", equipment="КамАЗ",
+                partner="Заказчик", workplace="Участок 2", waybill_number="ПЛ-%_1", hours=11)
+    alternatives = [
+        {}, dict(waybill_number="пЛ-%_2", hours=12),
+        dict(organization="Юг"), dict(equipment="МАЗ · гос. А123ВС"),
+        dict(partner=""), dict(workplace="Участок 10"),
+        dict(organization="Чужой", employee="bob"), dict(organization="Другой номер", waybill_number="ПЛ-42"),
+        dict(organization="Недобор", hours=10, repair_hours=2),
+    ]
+    for day, changes in enumerate(alternatives, 1):
+        journal.save("dispatcher", dict(base, work_date=f"2026-10-{day:02}", **changes))
+    with journal._connection() as conn:
+        # Legacy imports may store registration separately from the equipment label.
+        conn.execute("UPDATE shifts SET registration_number=CASE WHEN equipment='КамАЗ' THEN 'К777КК' ELSE 'А123ВС' END")
+    filters = dict(organization="Север", partner="Заказчик", workplace="Участок 2", equipment="КамАЗ",
+                   waybill_query="л-%_", work_hours="full", sort_by=("-hours",))
+    result = listing(journal, "alice", **filters, breakdown=True, limit=1)
+    assert result["count"] == 2 and result["work_minutes"] == 23 * 60
+    assert [r["waybill_number"] for r in result["rows"]] == ["пЛ-%_2"]
+    assert result["groups"][0]["work_minutes"] == result["work_minutes"]
+    assert result["workplaces"] == ["Участок 2", "Участок 10"]
+    assert result["organizations"] == ["Север", "Юг"]
+    assert result["partners"] == ["", "Заказчик"]
+    assert result["equipment_options"] == {"КамАЗ": "КамАЗ · гос. К777КК", "МАЗ · гос. А123ВС": "МАЗ · гос. А123ВС"}
+    assert listing(journal, "alice", **dict(filters, partner=""))["count"] == 1
+    assert listing(journal, "alice", **dict(filters, organization="север"))["count"] == 0
+    csv = journal.export_csv("alice", date_from="2026-10-01", date_to="2026-10-31", **filters).decode("utf-8-sig")
+    assert len(csv.splitlines()) == 3 and csv.index("пЛ-%_2") < csv.index("ПЛ-%_1")
+
+
+def test_journal_work_minutes_threshold_and_empty_selectors(journal, payload):
+    for day, minutes in enumerate((659, 660, 661), 1):
+        journal.save("alice", dict(payload, work_date=f"2026-10-{day:02}", hours=minutes / 60, repair_hours=2))
+    for mode, expected in [("full", [660, 661]), ("partial", [659]), ("exact", [660]), ("over", [661])]:
+        data = listing(journal, work_hours=mode, sort_by=("hours",))
+        assert [r["work_minutes"] for r in data["rows"]] == expected
+    assert listing(journal, work_hours="partial", norm_minutes=661)["count"] == 2
+    journal.save("alice", dict(payload, entry_type="attendance", equipment="", workplace="", partner="", waybill_number=""))
+    empty = listing(journal, equipment="", workplace="", partner="", breakdown=True)
+    assert empty["count"] == 1 and empty["equipment_options"] == {"": ""}
+    for invalid in [dict(work_hours="> 1"), dict(waybill_query=None), dict(equipment=["Truck A"]),
+                    *(dict(norm_minutes=value) for value in (0, 1441, True, 60.5))]:
+        with pytest.raises(ValueError):
+            listing(journal, **invalid)
+
+
 def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
     rows = [journal.save("admin", dict(payload, employee=name)) for name in ("alice", "bob")]
     first, second = versions = [(row["id"], 1) for row in rows]
@@ -368,6 +415,10 @@ def test_mixed_org_shift_acl_for_all_operations(company_journal, payload):
     assert "northie" in journal.users(mixed, organization_id="north")
     assert {r["id"] for r in listing(journal, mixed)["rows"]} == {north_shift["id"], own_shift["id"]}
     assert not listing(journal, mixed, employee="southie")["count"]
+    south_view = listing(journal, mixed, organization="Юг", breakdown=True)
+    assert south_view["organizations"] == ["Север", "Юг"]
+    assert south_view["equipment_options"] == {"Own truck": "Own truck"}
+    assert not listing(journal, mixed, equipment="South truck", breakdown=True)["organizations"]
     exported = journal.export_csv(mixed, date_from="2026-10-01", date_to="2026-10-31").decode("utf-8-sig")
     assert "North truck" in exported and "Own truck" in exported and "South truck" not in exported
     assert {r["shift_id"] for r in journal.audit(mixed)["rows"]} == {north_shift["id"]}
