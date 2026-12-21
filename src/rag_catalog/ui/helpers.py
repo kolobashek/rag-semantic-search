@@ -2209,11 +2209,12 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
         duration_expr = "duration_ms" if "duration_ms" in result_col_names else "0 AS duration_ms"
         engine_expr = "engine" if "engine" in result_col_names else "'' AS engine"
         fallback_expr = "fallback_used" if "fallback_used" in result_col_names else "0 AS fallback_used"
+        timestamp_expr = "ts_processed" if "ts_processed" in result_col_names else "NULL AS ts_processed"
         ocr_rows = _db_query_dicts(
             telemetry_file,
             f"""
             SELECT file_path, file_mtime, status, pages, char_count, {line_expr},
-                   {duration_expr}, {engine_expr}, {fallback_expr}
+                   {duration_expr}, {engine_expr}, {fallback_expr}, {timestamp_expr}
             FROM ocr_file_results
             """,
         )
@@ -2231,6 +2232,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
     recognized_chars = 0
     recognized_lines = 0
     recognized_duration_ms = 0
+    latest_recognized_at = None
     fallback_files = 0
     engine_counts: Dict[str, int] = {}
 
@@ -2257,6 +2259,16 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
             empty_paths.add(path)
             continue
         recognized_paths.add(path)
+        # Only a current file version with nonempty OCR text contributes a result date.
+        if row.get("ts_processed"):
+            try:
+                stamp = datetime.fromisoformat(str(row["ts_processed"]).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                if latest_recognized_at is None or stamp > latest_recognized_at:
+                    latest_recognized_at = stamp
+            except ValueError:
+                pass
         recognized_pages += int(row.get("pages") or 0)
         recognized_chars += chars
         recognized_lines += int(row.get("line_count") or 0)
@@ -2282,6 +2294,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "eligible_total": len(relevant_paths),
             "pending_candidates": len(pending_paths),
             "recognized_files": len(recognized_paths),
+            "latest_recognized_at": latest_recognized_at.isoformat() if latest_recognized_at else None,
             "partial_files": len(partial_paths),
             "empty_files": len(empty_paths),
             "error_files": len(error_paths),

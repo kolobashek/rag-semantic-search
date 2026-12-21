@@ -115,6 +115,75 @@ def test_dashboard_stats_only_need_existing_entries(tmp_path):
         assert db.execute("SELECT name FROM sqlite_master").fetchall() == [("state_entries",)]
 
 
+def test_ocr_inventory_dates_only_current_results_with_text(tmp_path):
+    with sqlite3.connect(tmp_path / "index_state.db") as db:
+        db.execute("CREATE TABLE state_entries(full_path, extension, size_bytes, mtime, stage, status, indexed_stage)")
+        db.executemany("INSERT INTO state_entries VALUES (?,'.pdf',10,10,'metadata','deferred_ocr','small')",
+                       [(name,) for name in ("first", "latest", "empty", "error", "obsolete", "missing")])
+    path = tmp_path / "telemetry.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE ocr_file_results(file_path, file_mtime, status, pages, char_count, ts_processed)")
+        db.executemany("INSERT INTO ocr_file_results VALUES (?,?,?,1,?,?)", [
+            ("latest", 10, "ok", 42, "2026-12-20T07:18:33+00:00"),
+            ("first", 10, "ok", 30, "2026-12-20T08:18:33+05:00"),
+            ("empty", 10, "ok", 0, "2026-12-21T11:00:00Z"),
+            ("error", 10, "error", 42, "2026-12-21T12:00:00Z"),
+            ("obsolete", 1, "ok", 30, "2026-12-21T13:00:00Z"),
+            ("removed", 10, "ok", 50, "2026-12-21T14:00:00Z"),
+        ])
+    inventory = view._read_ocr_inventory(dict(telemetry_db_path=str(path), qdrant_db_path=str(tmp_path)))
+    assert inventory["latest_recognized_at"] == "2026-12-20T07:18:33+00:00"
+    title, ratio, details = view._ocr_inventory_summary(inventory)
+    assert "Распознано 2 из 6" in title and ratio == pytest.approx(2 / 6)
+    assert "без текста 1" in details and "с ошибкой 1" in details and "без результата 2" in details
+    assert view._ocr_inventory_summary({"found": True, "eligible_total": 0})[1:] == (0, "")
+    assert view._ocr_inventory_summary({"found": True, "state_error": "busy"})[1:] == (0, "")
+
+
+def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypatch):
+    from unittest.mock import Mock
+
+    state = PageState({}, screen="index", current_user={"role": "admin"})
+    started = datetime(2026, 5, 22, 10, 30).astimezone().isoformat()
+    result_at = datetime(2026, 12, 20, 14, 18, 33).astimezone().isoformat()
+    last = dict(status="completed", ts_started=started, found_scanned=32, processed_pdfs=31)
+    large = dict(stage="large", status="running", processed_files=123, total_files=456)
+    telemetry = dict(last_ocr=last, active_stages=[large])
+    read_inventory = Mock(return_value=dict(found=True, eligible_total=200, recognized_files=150,
+                                          latest_recognized_at=result_at, pending_candidates=50))
+    monkeypatch.setattr(view, "_read_ocr_inventory", read_inventory)
+    monkeypatch.setattr(view, "_load_dashboard", lambda _: dict(stats={"total": 0}, telemetry=telemetry,
+                                                               settings={}, schedules=[], daily=[], gpu=False, db=None))
+    monkeypatch.setattr(view, "_dashboard_progress", lambda _: telemetry)
+
+    def root():
+        view.render_index_screen(state, render_fn=root, access_denied=lambda **_: pytest.fail("unexpected denial"))
+
+    async def exercise():
+        async with user_simulation(root) as user:
+            await user.open("/")
+            await user.should_see("Последний отдельный запуск OCR")
+            await user.should_see("22.05.2026 10:30:00")
+            await user.should_see("Обработано 31 из 32 файлов")
+            await user.should_not_see("97%")
+            read_inventory.assert_not_called()
+            user.find("Подробная статистика OCR").click()
+            await user.should_see("Распознано 150 из 200 подходящих файлов (75,0%)")
+            await user.should_see("Последний результат OCR с текстом — 20.12.2026 14:18:33")
+            await user.should_see("Обработано 31 из 32 файлов")
+            telemetry["active_ocr"] = dict(status="running", found_scanned=8, processed_pdfs=3)
+            await state.index_progress_timer.callback()
+            await user.should_see("Текущий отдельный запуск OCR")
+            await user.should_see("Обработано 3 из 8 файлов")
+            await user.should_see("123 / 456")
+            await user.should_not_see("22.05.2026")
+            await user.should_see("Распознано 150 из 200")
+            await user.should_see("20.12.2026 14:18:33")
+            read_inventory.assert_called_once()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("outcome", ["loaded", "external", "navigation", "error"])
 def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
     state = PageState({}, screen="index", current_user={"role": "admin"})

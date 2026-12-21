@@ -149,6 +149,46 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     return " · ".join(parts)
 
 
+def _ocr_local_time(value: Any) -> str:
+    if not value:
+        return ""
+    try:
+        timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone().strftime("%d.%m.%Y %H:%M:%S")
+    except ValueError:
+        return ""
+
+
+def _ocr_inventory_summary(inventory: dict) -> tuple[str, float, str]:
+    """Only matching file results, including inline OCR, describe archive coverage."""
+    if inventory.get("state_error") or inventory.get("telemetry_error") or not inventory.get("found"):
+        return "Не удалось получить статистику OCR по файлам.", 0.0, ""
+    total = int(inventory.get("eligible_total") or 0)
+    if not total:
+        return "В индексе нет подходящих файлов для OCR.", 0.0, ""
+    done = int(inventory.get("recognized_files") or 0)
+    ratio = done / total
+    title = f"Распознано {done:,} из {total:,} подходящих файлов".replace(",", " ")
+    title += f" ({ratio:.1%})".replace(".", ",")
+    parts = [
+        f"без текста {int(inventory.get('empty_files') or 0):,}",
+        f"с ошибкой {int(inventory.get('error_files') or 0):,}",
+        f"без результата {int(inventory.get('pending_candidates') or 0):,}",
+        f"из распознанных частично проиндексировано {int(inventory.get('partial_files') or 0):,}",
+        f"страниц {int(inventory.get('recognized_pages') or 0):,}",
+        f"строк {int(inventory.get('recognized_lines') or 0):,}",
+    ]
+    speed = float(inventory.get("pages_per_minute") or 0.0)
+    if speed > 0:
+        parts.append(f"{speed:.1f} стр/мин")
+    parts.extend(f"{engine} {int(count):,}" for engine, count in sorted((inventory.get("engine_counts") or {}).items()))
+    if inventory.get("fallback_files"):
+        parts.append(f"резервный движок {int(inventory['fallback_files']):,}")
+    return title, ratio, " · ".join(parts).replace(",", " ")
+
+
 def _dashboard_progress(cfg: dict) -> dict:
     progress = dict(_read_index_telemetry(cfg, include_inventory=False))
     progress["external"] = external_index_status(cfg, PROJECT_ROOT / "runtime" / "index-handoff.json")
@@ -535,15 +575,8 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         def _phase_row_data(row: Dict[str, Any], *, label: str, is_ocr: bool) -> Dict[str, Any]:
             status_str = str(row.get("status") or "idle")
             is_running = status_str == "running"
-            processed = int(row.get("processed_files") or row.get("processed_pdfs") or 0)
-            total_f = int(row.get("total_files") or row.get("found_scanned") or 0)
-            ocr_inventory = dict(row.get("_ocr_inventory") or {}) if is_ocr else {}
-            if is_ocr and not is_running and ocr_inventory:
-                inventory_total = int(ocr_inventory.get("eligible_total") or 0)
-                inventory_done = int(ocr_inventory.get("recognized_files") or 0)
-                if inventory_total > 0:
-                    total_f = inventory_total
-                    processed = min(inventory_done, inventory_total)
+            processed = int(row.get("processed_pdfs" if is_ocr else "processed_files") or 0)
+            total_f = int(row.get("found_scanned" if is_ocr else "total_files") or 0)
             note_text = str(row.get("note") or row.get("run_note") or "").strip()
             progress_unknown = bool(is_running and total_f <= 0 and (
                 row.get("_progress_unknown")
@@ -553,42 +586,24 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             pct = min(1.0, processed / total_f) if total_f > 0 else (1.0 if status_str not in {"running", "idle"} else 0.0)
             duration_value = row.get("duration_sec", row.get("last_duration_sec"))
             last_ts = row.get("ts_finished") or row.get("ts_updated") or row.get("ts_started")
+            time_label = _format_relative_time(last_ts)
             status_cls = "running" if is_running else status_str
-            if is_ocr and progress_unknown:
-                count_label = "поиск PDF"
-                pct_label = "—"
-                stats_text = "идёт поиск сканированных PDF"
+            if is_ocr:
+                time_label = _ocr_local_time(row.get("ts_started") or last_ts)
+                pct_label = f"{pct:.0%} запуска" if is_running and total_f else ""
+                if status_str == "idle":
+                    count_label = ""
+                    stats_text = "Нет данных об отдельных запусках OCR."
+                elif progress_unknown:
+                    count_label = "Поиск файлов"
+                    stats_text = "Текущий отдельный запуск OCR"
+                else:
+                    count_label = f"Обработано {processed:,} из {total_f:,} файлов".replace(",", " ")
+                    stats_text = "Текущий отдельный запуск OCR" if is_running else "Последний отдельный запуск OCR"
             elif progress_unknown:
                 count_label = "подготовка"
                 pct_label = "—"
                 stats_text = "идёт подготовка списка файлов"
-            elif is_ocr:
-                count_label = f"{processed:,} / {total_f:,}".replace(",", " ")
-                pct_label = f"{pct * 100:.0f}%"
-                if not is_running and ocr_inventory:
-                    engine_counts = dict(ocr_inventory.get("engine_counts") or {})
-                    engine_text = "/".join(
-                        f"{name} {int(count):,}"
-                        for name, count in sorted(engine_counts.items())
-                    )
-                    speed = float(ocr_inventory.get("pages_per_minute") or 0.0)
-                    stats_text = (
-                        f"подходящих {int(ocr_inventory.get('eligible_total') or 0):,} · "
-                        f"распознано {int(ocr_inventory.get('recognized_files') or 0):,} · "
-                        f"частично {int(ocr_inventory.get('partial_files') or 0):,} · "
-                        f"ошибок {int(ocr_inventory.get('error_files') or 0):,} · "
-                        f"страниц {int(ocr_inventory.get('recognized_pages') or 0):,} · "
-                        f"строк {int(ocr_inventory.get('recognized_lines') or 0):,}"
-                    )
-                    if speed > 0:
-                        stats_text += f" · {speed:.1f} стр/мин"
-                    if engine_text:
-                        stats_text += f" · {engine_text}"
-                    fallback_files = int(ocr_inventory.get("fallback_files") or 0)
-                    if fallback_files > 0:
-                        stats_text += f" · fallback {fallback_files:,}"
-                else:
-                    stats_text = f"найдено {int(row.get('found_scanned') or 0):,} · обработано {int(row.get('processed_pdfs') or 0):,}"
             else:
                 count_label = f"{processed:,} / {total_f:,}".replace(",", " ")
                 pct_label = f"{pct * 100:.0f}%"
@@ -619,8 +634,6 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     issue_text = ""
             shared_row = dict(row)
             shared_row["stage"] = label
-            if is_ocr and ocr_inventory:
-                shared_row["ocr_inventory"] = ocr_inventory
             if is_ocr:
                 shared_row["_log_path"] = PROJECT_ROOT / "logs" / "ocr.log"
             return {
@@ -632,6 +645,8 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 "count_label": count_label,
                 "pct_label": pct_label,
                 "duration_value": duration_value,
+                "time_label": time_label,
+                "show_progress": not is_ocr or (is_running and total_f > 0),
                 "last_ts": last_ts,
                 "status_cls": status_cls,
                 "stats_text": stats_text,
@@ -655,7 +670,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     icon_e = ui.icon(d["status_icon_name"]).classes(f"rag-phase-status {d['status_cls']}")
                     with ui.column().classes("gap-0 min-w-0"):
                         ui.label(label).classes("font-semibold truncate")
-                        time_e = ui.label(_format_relative_time(d["last_ts"])).classes("rag-meta")
+                        time_e = ui.label(d["time_label"]).classes("rag-meta")
                 with ui.column().classes("rag-progress-stack min-w-0"):
                     with ui.row().classes("rag-progress-topline w-full items-center gap-2"):
                         chip_e = ui.button(
@@ -668,8 +683,10 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                         pct_e = ui.label(d["pct_label"]).classes("rag-meta")
                         dur_e = ui.label(_format_duration_seconds(d["duration_value"])).classes("rag-meta")
                     prog_e = ui.linear_progress(value=d["pct"], show_value=False).props("color=indigo-5" if d["is_running"] else "").classes("w-full rag-progressbar")
+                    prog_e.set_visibility(d["show_progress"])
                     freshness = _freshness_state(d["last_ts"], is_running=d["is_running"], status=d["status_str"])
-                    with ui.element("div").classes("rag-freshness"):
+                    with ui.element("div").classes("rag-freshness") as age:
+                        age.set_visibility(not is_ocr)
                         fresh_bar = ui.element("div").classes(f"rag-freshness-bar {freshness['kind']}")
                         with ui.element("div").classes("rag-freshness-label"):
                             ui.label("свежесть:").style("opacity:.7")
@@ -714,12 +731,13 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             refs["shared_row"].update(d["shared_row"])
             refs["icon_e"]._props["name"] = d["status_icon_name"]
             refs["icon_e"].update()
-            refs["time_e"].set_text(_format_relative_time(d["last_ts"]))
+            refs["time_e"].set_text(d["time_label"])
             refs["chip_e"].set_text(d["status_title"])
             refs["count_e"].set_text(d["count_label"])
             refs["pct_e"].set_text(d["pct_label"])
             refs["dur_e"].set_text(_format_duration_seconds(d["duration_value"]))
             refs["prog_e"].set_value(d["pct"])
+            refs["prog_e"].set_visibility(d["show_progress"])
             refs["stats_e"].set_text(d["stats_text"])
             refs["issue_e"].set_text(d["issue_text"])
             refs["issue_e"].set_visibility(bool(d["issue_text"]))
@@ -746,17 +764,9 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 if not row and stage_key == "metadata" and fresh.get("active_runs"):
                     row = {"stage": stage_key, "status": "running", "_progress_unknown": True}
                 result[stage_key] = row
-            ocr_row = dict(fresh.get("last_ocr") or {})
-            ocr_row["_ocr_inventory"] = dict(fresh.get("ocr_inventory") or {})
-            if fresh.get("active_ocr"):
-                ocr_row.update(fresh.get("active_ocr") or {})
-                ocr_row["_ocr_inventory"] = dict(fresh.get("ocr_inventory") or {})
-                # OCR triggers index_rag --stage large; use its live progress counter
-                active_large = active_by_stage.get("large")
-                if active_large:
-                    ocr_row["processed_files"] = active_large.get("processed_files", 0)
-                    ocr_row["total_files"] = active_large.get("total_files") or ocr_row.get("found_scanned", 0)
-            result["ocr"] = ocr_row
+            # The large index stage can belong to another job. Never borrow its counters
+            # or carry the previous run's completion date into a new OCR run.
+            result["ocr"] = dict(fresh.get("active_ocr") or fresh.get("last_ocr") or {})
             return result
 
         def apply_progress(fresh, stats) -> bool:
@@ -814,10 +824,9 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         active = apply_progress(telemetry, stats)
         last_poll = last_stats = monotonic()
         refreshing = False
-        inventory = {}
 
-        async def _refresh_progress(*, automatic=False, detailed=False) -> None:
-            nonlocal active, last_poll, last_stats, refreshing, stats, inventory
+        async def _refresh_progress(*, automatic=False) -> None:
+            nonlocal active, last_poll, last_stats, refreshing, stats
             if refreshing or not current() or (automatic and not active and monotonic() - last_poll < 60):
                 return
             refreshing = True
@@ -828,10 +837,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 if not automatic or ((active or fresh.get("active_runs")) and monotonic() - last_stats >= 60):
                     stats = await run.io_bound(_read_index_stats, state.cfg)
                     last_stats = monotonic()
-                if detailed and current():
-                    inventory = await run.io_bound(_read_ocr_inventory, state.cfg)
                 if current():
-                    fresh["ocr_inventory"] = inventory
                     active = apply_progress(fresh, stats)
             except Exception:
                 _log.exception("Index progress refresh failed")
@@ -844,7 +850,45 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         async def poll_progress() -> None:
             await _refresh_progress(automatic=True)
 
-        ui.button("Подробная статистика OCR", icon="analytics", on_click=lambda: _refresh_progress(detailed=True)).props("flat dense")
+        # Inventory is an on-demand snapshot. Live run polling never resets or refreshes it.
+        async def load_ocr_details():
+            previous_note = inventory_note.text
+            ocr_button.disable()
+            inventory_note.set_text("Сопоставляю файлы индекса и результаты OCR…")
+            try:
+                inventory = await run.io_bound(_read_ocr_inventory, state.cfg)
+                if not current():
+                    return
+                title, ratio, details = _ocr_inventory_summary(inventory)
+                latest = _ocr_local_time(inventory.get("latest_recognized_at"))
+                inventory_area.clear()
+                with inventory_area:
+                    ui.label(title).classes("font-semibold")
+                    if details:
+                        ui.linear_progress(value=ratio, show_value=False).props("color=indigo-5").classes("w-full")
+                        if latest:
+                            ui.label(f"Последний результат OCR с текстом — {latest}").classes("text-sm")
+                        ui.label(details).classes("rag-meta")
+                loaded = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+                cache = " (из кэша)" if inventory.get("cached") else ""
+                inventory_note.set_text(f"Статистика по файлам загружена {loaded}{cache}" if details else "")
+            except Exception:
+                _log.exception("OCR inventory loading failed")
+                if current():
+                    inventory_area.clear()
+                    inventory_note.set_text("Не удалось загрузить статистику OCR по файлам. Повторите запрос.")
+            finally:
+                if not ocr_button.is_deleted:
+                    if not current():
+                        inventory_note.set_text(previous_note)
+                    ocr_button.enable()
+
+        with ui.row().classes("w-full items-center gap-2"):
+            ocr_button = ui.button("Подробная статистика OCR", icon="analytics", on_click=load_ocr_details).props("flat dense")
+            inventory_note = ui.label(
+                "Нажмите, чтобы проверить покрытие OCR по файлам архива, включая OCR при индексации."
+            ).props("role=status").classes("rag-meta")
+        inventory_area = ui.column().classes("w-full gap-1")
         _stop_managed_timer(state.index_progress_timer)
         state.index_progress_timer = ui.timer(5.0, poll_progress, immediate=False)
 
