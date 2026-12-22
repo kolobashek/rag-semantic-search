@@ -21,6 +21,10 @@ def _inspect(data: bytes, suffix: str) -> str:
     if not data or not data.strip(b"\0"):
         return "suspect:no_data"
     if suffix == ".pdf":
+        if data.startswith(b"\xff\xd8\xff") and b"%PDF-" not in data[:1024]:
+            # Only identify a mislabeled scan if it passes the normal bounded decoder.
+            image_status = _inspect(data, ".jpg")
+            return "suspect:jpeg_as_pdf" if image_status == "ok:image" else image_status
         if b"%PDF-" not in data[:1024] or b"%%EOF" not in data[-4096:]:
             return "suspect:pdf_boundary"
         try:

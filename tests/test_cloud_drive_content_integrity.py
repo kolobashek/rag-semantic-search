@@ -39,10 +39,13 @@ def test_bounded_image_checks(tmp_path, monkeypatch):
     source = tmp_path / "upload"
     image.new("RGB", (256, 256)).save(source, "JPEG")
     assert inspect(source, "image.jpg") == "ok:image"
+    assert inspect(source, "scan.pdf") == "suspect:jpeg_as_pdf"
     source.write_bytes(source.read_bytes()[:-100])
     assert inspect(source, "image.jpg") == "suspect:image_decode"
+    assert inspect(source, "scan.pdf") == "suspect:image_decode"
     monkeypatch.setattr(checks, "_MAX_PIXELS", 100)
     assert inspect(source, "image.jpg") == "deferred:pixel_limit"
+    assert inspect(source, "scan.pdf") == "deferred:pixel_limit"
     assert checks.check_incoming(source, "image.jpg", "changed") == "deferred:source_changed"
     monkeypatch.setattr(checks, "_MAX_BYTES", 10)
     assert inspect(source, "image.jpg") == "deferred:byte_limit"
