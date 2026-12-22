@@ -173,9 +173,15 @@ def test_cloud_drive_cli_fresh_install_preflight_accepts_empty_target(tmp_path: 
 
 
 @pytest.mark.parametrize('lock_name', ['.nightly-worker.lock', 'rag_telemetry.db.scheduler.lock'])
-def test_snapshot_defers_during_index(tmp_path, lock_name):
+def test_snapshot_defers_during_index(tmp_path, lock_name, monkeypatch):
     from filelock import FileLock
 
+    window = cloud_drive._index_backup_window
+    def short_window(cfg, *, scheduler_timeout):
+        assert scheduler_timeout == 60
+        return window(cfg, scheduler_timeout=0)
+
+    monkeypatch.setattr(cloud_drive, '_index_backup_window', short_window)
     with FileLock(tmp_path / lock_name):
         with pytest.raises(SystemExit, match='отложено'):
             cloud_drive._snapshot_provider_state({'qdrant_db_path': str(tmp_path)}, 'telemetry_db',

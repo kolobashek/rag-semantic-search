@@ -603,8 +603,16 @@ def _safe_object_relative_path(storage_key: str) -> Path:
     return relative
 
 
+class IndexBackupBusy(SystemExit):
+    """Only raised before the object transfer, while acquiring an index lock."""
+
+    def __init__(self, resource: str):
+        self.resource = resource
+        super().__init__(f'Резервирование отложено: занят планировщик или ночной индексатор ({resource}).')
+
+
 @contextmanager
-def _index_backup_window(cfg: dict):
+def _index_backup_window(cfg: dict, *, scheduler_timeout: float = 3):
     from filelock import FileLock, Timeout
 
     # The telemetry DB may use rollback journaling: a consistent read can stall
@@ -612,16 +620,24 @@ def _index_backup_window(cfg: dict):
     base = Path(cfg.get('qdrant_db_path') or '.').resolve()
     telemetry = Path(cfg.get('telemetry_db_path') or base / 'rag_telemetry.db')
     with ExitStack() as stack:
-        for lock_path in (str(telemetry) + '.scheduler.lock', base / '.nightly-worker.lock'):
+        # A dispatcher tick can race the second check after listing S3. Never
+        # queue behind the much longer nightly worker while holding its gate.
+        for resource, lock_path, timeout in (
+            ('scheduler', str(telemetry) + '.scheduler.lock', scheduler_timeout),
+            ('nightly-worker', base / '.nightly-worker.lock', 0),
+        ):
             try:
-                stack.enter_context(FileLock(str(lock_path), timeout=0))
+                stack.enter_context(FileLock(str(lock_path), timeout=timeout))
             except Timeout as exc:
-                raise SystemExit(f'Резервирование отложено: занят планировщик или ночной индексатор ({Path(lock_path).name}).') from exc
+                raise IndexBackupBusy(resource) from exc
         yield
 
 
 def _snapshot_provider_state(cfg: dict, name: str, source: Path, target: Path) -> dict:
-    guard = _index_backup_window(cfg) if name in {'telemetry_db', 'index_state_db'} else nullcontext()
+    # The preflight was clear, but preparing the registry can span a scheduled
+    # tick. Wait for up to one tick without holding either index lock.
+    guard = (_index_backup_window(cfg, scheduler_timeout=60)
+             if name in {'telemetry_db', 'index_state_db'} else nullcontext())
     with guard:
         _copy_sqlite(source, target)
     # Read the copy sequentially for the digest before SQLite's random reads

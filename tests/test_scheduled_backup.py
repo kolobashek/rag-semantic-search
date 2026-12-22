@@ -57,3 +57,25 @@ def test_one_complete_copy_even_when_history_needs_review(config, monkeypatch, h
     assert daily.run(config, now) == (0 if healthy else 2)
     assert daily.run(config, now.replace(minute=30)) == (0 if healthy else 2)
     assert calls == [1]
+
+
+def test_busy_after_preflight_allows_evening_retry_after_daytime_copy(config, tmp_path, monkeypatch):
+    now = datetime(2026, 12, 22, 20)
+    health = dict(created_at='2026-12-22T09:00:00+07:00', complete=True, restore_drill_ok=True,
+                  status='healthy', ok=True)
+    monkeypatch.setattr(daily.cloud_drive, 'cloud_drive_backup_freshness', lambda _: health)
+
+    def race(cfg, args):
+        with FileLock(tmp_path / '.nightly-worker.lock'):
+            with daily.cloud_drive._index_backup_window(cfg):
+                pytest.fail('must not copy while worker is running')
+
+    monkeypatch.setattr(daily.cloud_drive, '_provider_cycle', race)
+    assert daily.run(config, now) == 3
+    log = (tmp_path / 'scheduled-backup.jsonl').read_text(encoding='utf-8')
+    event = json.loads(log.splitlines()[-1])
+    assert (event['event'], event['resource'], event['stage']) == ('index_busy', 'nightly-worker', 'snapshot')
+    assert not list(tmp_path.glob('*.started'))
+    monkeypatch.setattr(daily.cloud_drive, '_provider_cycle', lambda *_: 0)
+    assert daily.run(config, now.replace(minute=30)) == 0
+    assert daily.run(config, now.replace(hour=21)) == 1

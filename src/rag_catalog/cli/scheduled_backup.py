@@ -32,7 +32,8 @@ def run(cfg: dict, now: datetime) -> int:
         with FileLock(str(directory / '.scheduled-backup.lock'), timeout=0):
             # The other triggers are retries for a missed window, not separate backups.
             health = cloud_drive.cloud_drive_backup_freshness(cfg)
-            if ((health.get('created_at') or '')[:10] == now.date().isoformat()
+            # A daytime recovery copy must not replace the evening snapshot.
+            if ((health.get('created_at') or '')[:13] in {f'{now:%Y-%m-%d}T20', f'{now:%Y-%m-%d}T21'}
                     and health.get('complete') and health.get('restore_drill_ok')):
                 record('already_verified_today', status=health['status'])
                 return 0 if health.get('ok') else 2
@@ -43,8 +44,8 @@ def run(cfg: dict, now: datetime) -> int:
             try:
                 with cloud_drive._index_backup_window(cfg):
                     pass
-            except SystemExit:
-                record('index_busy')
+            except cloud_drive.IndexBackupBusy as exc:
+                record('index_busy', resource=exc.resource)
                 return 3
             # A failed or interrupted large transfer needs inspection, not a second
             # full copy every 30 minutes. Manual provider-cycle remains available.
@@ -55,7 +56,14 @@ def run(cfg: dict, now: datetime) -> int:
                 record('attempt_already_started')
                 return 1
             record('starting', available_mib=available)
-            result = cloud_drive._provider_cycle(cfg, argparse.Namespace(workers=1, reserve_gib=100, sample_size=25))
+            try:
+                result = cloud_drive._provider_cycle(cfg, argparse.Namespace(workers=1, reserve_gib=100, sample_size=25))
+            except cloud_drive.IndexBackupBusy as exc:
+                # Only this deferral is known to precede any object transfer.
+                # Keep the marker for interrupted or otherwise failed copies.
+                marker.unlink()
+                record('index_busy', resource=exc.resource, stage='snapshot')
+                return 3
             health = cloud_drive.cloud_drive_backup_freshness(cfg)
             record('finished', code=result, status=health['status'], objects=health.get('object_count'),
                    missing_state=health.get('missing_state'), history_complete=health.get('history_complete'),
@@ -66,7 +74,11 @@ def run(cfg: dict, now: datetime) -> int:
         return 3
     except (Exception, SystemExit) as exc:
         # Never persist raw exceptions: storage errors may include document paths.
-        record('failed', error_type=type(exc).__name__)
+        frame = exc.__traceback__
+        while frame.tb_next:
+            frame = frame.tb_next
+        record('failed', error_type=type(exc).__name__,
+               operation=frame.tb_frame.f_code.co_name, line=frame.tb_lineno)
         raise
 
 
