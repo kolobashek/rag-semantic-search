@@ -454,8 +454,10 @@ class DiskBridge:
                         'SELECT relative FROM folders WHERE binding=?', (item['folder_id'],))}
                     blocked = {row[0] for row in db.execute(
                         "SELECT relative FROM operations WHERE binding=? AND status='pending'", (item['folder_id'],))}
-                    db.executemany('INSERT OR IGNORE INTO folders VALUES (?,?)',
-                                   ((item['folder_id'], folder.casefold()) for folder in folders))
+                    new_folders = {folder.casefold() for folder in folders} - known_folders
+                    if new_folders:
+                        db.executemany('INSERT OR IGNORE INTO folders VALUES (?,?)',
+                                       ((item['folder_id'], folder) for folder in new_folders))
                 if root_path:
                     actions += self.sync_folders(item, root_path, source, folders, cloud_folders,
                                                  known_folders, apply=apply, budget=max_files-actions,
@@ -518,12 +520,19 @@ class DiskBridge:
                             outcome = 'error'
                             report['errors'].append({'path': path, 'error': str(exc)[:1000]})
                     report['counts'][outcome] += 1
-                    updates.append((item['folder_id'], key, fingerprint, since,
-                                    'verified' if outcome in {'imported', 'exported'} else outcome,
-                                    now if outcome in {'imported', 'exported', 'error'} else
-                                    prior['attempted'] if prior else 0))
-                with self.connect() as db:
-                    db.executemany('INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?)', updates)
+                    stored = 'verified' if outcome in {'imported', 'exported'} else outcome
+                    attempted = prior['attempted'] if prior else 0
+                    if outcome in {'imported', 'exported', 'error'}:
+                        attempted = now
+                    # Preserve the full comparison and counters, but do not rebuild
+                    # unchanged SQLite pages and their rollback journal every poll.
+                    values = (fingerprint, since, stored, attempted)
+                    if not prior or values != (prior['fingerprint'], prior['since'],
+                                               prior['outcome'], prior['attempted']):
+                        updates.append((item['folder_id'], key, *values))
+                if updates:
+                    with self.connect() as db:
+                        db.executemany('INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?)', updates)
             except Exception as exc:
                 report['errors'].append({'source': item['source'], 'error': str(exc)[:1000]})
         report['finished_at'] = time.time()

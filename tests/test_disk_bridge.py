@@ -76,6 +76,35 @@ def test_source_newer_preserves_history(setup):
     assert bridge.run(apply=True)['counts']['verified'] == 1
 
 
+def test_unchanged_poll_does_not_rewrite_state_but_detects_one_edit(setup):
+    service, bridge, _, file = setup
+    (file.parent / 'child').mkdir()
+    (file.parent / 'child' / 'same.txt').write_bytes(b'same')
+    assert not bridge.run(apply=True)['errors']
+    with bridge.connect() as db:
+        db.executescript('''
+            CREATE TABLE writes (kind TEXT, relative TEXT);
+            CREATE TRIGGER touched BEFORE INSERT ON entries BEGIN
+                INSERT INTO writes VALUES ('file', NEW.relative);
+            END;
+            CREATE TRIGGER seen BEFORE INSERT ON folders BEGIN
+                INSERT INTO writes VALUES ('folder', NEW.relative);
+            END;
+        ''')
+    idle = bridge.run(apply=True)
+    assert not idle['errors'] and idle['scanned_files'] == 2
+    with bridge.connect() as db:
+        assert not db.execute('SELECT * FROM writes').fetchall()
+    file.write_bytes(b'changed')
+    os.utime(file, (1700000200, 1700000200))
+    changed = bridge.run(apply=True)
+    assert not changed['errors'] and changed['counts']['imported'] == 1
+    assert contents(service) == b'changed'
+    assert bridge.run(apply=True)['counts']['verified'] >= 1
+    with bridge.connect() as db:
+        assert [tuple(row) for row in db.execute('SELECT * FROM writes')] == [('file', 'report.txt')]
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='Windows non-overwriting publication')
 def test_cloud_newer_is_exported_with_both_versions_retained(setup, tmp_path):
     service, bridge, _, file = setup
