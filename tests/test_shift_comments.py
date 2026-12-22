@@ -26,6 +26,9 @@ def cards(tmp_path):
                                           employee="driver", equipment="Truck", workplace="Site", partner="Partner",
                                           waybill_number="001", hours=8.5, shift_number=2, comment="Public"))
     journal.save_reference("admin", "organization", "North", organization_id="north")
+    employer = next(r for r in journal.references("dispatcher") if r["kind"] == "organization")
+    journal.save_employment("dispatcher", employee="driver", organization_id="north",
+                            employer_id=employer["id"], hired_on="2026-11-01")
     staff = journal.save_employee("dispatcher", offline=True, create=True, display_name="Offline", organization_id="north")
     targets = [(r["kind"], r["id"]) for r in journal.references("dispatcher")]
     targets.extend([("employee", "driver"), ("employee", staff), ("shift", row["id"]),

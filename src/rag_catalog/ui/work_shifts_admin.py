@@ -550,7 +550,8 @@ async def show_shift_administration(state, journal):
     all_refs = []
 
     def report(exc):
-        ui.notify(str(exc) if isinstance(exc, (ValueError, PermissionError)) else "Не удалось выполнить операцию", type="negative")
+        ui.notify(str(exc) if isinstance(exc, (ValueError, PermissionError)) else "Не удалось выполнить операцию",
+                  type="negative", timeout=10000, close_button=True)
 
     def reference_editor(row=None):
         open_directory_editor(journal, call, organizations, (row or {}).get("kind", "organization"),

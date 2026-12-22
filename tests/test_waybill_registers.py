@@ -38,6 +38,73 @@ def shift(journal, *, day="2026-11-03", approved=True, partner="Заказчик
 ARGS = ("dispatcher", "north", "2026-11", "Заказчик")
 
 
+def test_delivery_locks_sources_keeps_history_and_requires_explicit_correction(app):
+    from rag_catalog.core.waybill_documents import WaybillDocuments
+
+    j, registers = app
+    sid = shift(j)
+    other = shift(j, day="2026-11-04", partner="Другой")
+    docs = WaybillDocuments(j)
+    token = ARGS[0]
+    key = docs.create_template(token, "north", "Маршрут", ["work_date"], ["Пункт"])
+    form = docs.draft(token, sid, key)
+    initial = registers.open(*ARGS)
+    assert initial["delivery"] == "draft"
+    with pytest.raises(ValueError, match="Сохраните"):
+        registers.change_delivery(*ARGS, 0, "sent")
+    registers.save(*ARGS, 0, initial["rows"])
+    assert registers.change_delivery(*ARGS, 1, "sent")["delivery"] == "sent"
+    row = j.get(token, sid)
+    msg = f"смена №{sid} от 03.11.2026, путевой №0010.*Заказчик.*11.2026"
+    assert docs.draft(token, sid, key)["register_locked"] == row["register_locked"]
+    assert docs.preview(token, sid, key, {}, 0, form["shift_revision"]).startswith(b"PK")
+    manual = next(k for k in form["values"] if k != "work_date")
+    with pytest.raises(ValueError, match=msg):
+        docs.preview(token, sid, key, {manual: "Правка"}, 0, form["shift_revision"])
+    assert not docs.issued_templates(token, sid)
+    with pytest.raises(ValueError, match=msg):
+        docs.save(token, sid, key, {}, form["revision"], form["shift_revision"])
+    with pytest.raises(ValueError, match=msg):
+        j.transition_many(token, [(other, 2), (sid, row["revision"])], "draft", "Проверка")
+    assert j.get(token, other)["status"] == "approved"
+    with pytest.raises(ValueError, match="сдан"):
+        with j._connection() as c:
+            c.execute("UPDATE shifts SET work_minutes=10 WHERE id=?", (sid,))
+    for fn in (registers.reconcile, registers.refresh):
+        with pytest.raises(ValueError, match="сдан"):
+            fn(*ARGS, 2)
+    with pytest.raises(ValueError, match="сдан"):
+        registers.save(*ARGS, 2, initial["rows"])
+    with pytest.raises(PermissionError):
+        registers.history("driver", *ARGS[1:])
+    with pytest.raises(ValueError, match="причину"):
+        registers.change_delivery(*ARGS, 2, "correction", "нет")
+    with pytest.raises(ValueError, match="изменился"):
+        registers.change_delivery(*ARGS, 1, "correction", "Уточнение заказчика")
+    assert registers.change_delivery(*ARGS, 2, "correction", "Уточнение заказчика")["delivery"] == "correction"
+    assert not j.get(token, sid).get("register_locked")
+    another = shift(j, day="2026-11-05", approved=False)
+    with pytest.raises(ValueError, match=f"не подтверждена смена №{another}"):
+        registers.change_delivery(*ARGS, 3, "sent")
+    j.transition(token, another, 1, "approved")
+    with pytest.raises(ValueError, match="Сверьте"):
+        registers.change_delivery(*ARGS, 3, "sent")
+    updated = registers.reconcile(*ARGS, 3)
+    assert len(updated["rows"]) == 2
+    updated["rows"][0]["waybill_number"] = "Исправлено"
+    registers.save(*ARGS, 4, updated["rows"])
+    registers.change_delivery(*ARGS, 5, "sent")
+    assert [r["action"] for r in registers.history(*ARGS)] == ["sent", "correction", "sent"]
+    for rev, changed in ((2, False), (6, True)):
+        sheet = load_workbook(BytesIO(registers.delivered_xlsx(*ARGS, rev))).active
+        assert ("Исправлено" in {cell.value for r in sheet for cell in r}) == changed
+    extra = shift(j, day="2026-11-07", approved=False)
+    with pytest.raises(ValueError, match="уже сдан"):
+        j.transition(token, extra, 1, "approved")
+    shift(j, day="2026-11-08", hours=0, repair_hours=4)
+    assert len(registers.open(*ARGS)["rows"]) == 2
+
+
 def test_customer_register_labels_assignment_and_keeps_actual_worker_in_shift(app):
     j, registers = app
     assigned = j.save_employee("dispatcher", organization_id="north", offline=True, create=True, display_name="Назначенный")

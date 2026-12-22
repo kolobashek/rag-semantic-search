@@ -203,6 +203,16 @@ def _day(value: str) -> str:
         raise ValueError("Укажите дату в формате ГГГГ-ММ-ДД") from None
 
 
+def _shift_link(row):
+    number = f', путевой №{row["waybill_number"]}' if row["waybill_number"] else ""
+    return f'смена №{row["id"]} от {date.fromisoformat(row["work_date"]):%d.%m.%Y}{number}'
+
+
+def _employment_conflict(row):
+    return ValueError(f'Нельзя изменить трудоустройство: подтверждена {_shift_link(row)} в «{row["organization"]}». '
+                      'Сохраните период, включающий этот день, или сначала исправьте смену.')
+
+
 def _minutes(value: Any) -> int:
     try:
         hours = Decimal(str(value))
@@ -370,6 +380,11 @@ class WorkShiftJournal:
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
                 yield conn
+        except sqlite3.IntegrityError as exc:
+            if str(exc) == "shift_register_locked":
+                from .waybill_registers import LOCKED
+                raise ValueError(LOCKED) from None
+            raise
         finally:
             conn.close()
 
@@ -473,7 +488,7 @@ class WorkShiftJournal:
             self._employee_name(conn, user, organization_id, employee, previous=employee if period_id else "")
         old = None
         if period_id is not None:
-            old = conn.execute("""SELECT p.employer_id FROM shift_employment_periods p
+            old = conn.execute("""SELECT p.employer_id,p.hired_on,p.dismissed_on,r.name_key FROM shift_employment_periods p
                 JOIN shift_references r ON r.id=p.employer_id
                 WHERE p.id=? AND p.employee=? AND p.revision=? AND r.organization_id=?""",
                 (period_id, employee, revision, organization_id)).fetchone()
@@ -490,6 +505,16 @@ class WorkShiftJournal:
             raise ValueError("Периоды работы в одной организации не должны пересекаться")
         values = (employer_id, start, end, user["username"], datetime.now(timezone.utc).isoformat())
         if old:
+            # Only guard dates covered by this period. Rehires and concurrent employers are independent.
+            affected = conn.execute("""SELECT id,work_date,waybill_number,organization FROM shifts
+                WHERE organization_id=? AND deleted=0 AND status='approved' AND (employee=? OR assigned_employee=?)
+                AND work_date>=? AND (?='' OR work_date<=?)
+                AND (?<>? OR work_date<? OR (?<>'' AND work_date>?)) ORDER BY work_date,id""",
+                (organization_id, employee, employee, old["hired_on"], old["dismissed_on"], old["dismissed_on"],
+                 employer_id, old["employer_id"], start, end, end))
+            for shift in affected:
+                if shift["organization"].strip().casefold() == old["name_key"]:
+                    raise _employment_conflict(shift)
             conn.execute("""UPDATE shift_employment_periods SET employer_id=?,hired_on=?,dismissed_on=?,
                 updated_by=?,updated_at=?,revision=revision+1 WHERE id=?""", (*values, period_id))
             return period_id
@@ -673,7 +698,25 @@ class WorkShiftJournal:
     def get(self, token: str, shift_id: int) -> dict:
         user = self._user(token)
         with self._connection() as conn:
-            return _journal_row(self._row(conn, user, shift_id))
+            row = self._row(conn, user, shift_id)
+            message = self.register_lock(conn, row)
+            if message:
+                row["register_locked"] = message
+            return _journal_row(row)
+
+    @staticmethod
+    def register_lock(conn, row, *, approving=False):
+        locked = conn.execute("SELECT 1 FROM shift_register_locks WHERE shift_id=?", (row["id"],)).fetchone()
+        if (not locked and approving and row["entry_type"] == "vehicle"
+                and (json.loads(row["cargo_lines"]) or any(map(shift_time.billable, shift_time.lines(row))))):
+            locked = conn.execute("""SELECT 1 FROM shift_waybill_registers WHERE organization_id=?
+                AND month=? AND partner=? AND organization=? AND delivery='sent'""",
+                (row["organization_id"], row["work_date"][:7], row["partner"], row["organization"])).fetchone()
+        if locked:
+            return (f'Изменение заблокировано: {_shift_link(row)}. Реестр «{row["partner"]}» за '
+                    f'{date.fromisoformat(row["work_date"]):%m.%Y} уже сдан. '
+                    'Диспетчеру: «Реестры путевых листов» → «Открыть на исправление».')
+        return ""
 
     @staticmethod
     def _event(conn, shift_id, user, action, reason="", *, waybill_template="", created_at=None):
@@ -758,6 +801,8 @@ class WorkShiftJournal:
                     if revision is None:
                         raise ValueError("Не указана версия смены")
                     old = self._row(conn, user, shift_id, revision)
+                    if message := self.register_lock(conn, old):
+                        raise ValueError(message)
                 values["repair_minutes"] = (_minutes(data["repair_hours"]) if "repair_hours" in data
                                             else old.get("repair_minutes", 0))
                 if values["repair_minutes"] and values["entry_type"] != "vehicle":
@@ -842,9 +887,21 @@ class WorkShiftJournal:
                     row = self._row(conn, user, shift_id, revision)
                     if not _manager(user, row["organization_id"]) or status not in STATUS_LABELS or row["status"] == status:
                         raise PermissionError("Этот переход статуса недоступен")
+                    if message := self.register_lock(conn, row, approving=status == "approved"):
+                        raise ValueError(message)
+                    if status == "approved":
+                        eligible = self._eligible_staff(conn, row["organization_id"], row["organization"], row["work_date"])
+                        for key in ("employee", "assigned_employee"):
+                            if row[key] and eligible is not None and row[key] not in eligible:
+                                raise ValueError(f'{row[key + "_name"]}: нет периода работы в «{row["organization"]}» '
+                                                 f'на {row["work_date"]}. Откройте «Периоды работы» в карточке сотрудника.')
                     if status == "approved" and row["entry_type"] == "vehicle":
                         self._check_assignment(conn, row["organization_id"], row["employee"], row["equipment_key"],
                                                row["work_date"], False)
+                        if row["assigned_employee"]:
+                            self._check_assignment(conn, row["organization_id"], row["assigned_employee"],
+                                                   (row["assigned_equipment"] or row["equipment"]).casefold(),
+                                                   row["work_date"], False)
                     has_cargo = row["trip_count"] > 0 and bool(json.loads(row["cargo_lines"]))
                     if status in {"submitted", "approved"} and not shift_time.lines(row) and not has_cargo:
                         raise ValueError("Перед отправкой на проверку укажите отработанные часы")
@@ -870,6 +927,8 @@ class WorkShiftJournal:
                 raise ValueError(f"Смена №{shift_id} уже изменена. Обновите журнал и повторите выбор.") from exc
             if not _manager(user, row["organization_id"]):
                 raise PermissionError("Изменение выбранных смен доступно диспетчеру")
+            if message := self.register_lock(conn, row):
+                raise ValueError(message)
             rows.append(row)
         if len({row["organization_id"] for row in rows}) != 1:
             raise ValueError("Выберите смены одной организации журнала")
@@ -906,7 +965,9 @@ class WorkShiftJournal:
                     results.append(self._edit(conn, user, old, values))
                 except ValueError as exc:
                     raise ValueError(f"Смена №{old['id']}: {exc}. Изменения не сохранены.") from exc
-                except sqlite3.IntegrityError:
+                except sqlite3.IntegrityError as exc:
+                    if str(exc) == "shift_register_locked":
+                        raise
                     raise ValueError(f"Смена №{old['id']}: у сотрудника уже есть такая смена на этой технике. "
                                      "Изменения не сохранены.") from None
             return results
@@ -1104,6 +1165,26 @@ class WorkShiftJournal:
         records = ops.licence_rows(licences) if licences is not None else None
         hired = normalize_hire_date(hire_date) if hire_date is not None else None
 
+        def check_hire(conn, key):
+            if not hired or data.get("create"):
+                return
+            if not _manager(user, org):
+                raise PermissionError("Сотрудниками управляет диспетчер организации")
+            if offline:
+                row = conn.execute("SELECT hire_date FROM shift_staff WHERE id=? AND organization_id=?",
+                                   (key, org)).fetchone()
+                previous = row[0] if row else ""
+            else:
+                previous = next((p["hire_dates"].get(org, "") for p in self.auth.list_users(hire_date_orgs=[org])
+                                 if p["username"] == key), "")
+            if previous == hired:
+                return
+            shift = conn.execute("""SELECT id,work_date,waybill_number,organization FROM shifts
+                WHERE organization_id=? AND deleted=0 AND status='approved' AND (employee=? OR assigned_employee=?)
+                AND work_date<? ORDER BY work_date,id LIMIT 1""", (org, key, key, hired)).fetchone()
+            if shift:
+                raise _employment_conflict(shift)
+
         def save_details(conn, key):
             if employer_id is not None:
                 # Check inside the same write transaction as the card, including stale open forms.
@@ -1132,6 +1213,8 @@ class WorkShiftJournal:
                                  (key, org, name, hired or ""))
                 else:
                     key = data.get("username")
+                    conn.execute("BEGIN IMMEDIATE")
+                    check_hire(conn, key)
                     if not conn.execute("""UPDATE shift_staff SET name=?,archived=?,hire_date=COALESCE(?,hire_date)
                                            WHERE id=? AND organization_id=?""",
                                         (name, int(bool(data.get("archived"))), hired, key, org)).rowcount:
@@ -1141,14 +1224,10 @@ class WorkShiftJournal:
         key = data["username"].strip().lower()
         if data.get("create") and key.startswith("staff:"):
             raise ValueError("Префикс staff: зарезервирован для сотрудников без входа")
-        if employer_id is None:
-            self.auth.save_driver(token, hire_date=hired, **data)
-            with self._connection() as conn:
-                save_details(conn, key)
-            return key
         with self._connection() as conn:
             # Stage journal changes first: an invalid employer cannot leave a new login behind.
             conn.execute("BEGIN IMMEDIATE")
+            check_hire(conn, key)
             save_details(conn, key)
             self.auth.save_driver(token, hire_date=hired, **data)
         return key
@@ -1278,6 +1357,18 @@ class WorkShiftJournal:
                         VALUES(?,?,?,?,?,?,?,?,?,?)""",(organization_id,kind,name,name.casefold(),equipment_name,
                                                         registration_number,fleet_number,equipment_category,licence_kind,licence_mark))
                 else:
+                    if kind == "organization":
+                        old = conn.execute("""SELECT name_key,archived FROM shift_references
+                            WHERE id=? AND organization_id=? AND kind=? AND revision=?""",
+                            (record_id, organization_id, kind, revision)).fetchone()
+                        if old and (old["name_key"] != name.casefold() or (archived and not old["archived"])):
+                            for shift in conn.execute("""SELECT id,work_date,waybill_number,organization FROM shifts
+                                    WHERE organization_id=? AND deleted=0 AND status='approved' ORDER BY work_date,id""",
+                                    (organization_id,)):
+                                if shift["organization"].strip().casefold() == old["name_key"]:
+                                    raise ValueError(f'Нельзя переименовать или убрать организацию в архив: '
+                                                     f'подтверждена {_shift_link(shift)}. Сохраните прежнюю '
+                                                     'организацию для истории и заведите новую отдельной карточкой.')
                     result = conn.execute("""UPDATE shift_references SET name=?,name_key=?,archived=?,revision=revision+1,
                         equipment_name=?,registration_number=?,fleet_number=?,equipment_category=?,licence_kind=?,licence_mark=?
                         WHERE id=? AND organization_id=? AND kind=? AND revision=?""",

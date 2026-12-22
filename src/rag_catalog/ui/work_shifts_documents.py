@@ -3,13 +3,13 @@
 import asyncio
 import base64
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from nicegui import run, ui
 
 from rag_catalog.core.waybill_documents import WAYBILL_METRIC_FIELDS, WAYBILL_SHIFT_FIELDS, WaybillDocuments, print_pdf
-from rag_catalog.core.waybill_registers import WaybillRegisters
+from rag_catalog.core.waybill_registers import DELIVERY_LABELS, WaybillRegisters
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .shift_comments import comment_button, show_comments
@@ -459,6 +459,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
     manual = {}
     fields = {}
     lock = asyncio.Lock()
+    locked = draft.get("register_locked", False)
 
     def set_busy(active):
         progress.set_visibility(active)
@@ -495,11 +496,11 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
         set_busy(True)
         try:
             values = {k: field.value or "" for k, field in manual.items()}
-            if output == "preview":
+            if output == "preview" or (locked and not draft["revision"] and output):
                 workbook = await call(store.preview, shift_id, key, values, draft["revision"], draft["shift_revision"])
-                await _deliver(workbook, f"{title} — смена {shift_id}", True)
+                await _deliver(workbook, f"{title} — смена {shift_id}", output != "excel")
                 return
-            if not draft["revision"] or any(value != draft["values"].get(k, "") for k, value in values.items()):
+            if not locked and (not draft["revision"] or any(value != draft["values"].get(k, "") for k, value in values.items())):
                 draft = await call(store.save, shift_id, key, values, draft["revision"], draft["shift_revision"])
                 saved_status.set_text(f"Сохранено · версия {draft['revision']}")
                 await refresh_journal()
@@ -517,18 +518,25 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl"):
         ui.label(f"{title} · смена №{shift_id}").classes("text-lg font-semibold")
         with ui.row().classes("w-full items-center"):
-            actions = [ui.button("Изменить данные смены", icon="edit", on_click=edit_record).props("flat")]
+            actions = []
+            if locked:
+                ui.label(locked).classes("text-sm break-words")
+            else:
+                actions.append(ui.button("Изменить данные смены", icon="edit", on_click=edit_record).props("flat"))
             if comment_org:
                 comment_button(store.journal, call, report, comment_org, "waybill", (shift_id, key),
                                f"Путевой лист · смена №{shift_id} · {title}")
-            saved_status = ui.label(f"Версия {draft['revision']}" if draft["revision"] else "Новый бланк").props("role=status")
+            blank = "По данным смены, отдельный бланк не сохранён" if locked else "Новый бланк"
+            saved_status = ui.label(f"Версия {draft['revision']}" if draft["revision"] else blank).props("role=status")
         progress = ui.linear_progress().props("indeterminate")
         progress.set_visibility(False)
         with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-2 w-full overflow-auto").style("max-height: 52vh"):
             for k, label in labels.items():
                 field = ui.input(label, value=draft["values"].get(k, "")).classes("w-full")
                 fields[k] = field
-                if k in WAYBILL_SHIFT_FIELDS:
+                if locked:
+                    field.props("readonly")
+                elif k in WAYBILL_SHIFT_FIELDS:
                     field.props("readonly")
                     with field.add_slot("append"):
                         edit_button = ui.button(icon="edit", on_click=edit_record).props("flat dense round")
@@ -538,11 +546,12 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
                     manual[k] = field
                     field.on_value_change(lambda: saved_status.set_text("Есть несохранённые изменения"))
         with ui.row():
+            if not locked:
+                actions.append(ui.button("Сохранить", icon="save", on_click=lambda: act()))
             actions.extend([
-                ui.button("Сохранить", icon="save", on_click=lambda: act()),
                 ui.button("Предпросмотр", icon="visibility", on_click=lambda: act("preview")).props("flat"),
                 ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat"),
-                ui.button("Сохранить и распечатать", icon="print", on_click=lambda: act("print")).props("flat"),
+                ui.button("Печать" if locked else "Сохранить и распечатать", icon="print", on_click=lambda: act("print")).props("flat"),
                 ui.button("Закрыть", on_click=dialog.close).props("flat"),
             ])
     dialog.open()
@@ -574,7 +583,8 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
         button.set_enabled(bool(info and info["ready"]))
         review_button.set_enabled(bool(info and (info["approved"] or info["pending"])))
         if info:
-            status.set_text(f'Подтверждено: {info["approved"]} · Без подтверждения: {info["pending"]}'
+            status.set_text(DELIVERY_LABELS[info.get("delivery", "draft")] + " · "
+                            + f'Подтверждено: {info["approved"]} · Без подтверждения: {info["pending"]}'
                             + (" · В итоговый реестр входят только подтверждённые смены." if info["pending"] else ""))
         elif overview:
             status.set_text("Выберите контрагента.")
@@ -624,7 +634,7 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
             return
         try:
             document = await call(store.open, *args)
-            _register_editor(store, call, args, document, report)
+            _register_editor(store, call, args, document, report, refresh)
         except Exception as exc:
             report(exc)
 
@@ -683,7 +693,7 @@ async def _month_book_preview(store, call, scope, period, report):
             rows.append(dict(id=i, organization=doc["organization"], partner=doc["partner"], count=len(lines),
                              hours=round(sum(r.get("hours") or 0 for r in lines), 3),
                              tonnes=round(sum(r.get("tonnes") or 0 for r in lines), 3) or "—",
-                             source="Сохранённый реестр" if doc["revision"] else "Подтверждённые смены"))
+                             source=DELIVERY_LABELS[doc["delivery"]] if doc["revision"] else "Подтверждённые смены"))
         table.update_rows(rows)
         table.pagination = {**table.pagination, "page": 1}
         summary.set_text(f'Исполнителей: {len({r["organization"].casefold() for r in rows})} · '
@@ -851,12 +861,83 @@ def _register_table(rows, columns, on_select=None):
     return table
 
 
-def _register_editor(store, call, args, document, report):
+def _register_editor(store, call, args, document, report, refresh_options):
     rows = [dict(row) for row in document["rows"]]
     busy = False
+    locked = document["delivery"] == "sent"
+
+    async def history():
+        try:
+            events = await call(store.history, *args)
+        except Exception as exc:
+            report(exc)
+            return
+
+        async def download(revision):
+            try:
+                data = await call(store.delivered_xlsx, *args, revision)
+                await _deliver(data, f"Сданный реестр {args[2]} {args[1]} v{revision}", False)
+            except Exception as exc:
+                report(exc)
+
+        with ui.dialog() as log, ui.card().classes("w-full max-w-lg"):
+            ui.label("История сдачи").classes("text-lg font-semibold")
+            for entry in events:
+                when = datetime.fromisoformat(entry["created_at"]).astimezone()
+                ui.label(f'{when:%d.%m.%Y %H:%M} · {entry["actor_name"]}').classes("font-semibold")
+                if entry["action"] == "sent":
+                    ui.button(f'Сданная версия {entry["revision"]}', icon="download",
+                              on_click=lambda v=entry["revision"]: download(v)).props("flat no-caps")
+                else:
+                    ui.label("Открыт на исправление: " + entry["reason"]).classes("break-words")
+            ui.button("Закрыть", on_click=log.close).props("flat no-caps")
+        log.open()
+
+    async def confirm(action):
+        nonlocal busy
+        if busy:
+            return
+        if not document["revision"] or rows != document["rows"]:
+            report(ValueError("Сначала сохраните реестр и проверьте его состав."))
+            return
+        title, warning = {
+            "sent": ("Подтвердить сдачу", "Реестр передан заказчику. Его смены и путевые листы будут заблокированы."),
+            "correction": ("Открыть на исправление", "Связанные смены и путевые будут разблокированы. Потребуется повторная сдача."),
+            "reconcile": ("Сверить со сменами", "Изменённые строки будут заменены данными смен, включая ручные правки. "
+                          "Строки без подтверждения будут исключены, новые подтверждённые смены добавлены."),
+        }[action]
+        with ui.dialog() as prompt, ui.card().classes("w-full max-w-md"):
+            ui.label(title).classes("text-lg font-semibold")
+            ui.label(f'{args[2]} · {args[1]} · строк: {len(rows)}')
+            ui.label(warning)
+            reason = ui.textarea("Причина исправления").classes("w-full").props("maxlength=1000")
+            reason.set_visibility(action == "correction")
+            agree = ui.checkbox("Подтверждаю снятие блокировки")
+            agree.set_visibility(action == "correction")
+            with ui.row():
+                ui.button("Отмена", on_click=prompt.close).props("flat")
+                proceed = ui.button(title, on_click=lambda: prompt.submit(True)).props("no-caps")
+                if action == "correction":
+                    proceed.bind_enabled_from(agree, "value")
+        busy = True
+        try:
+            if not await prompt:
+                return
+            if action == "reconcile":
+                updated = await call(store.reconcile, *args, document["revision"])
+            else:
+                updated = await call(store.change_delivery, *args, document["revision"], action, reason.value or "")
+            dialog.close()
+            await refresh_options()
+            _register_editor(store, call, args, updated, report, refresh_options)
+        except Exception as exc:
+            report(exc)
+        finally:
+            busy = False
+            prompt.delete()
 
     def edit_row():
-        if not table.selected or busy:
+        if not table.selected or busy or locked:
             return
         selected = next(r for r in rows if r["shift_id"] == table.selected[0]["shift_id"])
 
@@ -931,18 +1012,30 @@ def _register_editor(store, call, args, document, report):
         comment_button(store.journal, call, report, args[0], "register", args[1:],
                        f"Реестр · {document['month']} · {document['partner']}")
         ui.label(f"{document['organization']} · {document['partner']}")
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.badge(DELIVERY_LABELS[document["delivery"]],
+                     color={"draft":"grey-7", "sent":"positive", "correction":"negative"}[document["delivery"]])
+            if locked:
+                ui.button("Открыть на исправление", icon="lock_open", on_click=lambda: confirm("correction")).props("outline no-caps")
+            else:
+                ui.button("Отметить сдачу", icon="lock", on_click=lambda: confirm("sent")).props("outline no-caps")
+                ui.button("Сверить со сменами", icon="sync", on_click=lambda: confirm("reconcile")).props("flat no-caps")
+            if document["delivery"] != "draft":
+                ui.button("История сдачи", icon="history", on_click=history).props("flat no-caps")
         fields = ["work_date", "waybill_number", "equipment", "registration_number", "employee_name"]
         if any(r.get("tonnes") is None for r in rows):
             fields += ["hours", "duty_hours"]
         if any(r.get("tonnes") for r in rows):
             fields += ["tonnes", "tonne_rate"]
         columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left") for k in fields]
-        table = _register_table(rows, columns, lambda: change.set_enabled(bool(table.selected)))
+        table = _register_table(rows, columns, None if locked else lambda: change.set_enabled(bool(table.selected)))
         with ui.row():
             change = ui.button("Изменить строку", icon="edit", on_click=edit_row)
             change.disable()
-            ui.button("Сохранить реестр", icon="save", on_click=lambda: act())
-            ui.button("Добавить подтверждённые смены", icon="playlist_add", on_click=lambda: act("refresh")).props("flat")
+            change.set_visibility(not locked)
+            if not locked:
+                ui.button("Сохранить реестр", icon="save", on_click=lambda: act())
+                ui.button("Добавить подтверждённые смены", icon="playlist_add", on_click=lambda: act("refresh")).props("flat")
             ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat")
             ui.button("Версия для печати", icon="print", on_click=lambda: act("print")).props("flat")
             ui.button("Закрыть", on_click=dialog.close).props("flat")

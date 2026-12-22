@@ -698,6 +698,43 @@ def test_assignment_review_is_scoped_and_never_waives_restrictions(company_journ
     assert j.save(t, values, require_equipment_category=True)["assigned_employee"] == "northie"
 
 
+def test_approved_shift_preserves_employment_for_both_people(company_journal, payload):
+    j, tokens = company_journal
+    dispatch = tokens["mixed"]
+    for name in ("Альфа", "Бета"):
+        j.save_reference(dispatch, "organization", name, organization_id="north")
+    refs = {r["name"]: r["id"] for r in j.references(dispatch)}
+    other = j.save_employee(dispatch, organization_id="north", create=True, offline=True, display_name="Назначенный")
+    shared = dict(organization_id="north", employer_id=refs["Альфа"], hired_on="2026-10-01")
+    staff = ("northie", other)
+    periods = [j.save_employment(dispatch, employee=p, **shared) for p in staff]
+    shift = j.save(dispatch, dict(payload, organization_id="north", organization="Альфа",
+                                  employee=staff[0], assigned_employee=other))
+    j.transition(dispatch, shift["id"], shift["revision"], "approved")
+    link = f'смена №{shift["id"]} от 06.10.2026, путевой №001'
+    for employee, period in zip(staff, periods):
+        existing = dict(shared, employee=employee, period_id=period, revision=1)
+        for change in (dict(dismissed_on="2026-10-05"), dict(hired_on="2026-10-07"),
+                       dict(employer_id=refs["Бета"])):
+            with pytest.raises(ValueError, match=link):
+                j.save_employment(dispatch, **(existing | change))
+        with pytest.raises(ValueError, match=link):
+            j.save_employee(dispatch, offline=employee == other, username=employee, organization_id="north",
+                            display_name="Без изменений", hire_date="2026-10-07")
+        j.save_employment(dispatch, **existing, dismissed_on="2026-10-06")
+        j.save_employment(dispatch, employee=employee, **dict(shared, hired_on="2026-10-09"))
+        j.save_employment(dispatch, employee=employee, **dict(shared, employer_id=refs["Бета"]))
+    draft = j.save(dispatch, dict(payload, organization_id="north", organization="Бета", shift_number=2,
+                                   employee=staff[0], assigned_employee=other))
+    period = next(p for p in j.employment_periods(dispatch, "north", other) if p["employer_id"] == refs["Бета"])
+    j.save_employment(dispatch, organization_id="north", employee=other, employer_id=refs["Бета"],
+                      hired_on="2026-10-07", period_id=period["id"], revision=period["revision"])
+    with pytest.raises(ValueError, match="Назначенный: нет периода работы"):
+        j.transition(dispatch, draft["id"], draft["revision"], "approved")
+    with pytest.raises(ValueError, match=link):
+        j.save_reference(dispatch, "organization", "Другое", record_id=refs["Альфа"], revision=1, organization_id="north")
+
+
 def test_dated_employment_rosters_and_stale_shift_validation(company_journal, payload):
     journal, tokens = company_journal
     t = tokens["mixed"]
@@ -834,6 +871,9 @@ def test_upgrade_assigns_existing_shifts_and_archived_reference_to_default(compa
     journal, tokens = company_journal
     old = journal.save(tokens["root"], payload)
     with journal._connection() as conn:
+        # A pre-organization database did not yet have issuer-aware delivery guards.
+        for action in ("INSERT", "UPDATE"):
+            conn.execute(f"DROP TRIGGER guard_add_to_sent_{action}")
         conn.execute("ALTER TABLE shifts DROP COLUMN organization_id")
         conn.execute("DROP TABLE shift_references")
         conn.execute("""CREATE TABLE shift_references(id INTEGER PRIMARY KEY, kind TEXT NOT NULL,
@@ -841,6 +881,8 @@ def test_upgrade_assigns_existing_shifts_and_archived_reference_to_default(compa
                      revision INTEGER NOT NULL DEFAULT 1, UNIQUE(kind,name_key))""")
         conn.execute("INSERT INTO shift_references VALUES(31,'equipment','История','история',1,4)")
     reopened = WorkShiftJournal(journal.path, journal.auth)
+    with reopened._connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'guard_add_to_sent_%'").fetchone()[0] == 2
     assert reopened.get(tokens["root"], old["id"])["organization_id"] == "default"
     assert reopened.references(tokens["root"], archived=True) == [{
         "id": 31, "kind": "equipment", "name": "История", "name_key": "история",

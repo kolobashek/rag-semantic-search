@@ -192,7 +192,7 @@ def render_work_shifts(state: PageState) -> None:
         else:
             logger.exception("Work shift operation failed")
             message = "Не удалось выполнить операцию. Повторите позже."
-        ui.notify(message, type="negative")
+        ui.notify(message, type="negative", timeout=10000 if len(message)>100 else 5000, close_button=True)
 
     def filters():
         return dict(date_from=start.value or "", date_to=end.value or "", sort_by=tuple(sort_by), **column_values)
@@ -369,6 +369,8 @@ def render_work_shifts(state: PageState) -> None:
                         return
                     shift_id = selection["id"]
                 row = await call(journal.get, shift_id)
+                if row.get("register_locked"):
+                    raise ValueError(row["register_locked"])
                 events = await call(journal.history, shift_id)
                 if expected_revision is not None and row["revision"] != expected_revision:
                     raise ValueError("Смена уже изменилась. Откройте путевой лист заново.")

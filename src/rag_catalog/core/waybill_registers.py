@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from itertools import groupby
@@ -20,12 +20,42 @@ from .shift_operations import describe_work_lines, trips_in_lines
 from .shift_payroll import period
 from . import shift_time
 
+DELIVERY_LABELS = {"draft": "Не сдан", "sent": "Сдан", "correction": "Изменён, требуется пересдача"}
+LOCKED = "Реестр сдан заказчику. Сначала откройте его на исправление с указанием причины."
+
 
 def migrate(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS shift_waybill_registers (
         organization_id TEXT NOT NULL, month TEXT NOT NULL, partner TEXT NOT NULL,
         organization TEXT NOT NULL, revision INTEGER NOT NULL, rows_json TEXT NOT NULL,
         PRIMARY KEY (organization_id,month,partner))""")
+    if "delivery" not in {r[1] for r in conn.execute("PRAGMA table_info(shift_waybill_registers)")}:
+        conn.execute("""ALTER TABLE shift_waybill_registers ADD COLUMN delivery TEXT NOT NULL DEFAULT 'draft'
+                        CHECK(delivery IN ('draft','sent','correction'))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS shift_register_events (
+        id INTEGER PRIMARY KEY, organization_id TEXT NOT NULL, month TEXT NOT NULL, partner TEXT NOT NULL,
+        organization TEXT NOT NULL, revision INTEGER NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL,
+        actor_name TEXT NOT NULL, created_at TEXT NOT NULL, reason TEXT NOT NULL, rows_json TEXT NOT NULL,
+        UNIQUE(organization_id,month,partner,revision))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS shift_register_locks (
+        shift_id INTEGER PRIMARY KEY REFERENCES shifts(id), event_id INTEGER NOT NULL REFERENCES shift_register_events(id))""")
+    # Guard all writers, including restore, bulk operations and already-open forms.
+    for table, field, actions in (("shifts", "id", ("UPDATE", "DELETE")),
+                                  ("shift_waybill_documents", "shift_id", ("INSERT", "UPDATE", "DELETE"))):
+        for action in actions:
+            record = "NEW" if action == "INSERT" else "OLD"
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS guard_sent_{table}_{action} BEFORE {action} ON {table}
+                WHEN EXISTS (SELECT 1 FROM shift_register_locks WHERE shift_id={record}.{field})
+                BEGIN SELECT RAISE(ABORT, 'shift_register_locked'); END""")
+    customer_minutes = shift_time.CUSTOMER_MINUTES.replace("time_lines", "NEW.time_lines").replace(
+        "work_minutes", "NEW.work_minutes")
+    for action in ("UPDATE", "INSERT"):
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS guard_add_to_sent_{action} BEFORE {action} ON shifts
+            WHEN NEW.status='approved' AND NEW.deleted=0 AND NEW.entry_type='vehicle' AND NEW.partner<>''
+            AND EXISTS (SELECT 1 FROM shift_waybill_registers WHERE organization_id=NEW.organization_id
+                AND month=substr(NEW.work_date,1,7) AND partner=NEW.partner AND organization=NEW.organization AND delivery='sent')
+            AND (NEW.cargo_lines<>'[]' OR {customer_minutes}>0)
+            BEGIN SELECT RAISE(ABORT, 'shift_register_locked'); END""")
     # Original register precision is independent of the minute-based timesheet.
     conn.execute("""CREATE TABLE IF NOT EXISTS shift_register_sources (
         shift_id INTEGER PRIMARY KEY REFERENCES shifts(id), source_key TEXT NOT NULL,
@@ -190,6 +220,9 @@ class WaybillRegisters:
             conn.execute("BEGIN")
             result = {name: dict(ready=True, approved=0, pending=0)
                       for name in self._partners(conn, organization_id, month)}
+            for name, delivery in conn.execute("""SELECT partner,delivery FROM shift_waybill_registers
+                    WHERE organization_id=? AND month=? AND delivery<>'draft'""", (organization_id, month)):
+                result[name]["delivery"] = delivery
             for name, approved, pending in conn.execute(f"""
                     SELECT partner, sum(status='approved'), sum(status<>'approved')
                     FROM shifts WHERE {_VEHICLES} AND partner<>'' GROUP BY partner""",
@@ -239,17 +272,19 @@ class WaybillRegisters:
         _dates(month)
         if not isinstance(partner, str) or not partner.strip() or len(partner) > 200:
             raise ValueError("Выберите контрагента.")
-        saved = conn.execute("""SELECT organization, revision, rows_json FROM shift_waybill_registers
+        saved = conn.execute("""SELECT organization, revision, rows_json, delivery FROM shift_waybill_registers
             WHERE organization_id=? AND month=? AND partner=?""", (org, month, partner)).fetchone()
         if saved:
-            issuer, revision, raw = saved
+            issuer, revision, raw, delivery = saved
             rows = json.loads(raw)
         else:
             issuer, rows = _source(conn, org, month, partner)
             revision = 0
+            delivery = "draft"
             if not rows:
                 raise ValueError("У контрагента за этот месяц нет подтверждённых смен с техникой.")
-        return dict(organization_id=org, month=month, organization=issuer, partner=partner, revision=revision, rows=rows)
+        return dict(organization_id=org, month=month, organization=issuer, partner=partner,
+                    revision=revision, rows=rows, delivery=delivery)
 
     def open(self, token, organization_id, month, partner):
         self._authorize(token, organization_id)
@@ -258,6 +293,8 @@ class WaybillRegisters:
 
     @staticmethod
     def _write(conn, doc, rows):
+        if doc["delivery"] == "sent":
+            raise ValueError(LOCKED)
         revision = doc["revision"] + 1
         conn.execute("""INSERT INTO shift_waybill_registers(organization_id,month,partner,organization,revision,rows_json)
             VALUES(?,?,?,?,?,?) ON CONFLICT(organization_id,month,partner) DO UPDATE SET
@@ -266,13 +303,99 @@ class WaybillRegisters:
              json.dumps(rows, ensure_ascii=False, allow_nan=False)))
         return dict(doc, revision=revision, rows=rows)
 
+    @staticmethod
+    def _checked(conn, org, month, partner, revision):
+        doc = WaybillRegisters._read(conn, org, month, partner)
+        if type(revision) is not int or revision != doc["revision"]:
+            raise ValueError(_CONFLICT)
+        return doc
+
+    @staticmethod
+    def _reconciled(conn, doc):
+        issuer, source = _source(conn, doc["organization_id"], doc["month"], doc["partner"])
+        if not source or issuer.casefold() != doc["organization"].casefold():
+            raise ValueError("Нет подтверждённых смен этого исполнителя. Проверьте смены реестра.")
+        previous = {r["shift_id"]: r for r in doc["rows"]}
+        # Preserve manual edits on rows whose underlying customer data did not change.
+        return [previous[r["shift_id"]] if previous.get(r["shift_id"], {}).get("origin_revision") == r["origin_revision"]
+                else r for r in source]
+
+    def reconcile(self, token, org, month, partner, revision):
+        self._authorize(token, org)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            doc = self._checked(conn, org, month, partner, revision)
+            if doc["delivery"] == "sent":
+                raise ValueError(LOCKED)
+            return self._write(conn, doc, self._reconciled(conn, doc))
+
+    def change_delivery(self, token, org, month, partner, revision, action, reason=""):
+        self._authorize(token, org)
+        user = self.journal._user(token)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            doc = self._checked(conn, org, month, partner, revision)
+            if not revision:
+                raise ValueError("Сохраните реестр перед сдачей.")
+            if action == "sent" and doc["delivery"] != "sent":
+                pending = conn.execute(f"""SELECT id,work_date,waybill_number FROM shifts
+                    WHERE {_VEHICLES} AND partner=? AND organization=? AND status<>'approved'
+                    ORDER BY work_date,id LIMIT 1""",
+                    (org, *(day.isoformat() for day in _dates(month)), partner, doc["organization"])).fetchone()
+                if pending:
+                    from .work_shifts import _shift_link
+                    raise ValueError(f"Нельзя отметить сдачу: не подтверждена {_shift_link(pending)}. "
+                                     "Проверьте смену и сверьте реестр повторно.")
+                current = self._reconciled(conn, doc)
+                if {r["shift_id"]: r for r in current} != {r["shift_id"]: r for r in doc["rows"]}:
+                    raise ValueError("Путевые или состав смен изменились. Сверьте реестр со сменами перед сдачей.")
+                reason = ""
+            elif action == "correction" and doc["delivery"] == "sent":
+                if not isinstance(reason, str) or not 10 <= len(reason.strip()) <= 1000:
+                    raise ValueError("Укажите причину исправления от 10 до 1000 символов.")
+            else:
+                raise ValueError("Этот переход статуса реестра недоступен.")
+            event = conn.execute("""INSERT INTO shift_register_events(organization_id,month,partner,organization,
+                revision,action,actor,actor_name,created_at,reason,rows_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (org, month, partner, doc["organization"], revision + 1, action, user["username"],
+                 user.get("display_name") or user["username"], datetime.now(timezone.utc).isoformat(),
+                 reason.strip(), json.dumps(doc["rows"], ensure_ascii=False) if action == "sent" else "[]")).lastrowid
+            if action == "sent":
+                conn.executemany("INSERT INTO shift_register_locks(shift_id,event_id) VALUES(?,?)",
+                                 [(r["shift_id"], event) for r in doc["rows"]])
+            else:
+                conn.execute("""DELETE FROM shift_register_locks WHERE event_id IN
+                    (SELECT id FROM shift_register_events WHERE organization_id=? AND month=? AND partner=?)""",
+                    (org, month, partner))
+            conn.execute("""UPDATE shift_waybill_registers SET delivery=?,revision=revision+1
+                WHERE organization_id=? AND month=? AND partner=?""", (action, org, month, partner))
+            return dict(doc, revision=revision+1, delivery=action)
+
+    def history(self, token, org, month, partner):
+        self._authorize(token, org)
+        with self.journal._connection() as conn:
+            return [dict(r) for r in conn.execute("""SELECT revision,action,actor_name,created_at,reason
+                FROM shift_register_events WHERE organization_id=? AND month=? AND partner=? ORDER BY revision DESC""",
+                (org, month, partner))]
+
+    def delivered_xlsx(self, token, org, month, partner, revision):
+        self._authorize(token, org)
+        with self.journal._connection() as conn:
+            event = conn.execute("""SELECT organization,rows_json FROM shift_register_events
+                WHERE organization_id=? AND month=? AND partner=? AND revision=? AND action='sent'""",
+                (org, month, partner, revision)).fetchone()
+        if not event:
+            raise ValueError("Сданная версия не найдена.")
+        return _workbook([dict(organization=event[0], month=month, partner=partner,
+                               rows=json.loads(event[1]))], monthly=False)
+
     def save(self, token, organization_id, month, partner, revision, rows):
         self._authorize(token, organization_id)
         with self.journal._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            doc = self._read(conn, organization_id, month, partner)
-            if type(revision) is not int or revision != doc["revision"]:
-                raise ValueError(_CONFLICT)
+            doc = self._checked(conn, organization_id, month, partner, revision)
+            if doc["delivery"] == "sent":
+                raise ValueError(LOCKED)
             if not isinstance(rows, list) or any(not isinstance(r, dict) or type(r.get("shift_id")) is not int for r in rows):
                 raise ValueError("Некорректные строки реестра.")
             if sorted(r["shift_id"] for r in rows) != sorted(r["shift_id"] for r in doc["rows"]):
@@ -302,9 +425,9 @@ class WaybillRegisters:
         self._authorize(token, organization_id)
         with self.journal._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            doc = self._read(conn, organization_id, month, partner)
-            if type(revision) is not int or revision != doc["revision"]:
-                raise ValueError(_CONFLICT)
+            doc = self._checked(conn, organization_id, month, partner, revision)
+            if doc["delivery"] == "sent":
+                raise ValueError(LOCKED)
             issuer, source = _source(conn, organization_id, month, partner)
             if source and issuer.casefold() != doc["organization"].casefold():
                 raise ValueError("Организация новых смен отличается от исполнителя сохранённого реестра.")
@@ -326,18 +449,18 @@ class WaybillRegisters:
         documents = {}
         with self.journal._connection() as conn:
             conn.execute("BEGIN")
-            for partner, issuer, revision, raw in conn.execute("""
-                    SELECT partner, organization, revision, rows_json FROM shift_waybill_registers
+            for partner, issuer, revision, raw, delivery in conn.execute("""
+                    SELECT partner, organization, revision, rows_json, delivery FROM shift_waybill_registers
                     WHERE organization_id=? AND month=?""", (organization_id, month)):
                 documents[partner, issuer.casefold()] = dict(organization_id=organization_id, month=month,
-                    organization=issuer, partner=partner, revision=revision, rows=json.loads(raw))
+                    organization=issuer, partner=partner, revision=revision, rows=json.loads(raw), delivery=delivery)
             # A saved statement freezes only its own issuer, even for a shared customer.
             snapshots = set(documents)
             for partner, issuer, row in _source_rows(conn, organization_id, month, snapshots=snapshots):
                 key = (partner, issuer.casefold())
                 if key not in documents:
                     documents[key] = dict(organization_id=organization_id, month=month, organization=issuer,
-                                          partner=partner, revision=0, rows=[])
+                                          partner=partner, revision=0, rows=[], delivery="draft")
                 documents[key]["rows"].append(row)
         return sorted(documents.values(), key=lambda d: (d["organization"].casefold(), d["partner"].casefold(),
                                                          d["partner"]))

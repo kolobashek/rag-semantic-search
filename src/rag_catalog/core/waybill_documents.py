@@ -16,7 +16,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from . import waybill_forms as forms
 from . import waybill_templates as templates
 from .shift_operations import describe_work_lines
-from .work_shifts import _manager
+from .work_shifts import WorkShiftJournal, _manager
 
 WAYBILL_SHIFT_FIELDS = {
     "work_date": "Дата", "shift_number": "Номер смены", "organization": "Организация",
@@ -169,7 +169,10 @@ def _document_state(conn, shift, template_id):
     snapshot.update(hours=f"{shift['work_minutes'] / 60:.4f}".rstrip("0").rstrip("."),
                     breaks=f"{shift['break_minutes'] / 60:.4f}".rstrip("0").rstrip("."))
     values = {key: str(snapshot.get(key, manual.get(key, defaults.get(key, "")))) for key in fields}
-    return dict(values=values, revision=record["revision"] if record else 0, shift_revision=shift["revision"])
+    result = dict(values=values, revision=record["revision"] if record else 0, shift_revision=shift["revision"])
+    if message := WorkShiftJournal.register_lock(conn, shift):
+        result["register_locked"] = message
+    return result
 
 
 def _check_revision(expected, actual):
@@ -182,6 +185,8 @@ def _manual_fields(conn, org, template_id, state, values):
     if not isinstance(values, dict) or values.keys() - editable:
         raise ValueError("Общие реквизиты изменяются в карточке смены")
     manual = {key: values.get(key, state["values"][key]) for key in editable}
+    if state.get("register_locked") and any(v != state["values"][k] for k, v in manual.items()):
+        raise ValueError(state["register_locked"])
     if any(not isinstance(v, str) or len(v) > 2000 or ILLEGAL_CHARACTERS_RE.search(v)
            or re.search(r"[\ud800-\udfff\ufffe\uffff]", v) for v in manual.values()):
         raise ValueError("Проверьте текст полей бланка (до 2000 символов)")
@@ -498,6 +503,8 @@ class WaybillDocuments:
             changed = any(v != state["values"][k] for k, v in manual.items())
             if revision and not changed:
                 return state
+            if state.get("register_locked"):
+                raise ValueError(state["register_locked"])
             now = datetime.now(timezone.utc).isoformat()
             defaults = _suggestions(shift)
             overrides = {k: v for k, v in manual.items() if v != defaults.get(k, "")}
