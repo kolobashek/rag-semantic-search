@@ -76,6 +76,25 @@ def test_source_newer_preserves_history(setup):
     assert bridge.run(apply=True)['counts']['verified'] == 1
 
 
+def test_bridge_indexed_subtree_matches_escaped_like_and_preserves_ascii_case_rules(setup):
+    service, bridge, source, _ = setup
+    for folder in ('А_1%', 'А_1%0', 'Аб1в', 'А_1% ещё'):
+        child = source / folder / 'внутри'
+        child.mkdir(parents=True)
+        (child / 'file.txt').write_bytes(b'data')
+    service.bootstrap_from_catalog(str(source), import_files=True)
+    rows, folders = bridge.cloud_rows('А_1%')
+    assert set(rows) == {'внутри/file.txt'}
+    assert set(folders) == {'внутри'}
+    assert rows['внутри/file.txt']['path'] == 'А_1%/внутри/file.txt'
+    assert set(bridge.cloud_rows('sHARED')[0]) == {'report.txt'}
+    with service.registry._connect() as db:
+        for table in ('cloud_files', 'cloud_folders'):
+            plan = db.execute(f'EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE path >= ? AND path < ?',
+                              ('А_1%/', 'А_1%0')).fetchall()
+            assert 'SEARCH' in plan[0][3]
+
+
 def test_unchanged_poll_does_not_rewrite_state_but_detects_one_edit(setup):
     service, bridge, _, file = setup
     (file.parent / 'child').mkdir()

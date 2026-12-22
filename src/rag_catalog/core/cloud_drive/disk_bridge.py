@@ -186,7 +186,14 @@ class DiskBridge:
 
     def cloud_rows(self, path, source_folders=()):
         with self.registry._connect() as db:
-            if path:
+            if path and not any(ch.isascii() and ch.isalpha() for ch in path):
+                # The path index is BINARY, but SQLite LIKE folds ASCII letters.
+                # With no such letters, the range up to the successor of '/' is
+                # exactly the escaped subtree, including literal '%' and '_'.
+                bounds = (path + '/', path + '0')
+                rows = db.execute("SELECT * FROM cloud_files WHERE path >= ? AND path < ?", bounds).fetchall()
+                folders = db.execute("SELECT * FROM cloud_folders WHERE path >= ? AND path < ?", bounds).fetchall()
+            elif path:
                 rows = db.execute("SELECT * FROM cloud_files WHERE path LIKE ? ESCAPE '\\'",
                                   (self.registry._like_subtree(path),)).fetchall()
                 folders = db.execute("SELECT * FROM cloud_folders WHERE path LIKE ? ESCAPE '\\'",
