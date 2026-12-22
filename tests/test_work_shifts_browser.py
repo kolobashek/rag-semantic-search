@@ -455,6 +455,64 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     expect(row).to_contain_text("Бета: 01.03.2026 – 16.03.2026")
 
 
+def test_dispatcher_checks_missing_driver_and_repairs_cards_in_place(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    org = "permits"
+    assert auth.create_employee_organization(admin_username=root, organization_id=org, name="Журнал допуска")["ok"]
+    assert auth.admin_create_user(username="permit-manager", password=password, roles=["dispatcher"],
+                                  organization_id=org, must_change_password=False)
+    token = auth.create_session(username="permit-manager")
+    j = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    today = date.today().isoformat()
+    j.save_reference(token, "organization", "База", organization_id=org)
+    j.save_reference(token, "equipment", "Бульдозер", organization_id=org, equipment_category="dozer")
+    employer = next(r["id"] for r in j.references(token) if r["name"] == "База")
+    person = j.save_employee(token, organization_id=org, offline=True, create=True, display_name="Сменщик Иван",
+                             categories=["dozer"], employer_id=employer, hire_date="2000-01-01")
+    saved = j.save(token, dict(organization_id=org, organization="База", work_date=today, shift_number=2,
+                               workplace="Разрез", equipment="Бульдозер", employee=person, hours=11))
+    j.set_categories(token, org, person, ["dozer"], licences={
+        "tractor": dict(marks=["E"], since="2001-01-01", until="2010-01-01")})
+    sign_in(page, url, "permit-manager", password)
+    form = page.get_by_role("dialog").first
+    page.get_by_role("row").filter(has_text="Бульдозер").get_by_role("checkbox").click()
+    page.get_by_role("button", name="Изменить смену", exact=True).click()
+    actual = form.get_by_label("Сотрудник", exact=True)
+    expect(actual).to_have_value("")
+    form.get_by_label("Номер путевого листа", exact=True).fill("613")
+    actual.fill("Сменщ")
+    popup = page.locator(".q-menu:visible")
+    popup.get_by_role("button", name="Проверить допуск").click()
+    review = page.get_by_role("dialog").filter(has_text="Проверка допуска").last
+    expect(review.get_by_text("УТМ в карточке до 01.01.2010.")).to_be_visible()
+    expect(review.get_by_text("Не заполнено: вид удостоверения, категория прав.")).to_be_visible()
+    review.get_by_role("button", name="Карточка техники").click()
+    card = page.get_by_role("dialog").last
+    for label, choice in (("Требуемое удостоверение", "Удостоверение тракториста-машиниста"),
+                          ("Требуемая категория прав", "E")):
+        card.get_by_label(label, exact=True).click()
+        page.get_by_role("option", name=choice, exact=True).click()
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(review.get_by_text("На дату смены нет допуска:", exact=False)).to_be_visible()
+    review.get_by_role("button", name="Карточка сотрудника").click()
+    card.get_by_text("Удостоверение тракториста-машиниста", exact=True).click()
+    card.get_by_label("Действительно до", exact=True).last.fill("2090-01-01")
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(review.get_by_text("По выбранным условиям ограничений нет.")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(form.get_by_label("Номер путевого листа", exact=True)).to_have_value("613")
+    actual.click()
+    page.get_by_role("option", name="Сменщик Иван (без входа)").click()
+    form.get_by_role("button", name="Сохранить", exact=True).click()
+    form.wait_for(state="hidden")
+    row = j.get(token, saved["id"])
+    assert (row["employee"], row["waybill_number"], row["work_minutes"]) == (person, "613", 660)
+
+
 def test_driver_and_machine_filter_each_other(office,pages):
     _,url,auth,password=office
     page,_=pages

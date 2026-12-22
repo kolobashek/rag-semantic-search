@@ -38,6 +38,21 @@ def shift(journal, *, day="2026-11-03", approved=True, partner="Заказчик
 ARGS = ("dispatcher", "north", "2026-11", "Заказчик")
 
 
+def test_customer_register_labels_assignment_and_keeps_actual_worker_in_shift(app):
+    j, registers = app
+    assigned = j.save_employee("dispatcher", organization_id="north", offline=True, create=True, display_name="Назначенный")
+    row = j.save("dispatcher", dict(organization_id="north", organization="Север", work_date="2026-11-03",
+                 equipment="Машина", workplace="Участок", partner=ARGS[-1], hours=11, shift_number=1,
+                 employee="driver", assigned_employee=assigned))
+    assert registers.review(*ARGS)[0]["employee_name"] == "Назначенный"
+    j.transition("dispatcher", row["id"], row["revision"], "approved")
+    assert j.get("dispatcher", row["id"])["employee_name"] == "Driver"
+    assert registers.open(*ARGS)["rows"][0]["employee_name"] == "Назначенный"
+    sheet = load_workbook(BytesIO(registers.xlsx(*ARGS))).active
+    cells = {c.value for r in sheet for c in r}
+    assert {"Назначенный", "Водитель по назначению"} <= cells and "Driver" not in cells
+
+
 def test_original_decimal_hours_are_only_used_for_the_matching_customer_row(app):
     journal, regs = app
     sid = shift(journal, hours=650 / 60)

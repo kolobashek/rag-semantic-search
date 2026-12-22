@@ -544,6 +544,64 @@ class WorkShiftJournal:
                     doc.update(series=r["series"] or "", number=r["number"] or "")
             return docs
 
+    def assignment_review(self, token, *, organization_id, organization, work_date, query,
+                          equipment="", category=""):
+        """Explain exclusions without adding people to the selectable roster."""
+        org = organization_id
+        if org not in self.organizations(token, manage=True):
+            raise PermissionError("Проверка доступна диспетчеру организации")
+        day = _day(work_date)
+        if not organization:
+            raise ValueError("Выберите организацию путевого листа")
+        needle = query.strip().casefold().replace("ё", "е")
+        matches = []
+        if len(needle) >= 2:
+            matches = [p for p in self.employees(token) if org in p["organization_ids"]
+                       and needle in p["display_name"].casefold().replace("ё", "е")]
+        result = dict(people=[], more=len(matches) > 5, machine_issue="")
+        with self._connection() as conn:
+            roster = self._eligible_staff(conn, org, organization, day)
+            ref = conn.execute("""SELECT equipment_category,licence_kind,licence_mark FROM shift_references
+                WHERE organization_id=? AND kind='equipment' AND name_key=? AND archived=0""",
+                (org, equipment.casefold())).fetchone() if equipment else None
+            if equipment and not ref:
+                result["machine_issue"] = "Техники нет в действующем справочнике."
+            elif ref and not all(ref):
+                missing = [title for value, title in zip(ref, ("категория техники", "вид удостоверения", "категория прав"))
+                           if not value]
+                result["machine_issue"] = "Не заполнено: " + ", ".join(missing) + "."
+            for person in matches[:5]:
+                key = person["username"]
+                reasons, notes = [], []
+                if person["status"] != "active":
+                    reasons.append("Сотрудник в архиве или учётная запись неактивна.")
+                if roster is not None and key not in roster:
+                    employers = sorted({p["employer"] for p in person["employment_periods"]
+                                        if p["organization_id"] == org and p["hired_on"] <= day
+                                        and (not p["dismissed_on"] or day <= p["dismissed_on"])})
+                    reasons.append(f"Нет периода работы в «{organization}» на дату смены."
+                                   + (" В карточке: " + ", ".join(employers) + "." if employers else ""))
+                categories = {r[0] for r in conn.execute("""SELECT category FROM shift_staff_categories
+                    WHERE organization_id=? AND employee=?""", (org, key))}
+                if category and category not in categories:
+                    reasons.append("Не подходит фильтр «Категория сотрудника».")
+                if ref and ref[0] and ref[0] not in categories:
+                    reasons.append(f"Нет допуска к технике «{ops.CATEGORIES.get(ref[0], ref[0])}».")
+                if equipment:
+                    docs = list(conn.execute("""SELECT kind,mark,since,until_day FROM shift_staff_licences
+                        WHERE org=? AND employee=?""", (org, key)))
+                    if ref and ref[1] and ref[2]:
+                        doc = next((d for d in docs if d[0] == ref[1] and d[1] == ref[2]), None)
+                        if not doc or not doc[2] <= day <= doc[3]:
+                            reasons.append(f"На дату смены нет допуска: {ops.LICENCES[ref[1]]}, категория {ref[2]}.")
+                    for kind, title in (("tractor", "УТМ"), ("road", "Водительское удостоверение")):
+                        until = max((d[3] for d in docs if d[0] == kind), default="")
+                        if until and until < day and (not ref or not ref[1] or ref[1] == kind):
+                            notes.append(f"{title} в карточке до {date.fromisoformat(until):%d.%m.%Y}.")
+                result["people"].append(dict(employee=key, name=person["display_name"], editable=person["editable"],
+                                             reasons=reasons, notes=notes))
+        return result
+
     def set_categories(self, token, organization_id, employee, categories, *, licences=None):
         if organization_id not in self.organizations(token,manage=True):
             raise PermissionError("Допуски указывает диспетчер организации")
@@ -630,15 +688,20 @@ class WorkShiftJournal:
 
     def _prepare_assignment(self, conn, user, values, old, *, strict):
         org, employee = values["organization_id"], values["employee"]
-        if values["entry_type"] == "vehicle" and any(
-            values[k] != old.get(k) for k in ("employee", "equipment", "work_date")
-        ):
-            self._check_assignment(conn, org, employee, values["equipment_key"], values["work_date"], strict)
         assigned = values["assigned_employee"]
-        if any(values[k] != old.get(k) for k in ("organization", "work_date", "employee", "assigned_employee")):
+        # A correction to a waybill number is not a new assignment of a legacy driver.
+        changed = any(values[k] != old.get(k) for k in (
+            "organization", "work_date", "employee", "assigned_employee", "entry_type", "equipment", "assigned_equipment"
+        ))
+        if changed:
             eligible = self._eligible_staff(conn, org, values["organization"], values["work_date"])
             if eligible is not None and (employee not in eligible or (assigned and assigned not in eligible)):
                 raise ValueError("Сотрудник не оформлен в выбранной организации на дату смены")
+        if changed and values["entry_type"] == "vehicle":
+            self._check_assignment(conn, org, employee, values["equipment_key"], values["work_date"], strict)
+            if assigned:
+                self._check_assignment(conn, org, assigned, (values["assigned_equipment"] or values["equipment"]).casefold(),
+                                       values["work_date"], strict)
         if assigned == old.get("assigned_employee"):
             values["assigned_employee_name"] = old["assigned_employee_name"]
         else:

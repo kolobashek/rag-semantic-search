@@ -91,7 +91,8 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
     from .waybill_documents import equipment_parts, register_details
 
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
-            workplace, employee_name, shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
+            workplace, COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
+            shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
             cargo_lines, partner
             FROM shifts WHERE {_ELIGIBLE} AND partner<>'' AND (? IS NULL OR partner=?)
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
@@ -199,7 +200,8 @@ class WaybillRegisters:
         with self.journal._connection() as conn:
             result = []
             for record in conn.execute(f"""
-                SELECT id, revision, work_date, shift_number, waybill_number, equipment, employee_name,
+                SELECT id, revision, work_date, shift_number, waybill_number, equipment,
+                       COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
                        work_minutes, time_lines, status, organization, cargo_lines
                 FROM shifts WHERE {_VEHICLES} AND partner=?
                 ORDER BY work_date, shift_number, id""",
@@ -356,7 +358,7 @@ class WaybillRegisters:
 _LAYOUT = [
     ("work_date", "Дата п/л", 13), ("waybill_number", "№ п/л", 12), ("shift_number", "Смена", 8),
     ("equipment", "Марка техники", 24), ("registration_number", "Госномер", 14),
-    ("employee_name", "Водитель", 22), ("workplace", "Объект", 22), ("work", "Выполненная работа", 30),
+    ("employee_name", "Водитель по назначению", 27), ("workplace", "Объект", 22), ("work", "Выполненная работа", 30),
     ("hours", "Отработано, ч", 13), ("duty_hours", "Техдежурство, ч", 14),
     ("tonnes", "Груз, т", 13), ("tonne_rate", "Тариф за тонну с НДС, руб.", 16),
     ("trips", "Рейсы", 9), ("fuel_used", "Расход топлива, л", 13), ("fuel_filled", "Заправка, л", 13),

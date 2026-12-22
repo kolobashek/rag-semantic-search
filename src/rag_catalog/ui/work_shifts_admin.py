@@ -242,6 +242,102 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
     return result
 
 
+async def _employee_card(journal, call, scope, row):
+    categories = row["categories"]
+    if len(row["organization_ids"]) > 1:
+        categories = (await call(journal.qualifications, scope)).get(row["username"], [])
+    return dict(row, organization_ids=[scope], hire_date=row["hire_dates"].get(scope, ""),
+                categories=categories, licences=await call(journal.staff_licences, scope, row["username"]),
+                employment_periods=await call(journal.employment_periods, scope, row["username"]))
+
+
+async def show_assignment_review(journal, call, scope, org_name, report, on_saved, *, company, day,
+                                 equipment, category, query):
+    """Keep the editor underneath open; the review never assigns a person."""
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("Проверка допуска").classes("text-lg font-semibold")
+            ui.button(icon="close", on_click=dialog.close).props("flat round dense").tooltip("Закрыть")
+        ui.label(f"{company} · {day}").classes("text-sm")
+        with ui.row().classes("w-full items-center flex-nowrap"):
+            name = ui.input("Фамилия сотрудника", value=query).classes("grow min-w-0")
+            search = ui.button(icon="search").props('flat round aria-label="Проверить фамилию"').tooltip("Проверить")
+        results = ui.column().classes("w-full gap-2")
+
+        async def edit(kind, key):
+            try:
+                refs = await call(journal.references)
+                if kind == "employee":
+                    person = next(p for p in await call(journal.employees)
+                                  if p["username"] == key and scope in p["organization_ids"] and p["editable"])
+                    row = await _employee_card(journal, call, scope, person)
+                else:
+                    row = next(r for r in refs if r["kind"] == "equipment" and r["organization_id"] == scope
+                               and r["name"] == equipment)
+
+                async def saved(org, value):
+                    nonlocal equipment
+                    if kind == "equipment":
+                        equipment = value
+                    await on_saved(kind, value)
+                    if dialog.value:
+                        await review()
+
+                with dialog:
+                    open_directory_editor(journal, call, {scope: org_name}, kind, saved, report,
+                                          references=refs, row=row)
+            except StopIteration:
+                report(ValueError("Карточка недоступна. Обновите справочник."))
+            except Exception as exc:
+                report(exc)
+
+        async def review():
+            search.disable()
+            try:
+                text = name.value.strip()
+                data = await call(journal.assignment_review, organization_id=scope, organization=company,
+                                  work_date=day, equipment=equipment, category=category, query=text)
+                if not dialog.value:
+                    return
+                results.clear()
+                with results:
+                    if equipment:
+                        ui.label(equipment).classes("font-medium break-words")
+                        if data["machine_issue"]:
+                            ui.label(data["machine_issue"]).classes("text-negative")
+                        ui.button("Карточка техники", icon="edit", on_click=lambda: edit("equipment", None)).props("flat no-caps")
+                    if len(text) < 2:
+                        ui.label("Введите не менее двух букв фамилии.").classes("text-sm")
+                    elif not data["people"]:
+                        ui.label("Совпадений в этом журнале нет.")
+                    for person in data["people"]:
+                        ui.separator()
+                        ui.label(person["name"]).classes("font-semibold break-words")
+                        for reason in person["reasons"]:
+                            ui.label(reason).classes("text-negative")
+                        for note in person["notes"]:
+                            ui.label(note).classes("text-sm")
+                        if not person["reasons"] and not data["machine_issue"]:
+                            ui.label("По выбранным условиям ограничений нет.").classes("text-positive")
+                        if person["editable"]:
+                            ui.button("Карточка сотрудника", icon="edit",
+                                      on_click=lambda key=person["employee"]: edit("employee", key)).props("flat no-caps")
+                        else:
+                            ui.label("Карточку с дополнительными ролями изменяет администратор.").classes("text-sm")
+                    if data["more"]:
+                        ui.label("Показаны первые пять совпадений. Уточните фамилию.").classes("text-sm")
+            except Exception as exc:
+                report(exc)
+            finally:
+                if not search.is_deleted:
+                    search.enable()
+
+        search.on_click(review)
+        name.on("keydown.enter", review)
+        dialog.open()
+        await review()
+
+
 def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
                           references=(), employer_id=None):
     row = row or {}
@@ -432,12 +528,7 @@ async def show_shift_administration(state, journal):
             scope = await employee_scope(row)
             if not scope:
                 return
-            if len(row["organization_ids"]) > 1:
-                categories = await call(journal.qualifications, scope)
-                row = dict(row, organization_ids=[scope], hire_date=row["hire_dates"].get(scope, ""),
-                           categories=categories.get(row["username"], []))
-            row = dict(row, licences=await call(journal.staff_licences, scope, row["username"]),
-                       employment_periods=await call(journal.employment_periods, scope, row["username"]))
+            row = await _employee_card(journal, call, scope, row)
         open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
                               report, row=row, references=refs.rows)
 

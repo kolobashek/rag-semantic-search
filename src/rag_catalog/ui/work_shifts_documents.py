@@ -550,7 +550,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
 
 REGISTER_FIELDS = {
     "work_date": "Дата", "waybill_number": "Путевой лист", "shift_number": "Смена",
-    "equipment": "Техника", "registration_number": "Госномер", "employee_name": "Сотрудник",
+    "equipment": "Техника", "registration_number": "Госномер", "employee_name": "Водитель по назначению",
     "hours": "Отработано, ч", "workplace": "Объект", "work": "Описание работ",
     "duty_hours": "Техдежурство, ч", "trips": "Рейсы", "fuel_used": "Расход топлива, л",
     "fuel_filled": "Заправка, л", "rate_with_vat": "Договорный тариф за час с НДС, ₽",
@@ -817,7 +817,7 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
         summary = ui.label("Загрузка смен…").props("role=status")
         columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
             ("actions", "Действия"), ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
-            ("waybill_number", "№ п/л"), ("equipment", "Техника"), ("employee_name", "Сотрудник"),
+            ("waybill_number", "№ п/л"), ("equipment", "Техника"), ("employee_name", "Водитель по назначению"),
             ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
         table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
             "flat bordered wrap-cells")

@@ -659,6 +659,45 @@ def test_legacy_offline_staff_gets_blank_hire_date(company_journal):
     assert person["hire_date"] == ""
 
 
+def test_assignment_review_is_scoped_and_never_waives_restrictions(company_journal, payload):
+    j, tokens = company_journal
+    t, org = tokens["mixed"], "north"
+    for name in ("База", "Другой работодатель"):
+        j.save_reference(t, "organization", name, organization_id=org)
+    j.save_reference(t, "equipment", "Бульдозер", organization_id=org, equipment_category="dozer")
+    refs = {r["name"]: r for r in j.references(t)}
+    for person, company in (("northie", "Другой работодатель"), ("mixed", "База")):
+        j.save_employment(t, organization_id=org, employee=person, employer_id=refs[company]["id"], hired_on="2020-01-01")
+        j.set_categories(t, org, person, ["dozer"], licences={
+            "tractor": dict(marks=["E"], since="2020-01-01", until="2026-07-01" if person == "northie" else "2030-07-01")})
+    scope = dict(organization_id=org, organization="База", equipment="Бульдозер", work_date="2026-11-11")
+    check = j.assignment_review(t, **scope, query="NORTH")
+    result, = check["people"]
+    assert "категория прав" in check["machine_issue"]
+    assert "Другой работодатель" in result["reasons"][0] and "01.07.2026" in result["notes"][0]
+    assert not j.assignment_review(t, **scope, query="southie")["people"]
+    assert not j.assignment_review(t, **scope, query="")["people"]
+    with pytest.raises(PermissionError):
+        j.assignment_review(tokens["northie"], **scope, query="north")
+    with pytest.raises(PermissionError):
+        j.assignment_review(t, **dict(scope, organization_id="south"), query="south")
+    values = dict(payload, **scope, employee="mixed", assigned_employee="northie")
+    with pytest.raises(ValueError, match="не оформлен"):
+        j.save(t, values, require_equipment_category=True)
+    j.save_employment(t, organization_id=org, employee="northie", employer_id=refs["База"]["id"], hired_on="2026-11-11")
+    with pytest.raises(ValueError, match="справочнике"):
+        j.save(t, values, require_equipment_category=True)
+    machine = refs["Бульдозер"]
+    j.save_reference(t, "equipment", "Бульдозер", record_id=machine["id"], revision=machine["revision"],
+                     organization_id=org, equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    with pytest.raises(ValueError, match="удостоверения"):
+        j.save(t, values, require_equipment_category=True)
+    j.set_categories(t, org, "northie", ["dozer"], licences={
+        "tractor": dict(marks=["E"], since="2026-07-02", until="2030-01-01")})
+    assert not j.assignment_review(t, **scope, query="north")["people"][0]["reasons"]
+    assert j.save(t, values, require_equipment_category=True)["assigned_employee"] == "northie"
+
+
 def test_dated_employment_rosters_and_stale_shift_validation(company_journal, payload):
     journal, tokens = company_journal
     t = tokens["mixed"]
