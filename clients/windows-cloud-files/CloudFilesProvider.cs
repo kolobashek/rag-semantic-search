@@ -1125,8 +1125,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
 
     private void DeferLocalChange(string cloudPath, Exception exception)
     {
-        _pendingLocalChanges[cloudPath] = exception is AccessDeniedSyncException denied
-            ? denied.RetryAt : DateTimeOffset.UtcNow.AddSeconds(5);
+        if (exception is LocalVariantException)
+            _pendingLocalChanges.TryAdd(cloudPath, DateTimeOffset.UtcNow.AddMinutes(15));
+        else
+            _pendingLocalChanges[cloudPath] = exception is AccessDeniedSyncException denied
+                ? denied.RetryAt : DateTimeOffset.UtcNow.AddSeconds(5);
         _status.RecordFileError(cloudPath, exception);
     }
 
@@ -1418,6 +1421,11 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         }
     }
 
+    private sealed class LocalVariantException(string message) : IOException("download_integrity: " + message);
+    // This state survives a restart and prevents a subsequent edit from silently
+    // resolving a conflict by replacing the server version.
+    private const string VariantPending = "variant-pending:";
+
     private async Task SyncLocalFileAsync(string cloudPath, CancellationToken cancellationToken)
     {
         string localPath = CloudPath.LocalPath(_root, cloudPath);
@@ -1438,21 +1446,44 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             return;
         }
         string fingerprint = LocalFingerprint(localPath);
-        if (managed && placeholder && inSync)
+        string known = _state.LocalFingerprints.GetValueOrDefault(cloudPath, "");
+        bool pending = known.StartsWith(VariantPending, StringComparison.Ordinal);
+        if (managed && placeholder && inSync && !pending)
         {
             return;
         }
-        if (managed
-            && _state.LocalFingerprints.GetValueOrDefault(cloudPath, "")
-                .Equals(fingerprint, StringComparison.Ordinal))
+        if (managed && (pending || known.Equals(fingerprint, StringComparison.Ordinal)))
         {
             var reference = GetRemoteNode(cloudPath);
             // A previous POST may already be committed even if Windows refused its in-sync mark.
             if (reference is not null && await TryAdoptMatchingRemoteFileAsync(
                     cloudPath, localPath, reference, placeholder, cancellationToken))
                 return;
-            if (!placeholder)
-                throw new IOException("download_integrity: не удалось подтвердить локальную копию; оба файла сохранены.");
+            if (!placeholder || pending)
+            {
+                if (!pending)
+                {
+                    _state.LocalFingerprints[cloudPath] = VariantPending + fingerprint;
+                    _store.SaveState(_state);
+                }
+                if (placeholder || reference is null || reference.IsFolder || !ClientUpdater.IsValidSha256(reference.Checksum))
+                    throw new LocalVariantException("Нет данных для сравнения версий. Исходный файл не изменён.");
+                if (HasRemoteNode(PlaceholderRecovery.FolderName))
+                    throw new LocalVariantException("Папка восстановления занята. Исходный файл не изменён.");
+                (string Hash, DateTime Modified) copy;
+                try
+                {
+                    copy = await PlaceholderRecovery.SnapshotVariantAsync(_root, cloudPath, fingerprint, cancellationToken);
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && !IsSharingViolation(ex))
+                {
+                    throw new LocalVariantException($"Копия не подтверждена (0x{ex.HResult:X8}). Исходный файл не изменён.");
+                }
+                AppLog.Info($"Local variant: local={copy.Hash[..12]} modified_utc={copy.Modified:O} " +
+                    $"remote={reference.Checksum[..12]} path={cloudPath}");
+                throw new LocalVariantException($"Файлы различаются. Копия сохранена в {PlaceholderRecovery.FolderName}. " +
+                    "Чтобы отправить свой вариант отдельно, сохраните его под новым именем.");
+            }
         }
         CloudNode? remote = managed ? null : GetRemoteNode(cloudPath);
         if (remote is not null)
@@ -1774,7 +1805,21 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                     {
                         try
                         {
-                            try { CloudFilePinning.ReadPlaceholderState(localPath, out _); }
+                            try
+                            {
+                                bool isPlaceholder = CloudFilePinning.ReadPlaceholderState(localPath, out _);
+                                string known = _state.LocalFingerprints.GetValueOrDefault(node.Path, "");
+                                if (!_state.ManagedVersions.GetValueOrDefault(node.Path, "").Equals(signature, StringComparison.Ordinal)
+                                    && (known.StartsWith(VariantPending, StringComparison.Ordinal)
+                                        || (!isPlaceholder && known == LocalFingerprint(localPath))))
+                                {
+                                    // Size and mtime do not prove an ordinary file is disposable.
+                                    nextManaged.Add(node.Path);
+                                    nextVersions[node.Path] = _state.ManagedVersions.GetValueOrDefault(node.Path, "");
+                                    _pendingLocalChanges.TryAdd(node.Path, DateTimeOffset.UtcNow);
+                                    continue;
+                                }
+                            }
                             catch (IOException ex) when (PlaceholderRecovery.IsCorruptMetadata(ex.HResult))
                             {
                                 QuarantineCorruptPlaceholder(node.Path, localPath);

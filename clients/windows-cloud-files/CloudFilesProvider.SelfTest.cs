@@ -26,14 +26,43 @@ internal sealed partial class CloudFilesProvider
             provider._nodes[original.Path] = original;
             provider._state.ManagedPaths.Add(original.Path);
             provider._state.LocalFingerprints[original.Path] = LocalFingerprint(ordinary);
+            provider.ReconcileNamespace(CancellationToken.None);
+            CheckRemoval(File.Exists(ordinary) && provider._pendingLocalChanges.TryRemove(original.Path, out _),
+                "changed server version discarded an ordinary file before verification");
+            string variants = Path.Combine(root, PlaceholderRecovery.FolderName);
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    await provider.SyncLocalFileAsync(original.Path, CancellationToken.None);
+                    throw new InvalidOperationException("Corrupt ordinary file was marked in sync");
+                }
+                catch (LocalVariantException ex)
+                {
+                    CheckRemoval(ex.Message.Contains(PlaceholderRecovery.FolderName), "no verified local snapshot");
+                    provider.DeferLocalChange(original.Path, ex);
+                    CheckRemoval(provider._pendingLocalChanges[original.Path] > DateTimeOffset.UtcNow.AddMinutes(10),
+                        "rapid integrity retry loop");
+                }
+                CheckRemoval(store.LoadState().LocalFingerprints[original.Path].StartsWith(VariantPending),
+                    "unresolved conflict would be lost on restart");
+            }
+            string variant = Directory.GetFiles(variants, original.Path, SearchOption.AllDirectories).Single();
+            CheckRemoval(File.ReadAllBytes(variant).SequenceEqual(File.ReadAllBytes(ordinary)), "snapshot does not match");
+            CheckRemoval(handler.Requests == 0 && File.ReadAllBytes(ordinary).All(b => b == 0)
+                && !CloudFilePinning.IsPlaceholder(ordinary), "mismatch uploaded or local edits lost");
+            File.WriteAllText(ordinary, "further edit");
+            provider.ReconcileNamespace(CancellationToken.None);
             try
             {
                 await provider.SyncLocalFileAsync(original.Path, CancellationToken.None);
-                throw new InvalidOperationException("Corrupt ordinary file was marked in sync");
+                throw new InvalidOperationException("New edit overwrote unresolved cloud version");
             }
-            catch (IOException ex) when (ex.Message.Contains("download_integrity")) { }
-            CheckRemoval(handler.Requests == 0 && File.ReadAllBytes(ordinary).All(b => b == 0)
-                && !CloudFilePinning.IsPlaceholder(ordinary), "mismatch uploaded or local edits lost");
+            catch (LocalVariantException) { }
+            CheckRemoval(File.ReadAllText(ordinary) == "further edit" && File.ReadAllBytes(variant).Length == 3
+                && Directory.GetFiles(variants, original.Path, SearchOption.AllDirectories).Length == 2
+                && handler.Requests == 0, "edit not retained separately");
+            provider._pendingLocalChanges.TryRemove(original.Path, out _);
             provider._nodes.Remove(original.Path);
             provider._state.ManagedPaths.Remove(original.Path);
             provider._state.LocalFingerprints.Remove(original.Path);
