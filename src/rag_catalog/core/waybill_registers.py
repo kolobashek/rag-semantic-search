@@ -91,6 +91,7 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
     from .waybill_documents import equipment_parts, register_details
 
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
+            assigned_equipment, assigned_registration_number,
             workplace, COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
             shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
             cargo_lines, partner
@@ -103,9 +104,12 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
         trips = shift["trip_count"] or trips_in_lines(lines)
         worked = describe_work_lines(lines)
         details = register_details(conn, shift["id"])
-        model, fleet = equipment_parts(shift["equipment"], shift["registration_number"])
-        row = {key: shift[key] for key in ("work_date", "waybill_number", "registration_number",
-                                          "workplace", "employee_name", "shift_number")}
+        # The displayed machine and its plate belong to one snapshot. Do not reprice the shift.
+        machine = shift["assigned_equipment"] or shift["equipment"]
+        plate = shift["assigned_registration_number"] if shift["assigned_equipment"] else shift["registration_number"]
+        model, fleet = equipment_parts(machine, plate)
+        row = {key: shift[key] for key in ("work_date", "waybill_number", "workplace", "employee_name", "shift_number")}
+        row["registration_number"] = plate
         payable = {v["code"]: v for v in shift_time.lines(shift) if shift_time.billable(v)}
         cargo = json.loads(shift["cargo_lines"])
         if not payable and not cargo:
@@ -200,7 +204,8 @@ class WaybillRegisters:
         with self.journal._connection() as conn:
             result = []
             for record in conn.execute(f"""
-                SELECT id, revision, work_date, shift_number, waybill_number, equipment,
+                SELECT id, revision, work_date, shift_number, waybill_number,
+                       COALESCE(NULLIF(assigned_equipment,''), equipment) AS equipment,
                        COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
                        work_minutes, time_lines, status, organization, cargo_lines
                 FROM shifts WHERE {_VEHICLES} AND partner=?
@@ -357,7 +362,7 @@ class WaybillRegisters:
 
 _LAYOUT = [
     ("work_date", "Дата п/л", 13), ("waybill_number", "№ п/л", 12), ("shift_number", "Смена", 8),
-    ("equipment", "Марка техники", 24), ("registration_number", "Госномер", 14),
+    ("equipment", "Техника по назначению", 24), ("registration_number", "Госномер", 14),
     ("employee_name", "Водитель по назначению", 27), ("workplace", "Объект", 22), ("work", "Выполненная работа", 30),
     ("hours", "Отработано, ч", 13), ("duty_hours", "Техдежурство, ч", 14),
     ("tonnes", "Груз, т", 13), ("tonne_rate", "Тариф за тонну с НДС, руб.", 16),

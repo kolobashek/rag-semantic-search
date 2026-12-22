@@ -53,6 +53,27 @@ def test_customer_register_labels_assignment_and_keeps_actual_worker_in_shift(ap
     assert {"Назначенный", "Водитель по назначению"} <= cells and "Driver" not in cells
 
 
+@pytest.mark.parametrize("plate", ["A101", ""])
+def test_customer_vehicle_and_registration_are_one_snapshot(app, plate):
+    j, registers = app
+    dispatch, org = ARGS[:2]
+    machine = j.save_reference(dispatch, "equipment", "Фактическая", organization_id=org, registration_number="B202")
+    other = j.save_reference(dispatch, "equipment", "По назначению", organization_id=org,
+                             registration_number=plate, fleet_number="47")
+    row = j.save(dispatch, dict(organization_id=org, organization="Север", work_date="2026-11-03",
+                 equipment=machine, assigned_equipment=other, workplace="Участок", partner=ARGS[-1], hours=11,
+                 shift_number=1, employee="driver"))
+    assert registers.review(*ARGS)[0]["equipment"] == other
+    j.transition(dispatch, row["id"], row["revision"], "approved")
+    assert j.get(dispatch, row["id"])["equipment"] == machine
+    item, = registers.open(*ARGS)["rows"]
+    assert (item["equipment"], item["registration_number"], item["hours"]) == ("По назначению · борт 47", plate, 11)
+    sheet = load_workbook(BytesIO(registers.xlsx(*ARGS))).active
+    cells = {c.value for r in sheet for c in r}
+    assert "По назначению · борт 47" in cells and "B202" not in cells
+    assert not plate or plate in cells
+
+
 def test_original_decimal_hours_are_only_used_for_the_matching_customer_row(app):
     journal, regs = app
     sid = shift(journal, hours=650 / 60)

@@ -24,7 +24,7 @@ from .shift_column_filters import active_filters, column_menu, journal_choices, 
 from .shift_trash_view import show_shift_trash
 from .shift_payroll_view import open_payroll
 from .state import PageState, _get_auth_db, _log_app_event, _username
-from .work_shifts_admin import (edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
+from .work_shifts_admin import (directory_card, edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
                                 show_assignment_review,
                                 show_month_sheet, show_shift_administration, show_shift_history)
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
@@ -395,7 +395,7 @@ def render_work_shifts(state: PageState) -> None:
                 org = ui.select(organizations, label="Организация журнала", value=initial_org).classes("w-full")
                 org.set_enabled(new and len(organizations) > 1)
                 org.set_visibility(len(organizations) > 1)
-                add_actions = {}
+                picker_actions = {}
                 people_options, permits = {}, {}
                 review_buttons, searches = [], {}
                 retained = {}
@@ -451,64 +451,125 @@ def render_work_shifts(state: PageState) -> None:
 
                 def review_action(key):
                     field = inputs[key]
-                    field.on("input-value", lambda e: searches.update({key: e.args or ""}))
                     with field.add_slot("no-option"):
                         review_buttons.append(ui.button("Проверить допуск", icon="person_search",
                             on_click=lambda: check_person(key)).props("flat no-caps").classes("w-full"))
 
                 def picker(key, label, action):
-                    field = ui.select({}, label=label, with_input=True,clearable=True).classes("w-full min-w-0")
+                    kind = key.removeprefix("assigned_")
+                    field = ui.select({}, label=label, with_input=True).classes("w-full min-w-0")
                     inputs[key] = field
 
-                    def create():
+                    def current():
+                        return field.value or (retained.get(key) if retained and same_assignment() else None)
+
+                    async def edit_card():
                         scope = org.value
                         if scope not in managed_orgs:
                             return
+                        selected = current()
                         field.run_method("hidePopup")
 
-                        async def added(saved_org, value):
+                        async def saved(saved_org, value):
                             if org.value != saved_org:
                                 return
-                            if key == "employee":
+                            if kind == "employee":
                                 people = await call(journal.users, organization_id=saved_org)
                                 if org.value == saved_org:
-                                    category.value = None
                                     users.update(people)
-                                    await refresh_people(select=value)
+                                    if not selected:
+                                        category.value = None
+                                    await refresh_people(select=value if key == "employee" else None)
+                                    if key == "assigned_employee" and value in field.options:
+                                        field.set_value(value)
                             else:
                                 refs = await call(journal.references)
                                 if org.value == saved_org:
                                     references[:] = refs
-                                    set_reference(key, value)
-                                    pair(key)
+                                    if key == "assigned_equipment":
+                                        set_reference("equipment", inputs["equipment"].value)
+                                        field.set_value(value if value in field.options else None)
+                                    else:
+                                        set_reference(key, value if any(r["name"] == value and r["kind"] == kind
+                                                      and r["organization_id"] == saved_org for r in refs) else None)
+                                    pair("equipment")
 
-                        with editor_card:
-                            open_directory_editor(journal, call, {scope: organizations[scope]}, key, added, error,
-                                                  references=references, employer_id=employer_id())
+                        try:
+                            refs = await call(journal.references) if selected else references
+                            record = await directory_card(journal, call, scope, kind, selected, refs) if selected else None
+                            if org.value != scope or selected != current() or dialog.is_deleted:
+                                return
+                            with editor_card:
+                                open_directory_editor(journal, call, {scope: organizations[scope]}, kind, saved, error,
+                                                      references=refs, row=record, employer_id=employer_id())
+                        except Exception as exc:
+                            error(exc)
 
-                    buttons = []
-                    if key == "employee":
+                    def clear():
+                        retained.pop(key, None)
+                        searches.pop(key, None)
+                        field.set_value(None)
+                        field.props["placeholder"] = ""
+                        update_actions()
+                        field.run_method("focus")
+
+                    def icon(symbol, title, handler):
+                        return ui.button(icon=symbol, on_click=handler).props(
+                            f'flat dense round aria-label="{title}"').on("click.stop", js_handler="() => {}").tooltip(title)
+
+                    if kind == "employee":
                         review_action(key)
                     with field.add_slot("append"):
-                        buttons.append(ui.button(icon="add", on_click=create).props(
-                            f'flat dense round aria-label="{action}"').on("click.stop", js_handler="() => {}").tooltip(action))
-                    for slot in (("after-options",) if key == "employee" else ("after-options", "no-option")):
-                        with field.add_slot(slot):
-                            buttons.append(ui.button(action, icon="add", on_click=create).props("flat no-caps").classes("w-full"))
-                    add_actions[key] = buttons
+                        add = icon("add", action, edit_card)
+                        reset = icon("close", f"Очистить: {label}", clear)
+                        show = icon("open_in_new", f"Открыть карточку: {label}", edit_card)
+
+                    def update_actions():
+                        chosen = bool(current())
+                        manage = org.value in managed_orgs
+                        available = kind == "employee" or any(
+                            r["organization_id"] == org.value and r["kind"] == kind and r["name"] == current()
+                            for r in references)
+                        if chosen:
+                            field.props("readonly hide-dropdown-icon")
+                        else:
+                            field.props(remove="readonly hide-dropdown-icon")
+                        add.set_visibility(manage and not chosen and not searches.get(key)
+                                           and (kind != "organization" or org.value == "default"))
+                        reset.set_visibility(chosen and field.enabled)
+                        show.set_visibility(chosen and manage and available)
+
+                    def typed(event):
+                        if not current():
+                            searches[key] = event.args or ""
+                            update_actions()
+
+                    def changed():
+                        searches.pop(key, None)
+                        update_actions()
+
+                    field.on("input-value", typed)
+                    field.on_value_change(changed)
+                    picker_actions[key] = update_actions
                     return field
 
                 inputs["work_date"] = ui.input("Дата", value=row.get("work_date", date.today().isoformat())).props("type=date")
                 picker("organization", "Организация в путевом листе", "Добавить организацию")
                 category = ui.select(CATEGORIES, label="Категория сотрудника", clearable=True).classes("w-full")
-                picker("employee", "Сотрудник", "Добавить сотрудника")
+                with ui.column().classes("w-full min-w-0 gap-1"):
+                    picker("employee", "Фактически отработал", "Добавить сотрудника").props("stack-label")
+                    other_person = ui.checkbox("Для заказчика другой водитель", value=bool(row.get("assigned_employee"))).props("dense")
+                    picker("assigned_employee", "Отражён для заказчика", "Добавить сотрудника для заказчика").props("stack-label")
+                with ui.column().classes("w-full min-w-0 gap-1") as vehicle_fields:
+                    picker("equipment", "Фактическая техника / госномер", "Добавить технику").props("stack-label")
+                    other_machine = ui.checkbox("Для заказчика другая техника", value=bool(row.get("assigned_equipment"))).props("dense")
+                    picker("assigned_equipment", "Техника для заказчика", "Добавить технику для заказчика").props("stack-label")
                 inputs["shift_number"] = ui.select({1: "1", 2: "2", 3: "3"}, label="Номер смены", value=row.get("shift_number", 1))
                 with ui.row().classes("w-full gap-1 items-center"):
                     periods_button = ui.button("Периоды работы", icon="date_range", on_click=employment).props("flat dense no-caps")
                     review_buttons.append(ui.button("Проверить допуск", icon="person_search",
                                                    on_click=check_person).props("flat dense no-caps"))
-                for key, label, action in (("equipment", "Техника / госномер", "Добавить технику"),
-                                           ("workplace", "Объект", "Добавить объект"), ("partner", "Контрагент", "Добавить контрагента")):
+                for key, label, action in (("workplace", "Объект", "Добавить объект"), ("partner", "Контрагент", "Добавить контрагента")):
                     picker(key, label, action)
                 inputs["waybill_number"] = ui.input("Номер путевого листа", value=row.get("waybill_number", "")).props("maxlength=200")
                 clock = {}
@@ -562,11 +623,6 @@ def render_work_shifts(state: PageState) -> None:
                 split = ui.label().classes("col-span-full text-sm whitespace-pre-line")
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
                     inputs[k] = ui.input(label, value=row.get(k,"")).props("type=time")
-            with ui.expansion("Замена по назначению", icon="swap_horiz",
-                              value=bool(row.get("assigned_equipment") or row.get("assigned_employee"))).classes("w-full") as substitution:
-                inputs["assigned_employee"] = ui.select({}, label="Первоначально назначен",with_input=True,clearable=True).classes("w-full")
-                review_action("assigned_employee")
-                inputs["assigned_equipment"] = ui.select([], label="Первоначально назначенная техника",with_input=True,clearable=True).classes("w-full")
             refresh_rates, work_lines = shift_work_editor(journal, call, org, inputs, row, error)
             warning = ui.label().classes("text-negative font-medium").props("role=status")
             warning.set_visibility(False)
@@ -614,9 +670,10 @@ def render_work_shifts(state: PageState) -> None:
                                 values[key] = previous
                     if not values["employee"]:
                         raise ValueError("Выберите фактического исполнителя")
-                    if (row.get("assigned_employee") and not values["assigned_employee"]
-                            and row["assigned_employee"] not in inputs["assigned_employee"].options):
-                        raise ValueError("Проверьте допуск назначенного водителя или выберите замену")
+                    if other_person.value and not values["assigned_employee"]:
+                        raise ValueError("Выберите второго сотрудника или снимите флажок замены")
+                    if other_machine.value and not values["assigned_equipment"]:
+                        raise ValueError("Выберите технику для заказчика или снимите флажок замены")
                     if org.value in managed_orgs:
                         values["cargo"] = read_cargo()
                     times = read_time()
@@ -646,26 +703,53 @@ def render_work_shifts(state: PageState) -> None:
                 if value:
                     options.add(value)
                 field.set_options(sorted(options), value=value)
-                field.set_enabled(bool(org.value) and (key != "organization" or org.value == "default" or len(options)>1))
+                field.set_enabled(bool(org.value) and (key != "organization" or org.value == "default"
+                                                       or len(options)>1 or employer_id() is not None))
                 if key == "equipment":
                     assigned = inputs["assigned_equipment"]
-                    current = assigned.value or row.get("assigned_equipment") or None
+                    current = (assigned.value or row.get("assigned_equipment") or None) if other_machine.value else None
                     assigned.set_options(sorted(options | ({current} if current else set())), value=current)
+
+            def show_replacements():
+                for toggle, key in ((other_person, "assigned_employee"), (other_machine, "assigned_equipment")):
+                    inputs[key].set_visibility(toggle.value)
+                    if not toggle.value:
+                        retained.pop(key, None)
+                        inputs[key].set_value(None)
 
             def set_entry_type():
                 vehicle = inputs["entry_type"].value == "vehicle"
+                manager = org.value in managed_orgs
+                other_person.set_text("Для заказчика другой водитель" if vehicle else "Назначен другой сотрудник")
+                other_person.set_visibility(manager)
+                other_machine.set_visibility(manager)
+                vehicle_fields.set_visibility(vehicle)
+                inputs["assigned_employee"].set_label("Отражён для заказчика" if vehicle else "Назначенный сотрудник")
                 repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
                 cargo_panel.set_visibility(vehicle and org.value in managed_orgs)
                 if not vehicle:
+                    other_machine.set_value(False)
                     for field in clock["repair"]:
                         field.value = 0
                     inputs["trip_count"].value = None
                 split_hours()
-                for key in ("equipment","assigned_equipment","waybill_number"):
+                for key in ("equipment","waybill_number"):
                     inputs[key].set_visibility(vehicle)
                     if not vehicle:
                         inputs[key].set_value("" if key=="waybill_number" else None)
+                show_replacements()
+
+            def driver_labels():
+                if pairing:
+                    return
+                actual, customer = inputs["employee"], inputs["assigned_employee"]
+                previous = retained if same_assignment() else {}
+                stored = row["employee_name"] if "employee" in previous else ""
+                actual.props["placeholder"] = stored
+                customer.props["placeholder"] = row["assigned_employee_name"] if "assigned_employee" in previous else ""
+                for update in picker_actions.values():
+                    update()
 
             def pair(prefer="employee"):
                 nonlocal pairing
@@ -709,13 +793,14 @@ def render_work_shifts(state: PageState) -> None:
                            "Нет сотрудников с подходящими допусками на дату смены." if which and not possible_people else
                            "Нет подходящей техники. Проверьте допуски сотрудника и требования в карточке техники." if who and not possible_eqs else "")
                     if same_assignment() and not who and "employee" in retained:
-                        msg = f"В смене остаётся: {row['employee_name']}. Проверьте допуск сотрудника."
+                        msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте допуск."
                     if same_assignment() and not assigned.value and "assigned_employee" in retained:
-                        msg += f" Назначен: {row['assigned_employee_name']}. Проверьте допуск."
+                        msg += f" {assigned.label}: {row['assigned_employee_name']}. Проверьте допуск."
                     no_match.set_text(msg)
                     no_match.set_visibility(bool(msg and (empty_roster or vehicle or historic)))
                 finally:
                     pairing = False
+                driver_labels()
 
             roster_version = 0
 
@@ -776,6 +861,9 @@ def render_work_shifts(state: PageState) -> None:
 
             for key in ("employee", "assigned_employee"):
                 inputs[key].on_value_change(lambda k=key: None if pairing else retained.pop(k, None))
+            inputs["assigned_employee"].on_value_change(driver_labels)
+            other_person.on_value_change(show_replacements)
+            other_machine.on_value_change(show_replacements)
             category.on_value_change(lambda:pair())
             inputs["employee"].on_value_change(lambda:pair("employee"))
             inputs["equipment"].on_value_change(lambda:pair("equipment"))
@@ -809,13 +897,9 @@ def render_work_shifts(state: PageState) -> None:
                     for code, kind in rules.items():
                         if code not in ("work", "repair"):
                             duration(code, kind["label"], kind.get("minutes", 0))
-                for kind, buttons in add_actions.items():
-                    for button in buttons:
-                        button.set_visibility(manager and (kind != "organization" or selected_org == "default"))
                 pairing=True
                 category.set_visibility(manager)
                 category.value = None
-                substitution.set_visibility(manager or bool(row.get("assigned_employee") or row.get("assigned_equipment")))
                 inputs["assigned_equipment"].value = None
                 inputs["assigned_equipment"].set_enabled(manager)
                 for key in ("organization", "equipment", "workplace", "partner"):
@@ -851,6 +935,9 @@ def render_work_shifts(state: PageState) -> None:
                     ui.label(f"№{row['id']} · {row['work_date']} · {row['employee_name']} · {row['equipment']} · "
                              f"путевой лист {row['waybill_number'] or '—'} · "
                              f"{row['workplace']} · {row['hours']} ч").classes("break-words")
+                    if row.get("assigned_employee_name") and row["entry_type"] == "vehicle":
+                        ui.label(f"Фактически отработал: {row['employee_name']} · "
+                                 f"Отражён для заказчика: {row['assigned_employee_name']}").classes("text-sm break-words")
                     if row.get("conflict"):
                         ui.label(f"Пересечения: {row['conflict']}").classes("text-negative")
                     if row.get("review_required"):
@@ -1014,12 +1101,13 @@ def render_work_shifts(state: PageState) -> None:
             ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
             with ui.column().classes("w-full gap-2 overflow-auto").style("max-height:50vh"):
                 with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 w-full gap-3"):
-                    for label, key in (("Сотрудник", "employee_name"), ("Номер смены", "shift_number"),
-                                       ("Техника", "equipment"), ("Госномер", "registration_number"),
+                    second = "Отражён для заказчика" if row["entry_type"] == "vehicle" else "Назначенный сотрудник"
+                    for label, key in (("Фактически отработал", "employee_name"), (second, "assigned_employee_name"),
+                                       ("Фактическая техника", "equipment"), ("Техника для заказчика", "assigned_equipment"),
+                                       ("Номер смены", "shift_number"), ("Госномер", "registration_number"),
                                        ("Организация", "organization"), ("Контрагент", "partner"),
                                        ("Объект", "workplace"), ("Путевой лист", "waybill_number"),
-                                       ("Назначенный сотрудник", "assigned_employee_name"),
-                                       ("Назначенная техника", "assigned_equipment"), ("Начало", "time_from"),
+                                       ("Начало", "time_from"),
                                        ("Окончание", "time_to"), ("Рейсы", "trips"), ("Другие виды", "extra_time")):
                         if row.get(key):
                             with ui.column().classes("min-w-0 gap-0"):

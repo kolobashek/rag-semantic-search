@@ -12,10 +12,10 @@ from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LI
 from .shift_comments import comment_button, show_comments
 from .state import _get_auth_db
 
-FIELD_LABELS = dict(employee="Логин", employee_name="Сотрудник", work_date="Дата", shift_number="Смена",
-                    assigned_employee="Назначенный сотрудник", assigned_employee_name="ФИО по назначению",
-                    assigned_equipment="Назначенная техника", registration_number="Фактический госномер",
-                    assigned_registration_number="Госномер по назначению", time_from="Начало", time_to="Окончание",
+FIELD_LABELS = dict(employee="Логин", employee_name="Фактически отработал", work_date="Дата", shift_number="Смена",
+                    assigned_employee="Назначенный сотрудник", assigned_employee_name="Отражён для заказчика",
+                    assigned_equipment="Техника для заказчика", registration_number="Фактический госномер",
+                    assigned_registration_number="Госномер для заказчика", time_from="Начало", time_to="Окончание",
                     work_lines="Выполненные работы", repair_minutes="Ремонт, мин", time_lines="Виды времени",
                     organization="Организация", equipment="Техника", workplace="Объект", partner="Контрагент",
                     waybill_number="Путевой лист", comment="Комментарий", work_minutes="Работа, мин",
@@ -251,6 +251,20 @@ async def _employee_card(journal, call, scope, row):
                 employment_periods=await call(journal.employment_periods, scope, row["username"]))
 
 
+async def directory_card(journal, call, scope, kind, value, refs):
+    if kind == "employee":
+        person = next((p for p in await call(journal.employees)
+                       if p["username"] == value and scope in p["organization_ids"]), None)
+        if person:
+            return await _employee_card(journal, call, scope, person) if person["editable"] else person
+    else:
+        record = next((r for r in refs if r["kind"] == kind and r["organization_id"] == scope
+                       and r["name"] == value), None)
+        if record:
+            return record
+    raise ValueError("Карточка недоступна. Обновите справочник.")
+
+
 async def show_assignment_review(journal, call, scope, org_name, report, on_saved, *, company, day,
                                  equipment, category, query):
     """Keep the editor underneath open; the review never assigns a person."""
@@ -267,13 +281,7 @@ async def show_assignment_review(journal, call, scope, org_name, report, on_save
         async def edit(kind, key):
             try:
                 refs = await call(journal.references)
-                if kind == "employee":
-                    person = next(p for p in await call(journal.employees)
-                                  if p["username"] == key and scope in p["organization_ids"] and p["editable"])
-                    row = await _employee_card(journal, call, scope, person)
-                else:
-                    row = next(r for r in refs if r["kind"] == "equipment" and r["organization_id"] == scope
-                               and r["name"] == equipment)
+                row = await directory_card(journal, call, scope, kind, key if kind == "employee" else equipment, refs)
 
                 async def saved(org, value):
                     nonlocal equipment
@@ -286,8 +294,6 @@ async def show_assignment_review(journal, call, scope, org_name, report, on_save
                 with dialog:
                     open_directory_editor(journal, call, {scope: org_name}, kind, saved, report,
                                           references=refs, row=row)
-            except StopIteration:
-                report(ValueError("Карточка недоступна. Обновите справочник."))
             except Exception as exc:
                 report(exc)
 
