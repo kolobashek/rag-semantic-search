@@ -222,8 +222,13 @@ def _audit_cloud_drive_api_event(
         correlation_id = _CORRELATION_ID.get()
         if correlation_id:
             event_details.setdefault("correlation_id", correlation_id)
-        cached_database(TelemetryDB, str(_telemetry_db_path(cfg))).log_app_event(
-            username=str(user.get("username") or ""),
+        telemetry = cached_database(TelemetryDB, str(_telemetry_db_path(cfg)))
+        username = str(user.get("username") or "")
+        if ok and action in {"changes", "sync_heartbeat"}:
+            telemetry.queue_sync_poll(username=username, action=action, details=event_details)
+            return
+        telemetry.log_app_event(
+            username=username,
             screen="api",
             feature="cloud_drive",
             action=action,

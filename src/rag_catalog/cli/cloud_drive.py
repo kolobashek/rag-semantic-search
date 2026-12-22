@@ -680,6 +680,31 @@ def _verified_base(cfg: dict, directory: Path) -> dict[str, tuple[Path, int, str
     return {}
 
 
+@contextmanager
+def _background_backup_io():
+    """Yield the shared Windows data disk to foreground sync and SQLite."""
+    if sys.platform != 'win32':
+        yield
+        return
+    import psutil
+    previous = None
+    try:
+        process = psutil.Process()
+        priority = process.ionice()
+        process.ionice(psutil.IOPRIO_VERYLOW)
+        previous = priority
+    except (psutil.Error, OSError, NotImplementedError):
+        print('provider-backup: background I/O priority unavailable', file=sys.stderr)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            try:
+                process.ionice(previous)
+            except (psutil.Error, OSError, NotImplementedError):
+                print('provider-backup: cannot restore I/O priority', file=sys.stderr)
+
+
 def _provider_cycle(cfg: dict, args: argparse.Namespace) -> int:
     from filelock import FileLock, Timeout
 
@@ -690,7 +715,7 @@ def _provider_cycle(cfg: dict, args: argparse.Namespace) -> int:
     if args.reserve_gib < 1:
         raise SystemExit('Резерв свободного места должен быть положительным.')
     try:
-        with FileLock(str(directory / '.provider-cycle.lock'), timeout=0):
+        with FileLock(str(directory / '.provider-cycle.lock'), timeout=0), _background_backup_io():
             stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
             snapshot = directory / f's3-provider-{stamp}'
             options = argparse.Namespace(output_dir=str(snapshot), snapshot=str(snapshot),

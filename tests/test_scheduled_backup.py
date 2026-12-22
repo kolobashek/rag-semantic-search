@@ -79,3 +79,18 @@ def test_busy_after_preflight_allows_evening_retry_after_daytime_copy(config, tm
     monkeypatch.setattr(daily.cloud_drive, '_provider_cycle', lambda *_: 0)
     assert daily.run(config, now.replace(minute=30)) == 0
     assert daily.run(config, now.replace(hour=21)) == 1
+
+
+@pytest.mark.skipif(daily.cloud_drive.sys.platform != 'win32', reason='Windows disk priority')
+def test_backup_yields_disk_and_restores_priority_after_failure(monkeypatch):
+    changes = []
+    def priority(value=None):
+        if value is None:
+            return daily.psutil.IOPRIO_NORMAL
+        changes.append(value)
+    monkeypatch.setattr(daily.psutil, 'Process', lambda: SimpleNamespace(ionice=priority))
+    with pytest.raises(RuntimeError):
+        with daily.cloud_drive._background_backup_io():
+            assert changes == [daily.psutil.IOPRIO_VERYLOW]
+            raise RuntimeError('interrupted')
+    assert changes == [daily.psutil.IOPRIO_VERYLOW, daily.psutil.IOPRIO_NORMAL]

@@ -21,6 +21,7 @@ from rag_catalog.core import nightly_index
 from rag_catalog.core.cloud_drive import CloudDriveService
 from rag_catalog.core.log_history import open_run_log
 from rag_catalog.core.process_status import process_is_alive
+from rag_catalog.core.sqlite_runtime import cached_database
 from rag_catalog.core.telemetry_db import TelemetryDB
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -839,7 +840,8 @@ def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = Fal
 
 
 def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) -> None:
-    tdb = TelemetryDB(str(_telemetry_db_path(live_cfg)))
+    # Read fresh schedules, but do not migrate the entire database on each tick.
+    tdb = cached_database(TelemetryDB, str(_telemetry_db_path(live_cfg)))
     if not hasattr(tdb, "list_index_schedules"):
         return
     schedules = tdb.list_index_schedules()

@@ -3,11 +3,13 @@ telemetry_db.py — SQLite-телеметрия для индексации и �
 """
 
 import json
+import logging
 import re
 import sqlite3
 import threading
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,6 +19,9 @@ from .process_status import process_is_alive
 from .sqlite_runtime import ClosingConnection, prepare_sqlite_connection
 
 SCHEMA_VERSION = 5
+_poll_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sync-poll-log")
+_MAX_PENDING_POLLS = 1024
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -167,6 +172,9 @@ class TelemetryDB:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._pending_polls = []
+        self._poll_draining = False
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -816,6 +824,36 @@ class TelemetryDB:
                 )
 
     # ── app events ────────────────────────────────────────────────────
+
+    def queue_sync_poll(self, *, username: str, action: str, details: dict) -> None:
+        """Only successful read polls may use this bounded, best-effort buffer."""
+        if action not in {"changes", "sync_heartbeat"}:
+            raise ValueError("Not a sync poll")
+        row = (_utc_now(), username.strip().lower(), action,
+               json.dumps(details, ensure_ascii=False, sort_keys=True))
+        with self._poll_lock:
+            if len(self._pending_polls) >= _MAX_PENDING_POLLS:
+                logger.warning("Sync poll telemetry full; skipped one successful poll")
+                return
+            self._pending_polls.append(row)
+            if not self._poll_draining:
+                _poll_writer.submit(self._drain_sync_polls)
+                self._poll_draining = True
+
+    def _drain_sync_polls(self) -> None:
+        while True:
+            with self._poll_lock:
+                if not self._pending_polls:
+                    self._poll_draining = False
+                    return
+                rows, self._pending_polls = self._pending_polls, []
+            try:
+                with self._lock, self._connect() as conn:
+                    conn.executemany(
+                        """INSERT INTO app_events (ts,username,screen,feature,action,ok,details_json)
+                           VALUES (?,?,'api','cloud_drive',?,1,?)""", rows)
+            except Exception as exc:
+                logger.warning("Sync poll telemetry unavailable: count=%d error=%s", len(rows), type(exc).__name__)
 
     def log_app_event(
         self,
