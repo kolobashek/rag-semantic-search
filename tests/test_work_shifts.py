@@ -757,6 +757,40 @@ def test_dated_employment_rosters_and_stale_shift_validation(company_journal, pa
     assert len(journal.employment_periods(t, "north", "northie")) == 3
 
 
+def test_batch_equipment_is_atomic_scoped_and_preserves_numbers(company_journal):
+    j, tokens = company_journal
+    t = tokens["mixed"]
+    for plate, mark in [("A1", "C"), ("B2", "D")]:
+        j.save_reference(t, "equipment", "Машина", organization_id="north", registration_number=plate,
+                         fleet_number=plate[-1], equipment_category="truck", licence_kind="road", licence_mark=mark)
+    j.save_reference(t, "partner", "Покупатель", organization_id="north")
+    j.save_reference(tokens["root"], "equipment", "Другая", organization_id="south")
+
+    def machines():
+        return [r for r in j.references(t) if r["kind"] == "equipment" and r["organization_id"] == "north"]
+
+    original = machines()
+    versions = [(r["id"], r["revision"]) for r in original]
+    patch = dict(equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    with pytest.raises(PermissionError):
+        j.batch_equipment(tokens["northie"], versions, patch)
+    with pytest.raises(ValueError):
+        j.batch_equipment(t, versions, {"name": "Переименовать"})
+    with pytest.raises(ValueError):
+        j.batch_equipment(t, versions, {"licence_mark": "AI"})
+    with pytest.raises(ValueError, match="уже изменена"):
+        j.batch_equipment(t, [versions[0], (versions[1][0], 99)], patch)
+    for other in (r for r in j.references(t) if r not in original):
+        with pytest.raises(PermissionError):
+            j.batch_equipment(t, [versions[0], (other["id"], other["revision"])], patch)
+    assert machines() == original
+    assert j.batch_equipment(t, versions, patch) == 2
+    assert machines() == [dict(r, **patch, revision=r["revision"]+1) for r in original]
+    current = machines()
+    assert j.batch_equipment(t, [(r["id"], r["revision"]) for r in current], {"licence_mark": "C"}) == 2
+    assert machines() == [dict(r, licence_mark="C", revision=r["revision"]+1) for r in current]
+
+
 def test_company_references_directory_and_driver_management(company_journal):
     journal, tokens = company_journal
     mixed = tokens["mixed"]

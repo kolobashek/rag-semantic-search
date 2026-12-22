@@ -478,6 +478,66 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
     editor.open()
 
 
+def _edit_equipment_group(journal, call, rows, refresh, report):
+    versions = [(r["id"], r["revision"]) for r in rows]
+    fields = {}
+
+    def changes():
+        return {key: choice.value for key, (enabled, choice) in fields.items() if enabled.value}
+
+    def update():
+        patch = changes()
+        submit.set_enabled(bool(patch) and all(patch.values()))
+
+    def field(key, label, options):
+        values = {r[key] for r in rows}
+        value = next(iter(values)) if len(values) == 1 else None
+        with ui.row().classes("items-center w-full flex-nowrap"):
+            enabled = ui.checkbox().props(f'aria-label="Изменить: {label}"').tooltip("Изменить поле")
+            choice = ui.select(options, value=value or None, label=label).props("stack-label").classes("grow min-w-0")
+            choice.props["placeholder"] = "Разные значения" if len(values) > 1 else "Не заполнено"
+            choice.bind_enabled_from(enabled, "value")
+            enabled.on_value_change(update)
+            choice.on_value_change(update)
+            fields[key] = enabled, choice
+        return choice
+
+    async def save():
+        submit.disable()
+        try:
+            count = await call(journal.batch_equipment, versions, changes())
+            dialog.close()
+            await refresh()
+            ui.notify(f"Изменено карточек: {count} из {len(rows)}", type="positive")
+        except Exception as exc:
+            report(exc)
+        finally:
+            update()
+
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
+        ui.label(f"Изменить технику · выбрано: {len(rows)}").classes("text-lg font-semibold")
+        with ui.column().classes("w-full gap-1 overflow-y-auto max-h-32"):
+            for record in rows:
+                ui.label(record["name"]).classes("text-sm break-words")
+        field("equipment_category", "Категория техники", VEHICLE_CATEGORIES)
+        kind = field("licence_kind", "Вид удостоверения", LICENCES)
+        all_marks = list(dict.fromkeys(mark for marks in MARKS.values() for mark in marks))
+        mark = field("licence_mark", "Категория прав", MARKS.get(kind.value, all_marks))
+
+        def filter_marks():
+            options = MARKS.get(kind.value, all_marks) if fields["licence_kind"][0].value else all_marks
+            mark.set_options(options, value=mark.value if mark.value in options else None)
+            update()
+
+        kind.on_value_change(filter_marks)
+        fields["licence_kind"][0].on_value_change(filter_marks)
+        with ui.row().classes("w-full justify-end"):
+            ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
+            submit = ui.button("Применить к выбранным", icon="save", on_click=save).props("no-caps")
+            submit.disable()
+    dialog.open()
+
+
 async def show_shift_administration(state, journal):
     if journal is None:
         return
@@ -487,6 +547,7 @@ async def show_shift_administration(state, journal):
         return await run.io_bound(method, state.auth_token, *args, **kwargs)
 
     organizations = await call(journal.organizations, manage=True)
+    all_refs = []
 
     def report(exc):
         ui.notify(str(exc) if isinstance(exc, (ValueError, PermissionError)) else "Не удалось выполнить операцию", type="negative")
@@ -494,6 +555,24 @@ async def show_shift_administration(state, journal):
     def reference_editor(row=None):
         open_directory_editor(journal, call, organizations, (row or {}).get("kind", "organization"),
                               lambda org, value: refresh_references(), report, row=row, choose_kind=True)
+
+    def selection_changed():
+        count = len(refs.selected)
+        comments.set_enabled(count == 1)
+        edit_refs.set_enabled(count > 0)
+        edit_refs.set_text(f"Изменить выбранные ({count})" if count > 1 else "Изменить")
+
+    def edit_selected():
+        selected = {r["id"] for r in refs.selected}
+        rows = [r for r in refs.rows if r["id"] in selected]
+        if len(rows) == 1:
+            reference_editor(rows[0])
+        elif not rows or len(rows) > 50 or any(r["kind"] != "equipment" or r["archived"] for r in rows):
+            report(ValueError("Для группового изменения выберите до 50 действующих единиц техники"))
+        elif len({r["organization_id"] for r in rows}) != 1:
+            report(ValueError("Выберите технику одного журнала"))
+        else:
+            _edit_equipment_group(journal, call, rows, refresh_references, report)
 
     async def employee_scope(row):
         if len(row["organization_ids"]) == 1:
@@ -536,7 +615,7 @@ async def show_shift_administration(state, journal):
                 return
             row = await _employee_card(journal, call, scope, row)
         open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
-                              report, row=row, references=refs.rows)
+                              report, row=row, references=all_refs)
 
     async def edit_categories():
         if not staff.selected:
@@ -579,13 +658,22 @@ async def show_shift_administration(state, journal):
         child.open()
         await load()
 
+    def filter_references():
+        text = (find_ref.value or "").strip().casefold().replace("ё", "е")
+        refs.rows = [r for r in all_refs if (not ref_kind.value or ref_kind.value == r["kind"])
+                     and text in r["name"].casefold().replace("ё", "е")]
+        refs.selected = []
+        selection_changed()
+        refs.update()
+
     async def refresh_references():
         try:
-            refs.rows = [dict(r, kind_label=REFERENCE_LABELS[r["kind"]], org_name=organizations.get(r["organization_id"], ""),
-                             state="Архив" if r["archived"] else "Активна")
-                         for r in await call(journal.references, archived=True)]
-            refs.selected = []
-            refs.update()
+            all_refs[:] = [dict(r, kind_label=REFERENCE_LABELS[r["kind"]], org_name=organizations.get(r["organization_id"], ""),
+                               category_label=VEHICLE_CATEGORIES.get(r["equipment_category"], ""),
+                               permit_label=" ".join(filter(None, ({"tractor": "УТМ", "road": "ВУ"}.get(r["licence_kind"]), r["licence_mark"]))),
+                               state="Архив" if r["archived"] else "Активна")
+                           for r in await call(journal.references, archived=True)]
+            filter_references()
         except Exception as exc:
             report(exc)
 
@@ -632,25 +720,43 @@ async def show_shift_administration(state, journal):
             report(exc)
 
     def columns(fields):
-        return [dict(name=key, field=key, label=label, align="left") for key, label in fields]
+        return [dict(name=key, field=key, label=label, align="left", sortable=True) for key, label in fields]
+
+    def double_click(table, key, open_card):
+        def open_row(event):
+            row = next((r for r in table.rows if r[key] == event.args), None)
+            if row:
+                return open_card(row)
+        table.on("rowDblclick", open_row, js_handler=f"""(event, row) => {{
+            if (!event.target.closest('button,.q-checkbox')) emit(row.{key})
+        }}""")
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-5xl").style("background: var(--rag-surface-strong)"):
-        ui.label("Управление сменами").classes("text-xl")
+        ui.label("Справочники смен").classes("text-xl")
         with ui.tabs().classes("w-full") as tabs:
-            references_tab = ui.tab("Справочники")
+            references_tab = ui.tab("Техника и организации")
             employees_tab = ui.tab("Сотрудники")
             history_tab = ui.tab("История всех путевых")
         with ui.tab_panels(tabs, value=references_tab).classes("w-full").style("max-height: 65vh; overflow-y: auto"):
             with ui.tab_panel(references_tab):
-                with ui.row():
-                    ui.button("Добавить запись", icon="add", on_click=lambda: reference_editor())
-                    ui.button(icon="forum", on_click=lambda: directory_comments()).props(
+                with ui.row().classes("w-full items-center gap-2"):
+                    ref_kind = ui.select({"": "Все справочники", **REFERENCE_LABELS}, value="",
+                                         label="Тип записи", on_change=filter_references).classes("w-48")
+                    find_ref = ui.input("Название или номер", on_change=filter_references).props("clearable debounce=150").classes("grow min-w-44")
+                    ui.button("Добавить запись", icon="add", on_click=lambda: reference_editor()).props("no-caps")
+                    edit_refs = ui.button("Изменить", icon="edit", on_click=edit_selected).props("outline no-caps")
+                    comments = ui.button(icon="forum", on_click=lambda: directory_comments()).props(
                         'flat aria-label="Комментарии к записи"').tooltip("Комментарии к записи")
-                    ui.button(icon="edit", on_click=lambda: reference_editor(refs.selected[0]) if refs.selected else None).props("flat").tooltip("Изменить или архивировать запись")
                     ui.button(icon="refresh", on_click=refresh_references).props("flat").tooltip("Обновить справочники")
-                refs = ui.table(columns=columns((("org_name", "Организация"), ("kind_label", "Справочник"), ("name", "Название"), ("state", "Статус"))),
-                                rows=[], row_key="id", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
+                scope_fields = (("org_name", "Журнал"),) if len(organizations)>1 else ()
+                refs = ui.table(columns=columns((*scope_fields, ("kind_label", "Справочник"), ("name", "Название"),
+                                               ("category_label", "Категория техники"), ("permit_label", "Права"), ("state", "Статус"))),
+                                rows=[], row_key="id", selection="multiple", on_select=selection_changed,
+                                pagination=15).classes("w-full").props("flat wrap-cells")
+                double_click(refs, "id", reference_editor)
+                selection_changed()
             with ui.tab_panel(employees_tab):
+                find_staff = ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props("clearable debounce=150").classes("w-full")
                 with ui.row():
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
                     ui.button(icon="forum", on_click=lambda: directory_comments(True)).props(
@@ -665,6 +771,7 @@ async def show_shift_administration(state, journal):
                                                    ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
                                                    ("state", "Статус"))),
                                  rows=[], row_key="username", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
+                double_click(staff, "username", employee_editor)
             with ui.tab_panel(history_tab):
                 ui.button(icon="refresh", on_click=lambda: refresh_history()).props("flat").tooltip("Обновить историю")
                 events = ui.column().classes("w-full")

@@ -62,7 +62,7 @@ def test_employee_and_equipment_card_comments(office, pages):
     journal.add_comment(token, "north", "employee", offline, "Проверка стажа")
     sign_in(page, url, ADMIN, password)
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("row").filter(has_text="Машина 27").get_by_role("checkbox").click()
     desk.get_by_role("button", name="Комментарии к записи").click()

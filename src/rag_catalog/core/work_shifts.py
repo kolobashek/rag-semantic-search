@@ -1209,6 +1209,43 @@ class WorkShiftJournal:
             except sqlite3.IntegrityError:
                 raise ValueError("Такой тариф уже задан на эту дату") from None
 
+    def batch_equipment(self, token: str, selections: list[tuple[int, int]], changes: dict) -> int:
+        """Only change the selected requirements. Never rename machines or rewrite historic shifts."""
+        scopes = self.organizations(token, manage=True)
+        if not scopes:
+            raise PermissionError("Технику изменяет диспетчер организации")
+        try:
+            versions = _shift_versions(selections)
+        except ValueError:
+            raise ValueError("Выберите от 1 до 50 разных единиц техники с актуальными версиями") from None
+        fields = {"equipment_category", "licence_kind", "licence_mark"}
+        if (not isinstance(changes, dict) or not changes or changes.keys() - fields
+                or not all(isinstance(v, str) and v for v in changes.values())):
+            raise ValueError("Выберите и заполните поля требований к технике")
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("""SELECT * FROM shift_references WHERE kind='equipment' AND archived=0
+                AND id IN (SELECT value FROM json_each(?))""", (json.dumps(list(versions)),)).fetchall()
+            if len(rows) != len(versions) or any(row["organization_id"] not in scopes for row in rows):
+                raise PermissionError("Выберите только доступную действующую технику")
+            if len({row["organization_id"] for row in rows}) != 1:
+                raise ValueError("Выберите технику одного журнала")
+            count = 0
+            for row in rows:
+                if versions[row["id"]] != row["revision"]:
+                    raise ValueError(f'Карточка «{row["name"]}» уже изменена. Обновите список. Ничего не сохранено.')
+                updated = {**row, **changes}
+                category, kind, mark = (updated[k] for k in ("equipment_category", "licence_kind", "licence_mark"))
+                if category not in ops.VEHICLE_CATEGORIES:
+                    raise ValueError(f'Укажите категорию техники для «{row["name"]}»')
+                if (kind or mark) and mark not in ops.MARKS.get(kind, ()):
+                    raise ValueError(f'Проверьте вид удостоверения и категорию прав для «{row["name"]}»')
+                if any(row[key] != value for key, value in changes.items()):
+                    conn.execute("""UPDATE shift_references SET equipment_category=?,licence_kind=?,licence_mark=?,
+                        revision=revision+1 WHERE id=?""", (category, kind, mark, row["id"]))
+                    count += 1
+            return count
+
     def save_reference(self, token: str, kind: str, name: str, *, record_id: int | None = None,
                        revision: int | None = None, archived: bool = False, organization_id: str = "default",
                        registration_number: str = "", fleet_number: str = "", equipment_category: str = "",

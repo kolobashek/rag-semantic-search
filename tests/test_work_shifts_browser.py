@@ -96,7 +96,7 @@ def test_hire_date_editor_targets_selected_organization(office, pages):
     journal.set_categories(token, "default", driver, ["truck"], licences=TRUCK_DOC)
     sign_in(page, url, root, password)
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
     row = desk.get_by_role("row").filter(has_text="Водитель филиалов")
@@ -121,7 +121,7 @@ def test_offline_hire_date_in_directory(office, pages):
     page, _ = pages
     sign_in(page, url, ADMIN, password)
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
     desk.get_by_role("button", name="Добавить сотрудника").click()
@@ -154,7 +154,7 @@ def test_directory_employer_follows_journal_and_requires_hire_date(office, pages
         journal.save_reference(token, "organization", name, organization_id=key)
     sign_in(page, url, root, password)
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
     desk.get_by_role("button", name="Добавить сотрудника").click()
@@ -244,7 +244,7 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     form.wait_for(state="hidden")
     expect(page.get_by_role("row").filter(has_text="INLINE-19").get_by_role("cell", name="7", exact=True)).to_be_visible()
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     person = form.get_by_role("row").filter(has_text="Тестовый машинист")
     person.get_by_role("checkbox").click()
@@ -382,7 +382,7 @@ def test_personal_payroll_access_for_dispatcher(office, pages):
     for page, username in [(allowed_page, "payroll-dispatch"), (denied_page, "other-dispatch")]:
         sign_in(page, url, username, password)
         page.get_by_text("Фильтры и действия", exact=True).click()
-        page.get_by_role("button", name="Управление", exact=True).wait_for()
+        page.get_by_role("button", name="Справочники", exact=True).wait_for()
     allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
     allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
     assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
@@ -454,7 +454,7 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     expect(child).to_have_count(0)
     form.get_by_role("button", name="Отмена", exact=True).click()
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     row = form.get_by_role("row").filter(has_text="Новый сотрудник Беты")
     expect(row).to_contain_text("Бета: с 01.03.2026")
@@ -554,6 +554,44 @@ def test_dispatcher_checks_missing_driver_and_repairs_cards_in_place(office, pag
     form.get_by_role("button", name="Сохранить", exact=True).click()
     form.wait_for(state="hidden")
     assert j.get(token, saved["id"])["assigned_equipment"] == ""
+
+
+def test_directory_shortcut_double_click_and_equipment_batch(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    j = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for plate in ("К91", "К92", "К93"):
+        j.save_reference(token, "equipment", "Машина группы", organization_id="north",
+                         registration_number=plate, **TRUCK)
+    j.save_employee(token, organization_id="north", create=True, offline=True, display_name="Сотрудник группы")
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Справочники", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_label("Название или номер").fill("Машина группы")
+    rows = desk.get_by_role("row").filter(has_text="Машина группы")
+    expect(rows).to_have_count(3)
+    rows.first.get_by_text("Машина группы", exact=False).dblclick()
+    card = page.get_by_role("dialog").last
+    expect(card.get_by_label("Госномер", exact=True)).to_have_value("К91")
+    card.get_by_role("button", name="Отмена", exact=True).click()
+    for idx in (0, 1):
+        rows.nth(idx).get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Изменить выбранные (2)").click()
+    apply = card.get_by_role("button", name="Применить к выбранным")
+    expect(apply).to_be_disabled()
+    card.get_by_role("checkbox").last.click()
+    card.get_by_label("Категория прав", exact=True).click()
+    page.get_by_role("option", name="D", exact=True).click()
+    apply.click()
+    expect(rows.filter(has_text="ВУ D")).to_have_count(2)
+    expect(rows.filter(has_text="ВУ C")).to_have_count(1)
+    desk.get_by_role("tab", name="Сотрудники").click()
+    desk.get_by_label("Поиск по ФИО").fill("Сотрудник группы")
+    desk.get_by_text("Сотрудник группы", exact=True).dblclick()
+    expect(card.get_by_label("ФИО", exact=True)).to_have_value("Сотрудник группы")
 
 
 def test_driver_and_machine_filter_each_other(office,pages):

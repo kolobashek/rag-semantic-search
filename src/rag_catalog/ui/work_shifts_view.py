@@ -1200,6 +1200,9 @@ def render_work_shifts(state: PageState) -> None:
                 "flat no-caps data-rag-local")
             clear_filters.set_visibility(False)
             if admin:
+                manage_button = ui.button("Справочники", icon="menu_book",
+                                          on_click=lambda: show_shift_administration(state, journal)).props("flat no-caps")
+                manage_button.disable()
                 trash_button = ui.button("Корзина", icon="delete_outline",
                     on_click=lambda: show_shift_trash(journal, call, managed_orgs, refresh, error)).props("flat no-caps")
                 trash_button.disable()
@@ -1216,11 +1219,8 @@ def render_work_shifts(state: PageState) -> None:
                                                  on_click=lambda: show_waybill_registers(
                                                      journal, call, managed_orgs, error, edit, refresh, (start.value or "")[:7])).props("flat no-caps")
                     registers_button.disable()
-                    manage_button = ui.button("Управление", icon="manage_accounts",
-                                              on_click=lambda: show_shift_administration(state, journal)).props("flat no-caps")
                     sheet_button = ui.button("Табель", icon="calendar_month",
                                              on_click=lambda: show_month_sheet(journal, call, error)).props("flat no-caps")
-                    manage_button.disable()
                     sheet_button.disable()
                 if financial:
                     payroll_button = ui.button("Расчёт за месяц", icon="payments",

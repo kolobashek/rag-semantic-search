@@ -14,7 +14,7 @@ def directory(office, page):
     _, url, _, password = office
     sign_in(page, url, ADMIN, password)
     page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Управление", exact=True).click()
+    page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
     return desk
