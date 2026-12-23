@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, List
 
 from fastapi import File, Header, HTTPException, Request, Response, UploadFile
-from itsdangerous import BadData, URLSafeTimedSerializer
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from itsdangerous import BadData, URLSafeTimedSerializer
 from nicegui import app
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -36,8 +36,8 @@ from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION as _CLOUD_FI
 from rag_catalog.core.client_diagnostics import MAX_LOG_BYTES, ClientDiagnosticsDB
 from rag_catalog.core.client_logs import MAX_EVENTS_PER_BATCH, ingest_client_events
 from rag_catalog.core.cloud_drive import CloudDriveService
-from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 from rag_catalog.core.cloud_drive.operations import cloud_drive_backup_freshness, cloud_drive_operations_health
+from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 from rag_catalog.core.rag_core import RAGSearcher, load_config
 from rag_catalog.core.sqlite_runtime import cached_database
 from rag_catalog.core.telemetry_db import TelemetryDB
@@ -47,7 +47,13 @@ from rag_catalog.integrations.max_webhook import register_max_webhook
 from . import helpers as _helpers
 from .account_activation import register_activation_routes
 from .cloud_download import storage_download_response
-from .helpers import _cd_registry_acl_allows, _cd_registry_acl_filter, _cd_visible_trash, _cloud_drive_max_upload_bytes, _resolve_catalog_file
+from .helpers import (
+    _cd_registry_acl_allows,
+    _cd_registry_acl_filter,
+    _cd_visible_trash,
+    _cloud_drive_max_upload_bytes,
+    _resolve_catalog_file,
+)
 from .loop_health import register_loop_watchdog
 from .state import _users_db_path
 from .system import _read_cloud_bootstrap_status, _recover_cloud_drive_jobs, _safe_int, _telemetry_db_path
@@ -968,29 +974,37 @@ def api_search(
     effective_file_type = str(parsed_query.get("file_type_filter") or file_type or "") or None
     username = str(user.get("username") or "")
 
-    searcher = _get_api_searcher(cfg)
     started = time.perf_counter()
     try:
-        raw_results = _api_run_search(
-            searcher,
-            query=semantic_query,
-            query_original=query,
-            limit=clean_limit,
-            file_type=effective_file_type,
-            content_only=bool(content_only),
-            title_only=bool(title_only),
-            username=username,
-            result_filter=_helpers._cd_acl_result_filter(cfg, user),
+        metadata = _helpers._search_distributions(
+            cfg, user, parsed_query, limit=clean_limit, file_type=effective_file_type,
+            content_only=content_only,
         )
+        if _helpers._distribution_scope(parsed_query):
+            raw_results = results = metadata
+        else:
+            raw_results = _api_run_search(
+                _get_api_searcher(cfg),
+                query=semantic_query,
+                query_original=query,
+                limit=clean_limit,
+                file_type=effective_file_type,
+                content_only=bool(content_only),
+                title_only=bool(title_only),
+                username=username,
+                result_filter=_helpers._cd_acl_result_filter(cfg, user),
+            )
+            allowed = _helpers._filter_cloud_drive_search_results(cfg, user, raw_results)
+            if metadata:
+                raw_results = [*raw_results, *metadata]
+                allowed = _helpers._merge_search_results(allowed, metadata, limit=len(raw_results))
+            results = _helpers._apply_query_operators(allowed, parsed_query)[:clean_limit]
     except HTTPException:
         raise
     except Exception as exc:
         logging.getLogger(__name__).exception("api_search failed for %r", query)
         _audit_cloud_drive_api_event(cfg, user, "api_search", ok=False, details={"query": query, "error": str(exc)})
         raise HTTPException(status_code=500, detail=f"Ошибка поиска: {exc}") from exc
-    # ACL: the API must never return documents the user cannot open in the web UI.
-    allowed = _helpers._filter_cloud_drive_search_results(cfg, user, raw_results)
-    results = _helpers._apply_query_operators(allowed, parsed_query)[:clean_limit]
     duration_ms = int((time.perf_counter() - started) * 1000)
     diagnostics = _api_search_diagnostics(
         raw_results, results, parsed_query=parsed_query, duration_ms=duration_ms
@@ -1426,7 +1440,7 @@ def api_cloud_drive_share_link_create(
             cfg, user, "share_link_create", ok=False, details={"path": path, "error": str(exc)}
         )
         raise HTTPException(status_code=400, detail=str(exc))
-    base = str(request.base_url).rstrip("/")
+    base = _helpers._distribution_public_origin(cfg, path) or str(request.base_url).rstrip("/")
     link["url"] = f"{base}{link.get('url_path')}"
     _audit_cloud_drive_api_event(
         cfg,

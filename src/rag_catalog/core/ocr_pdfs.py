@@ -38,6 +38,7 @@ from ._platform_compat import apply_windows_platform_workarounds
 apply_windows_platform_workarounds()
 
 from . import pdf_reader
+from .distributions import is_distribution_path, is_distribution_source
 from .embedding_collections import resolve_embedding_collection_name
 from .index_state_db import IndexStateDB
 from .log_history import install_env_log_handler
@@ -699,6 +700,10 @@ def main() -> int:
             scroll_retries=max(1, int(args.scroll_retries or 1)),
         )
 
+    # Legacy state, pending batches and Qdrant can all predate the Cloud-only root.
+    # Filter before estimating batches, which opens the source PDFs and images.
+    catalog = cfg.get("catalog_path") or ""
+    scanned = [path for path in scanned if not is_distribution_source(path, catalog) and not is_distribution_path(path)]
     if not scanned:
         logger.info("Файлы, требующие OCR, не найдены.")
         telemetry.finish_ocr_run(

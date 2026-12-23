@@ -48,7 +48,6 @@ from .auth_session import (
 from .css import INTERACTION_JS_PATH, USAGE_JS_PATH, _install_css, _install_interaction_javascript
 from .employee_access import open_employee_desk, open_telegram_account
 from .file_job_badges import FileJobBadges
-from .login_stats import login_stats as public_login_stats
 from .helpers import (
     FILE_PREVIEW_EXTENSIONS,
     INLINE_IMAGE_EXTENSIONS,
@@ -66,6 +65,7 @@ from .helpers import (
     _count_exact_name_matches,
     _dedupe_queries,
     _directory_children,
+    _distribution_scope,
     _ensure_searcher,
     _file_icon_svg,
     _filter_cd_name_matches,
@@ -90,11 +90,13 @@ from .helpers import (
     _run_authorized_catalog_search,
     _run_authorized_quick_name_search,
     _save_ui_settings,
+    _search_distributions,
     _search_suggestions,
     _telegram_deeplink,
     _viewer_file_url,
     _warm_searcher_cache,
 )
+from .login_stats import login_stats as public_login_stats
 from .max_auth import open_max_account, render_max_login_button
 from .state import (
     PageState,
@@ -968,6 +970,27 @@ def _build_page(
         _client_diag("search_run_start")
         _persist_search_recovery(state, "run_start")
         render_results_loading()
+        if _distribution_scope(parsed_query):
+            try:
+                results = await run.io_bound(
+                    _search_distributions, state.cfg, state.current_user, parsed_query,
+                    limit=state.limit, file_type=effective_file_type, content_only=state.content_only,
+                )
+                if state.search_request_id != request_id:
+                    return
+                state.results = results
+                state.search_stats_hint = (
+                    "В «Дистрибутивах» доступен только поиск по имени файла и пути."
+                    if state.content_only else f"По имени файла и пути найдено: {len(results)}"
+                )
+            except Exception:
+                if state.search_request_id != request_id:
+                    return
+                state.search_error = "Не удалось выполнить поиск по реестру файлов."
+            _log_app_event(state, "search", "run_metadata", ok=not state.search_error, details=_search_diag())
+            _persist_search_recovery(state, "metadata_results")
+            render_safely()
+            return
         searcher = state.searcher
         connect_timed_out = False
         if searcher is None or not searcher.connected:
@@ -1034,6 +1057,8 @@ def _build_page(
                 query=semantic_q,
                 limit=state.limit,
                 file_type=effective_file_type,
+                parsed_query=parsed_query,
+                content_only=state.content_only,
                 timeout=_ui_quick_search_timeout_seconds(state.cfg),
             )
             if quick_results is _IO_TIMEOUT:
@@ -3408,7 +3433,7 @@ def _build_page(
             },
         )
         usage_enabled = state.cfg.get("usage_analytics_enabled", True) is not False
-        ui.run_javascript(f"window.ragUsage?.ready({json.dumps(current_screen)}, {json.dumps(usage_enabled)})")
+        page_root.client.run_javascript(f"window.ragUsage?.ready({json.dumps(current_screen)}, {json.dumps(usage_enabled)})")
 
     # ── Preview drawer (живёт вне content, не сбрасывается при render()) ──
     preview_drawer = ui.element("div").classes("rag-preview-drawer closed")

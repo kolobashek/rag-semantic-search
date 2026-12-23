@@ -889,7 +889,8 @@ def test_service_move_queues_cleanup_before_reindexing_new_path(tmp_path: Path, 
         reindexed_paths.append(file_row.path)
         return True, 1
 
-    def _fake_cleanup(*, index_config, payload_match):  # noqa: ANN001
+    def _fake_cleanup(*, index_config, payload_match, wait):  # noqa: ANN001
+        assert not wait
         cleanup_matches.append(payload_match)
         return 1
 

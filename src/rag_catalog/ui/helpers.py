@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
 from rag_catalog.core.cloud_drive import CloudDriveService
+from rag_catalog.core.distributions import is_distribution_path, is_distribution_source
 from rag_catalog.core.document_facts import facts_for_result, matches_query, parse_fact_query
 from rag_catalog.core.exact_tokens import numeric_query_has_trusted_context
 from rag_catalog.core.index_state_db import IndexStateDB
@@ -1518,6 +1519,7 @@ def _filter_cloud_drive_search_results(
     results: List[Dict[str, Any]],
     *,
     service: CloudDriveService | None = None,
+    registry_metadata: bool = False,
 ) -> List[Dict[str, Any]]:
     if not results:
         return results
@@ -1545,7 +1547,19 @@ def _filter_cloud_drive_search_results(
     is_admin = str(effective_user.get("role") or "").strip().lower() == "admin"
     resolved: List[tuple[Dict[str, Any], str, str]] = []
     for item in results:
+        if registry_metadata:
+            # The caller just fetched these IDs and paths from live registry rows.
+            # Resolve their permissions in one batch, without reopening SQLite per file.
+            resolved.append((item, item["cloud_path"], item["cloud_file_id"]))
+            continue
         node = _cd_registry_node_for_search_item(cfg, effective_service, item)
+        # A move can precede deletion of the old text chunks. Never surface those
+        # chunks, even to administrators. Plain access checks also use this filter.
+        if any(key in item for key in ("type", "retrieval_source", "score", "text", "chunk_text")):
+            if (is_distribution_path(getattr(node, "path", ""))
+                    or is_distribution_path(item.get("cloud_path") or item.get("path"))
+                    or is_distribution_source(item.get("full_path"), cfg.get("catalog_path"))):
+                continue
         if node is None:
             if is_admin:
                 filtered.append(item)
@@ -1639,6 +1653,77 @@ def _cd_acl_result_filter(
     return _filter
 
 
+def _distribution_public_origin(cfg: Dict[str, Any], path: str) -> str:
+    """Prefer the configured HTTPS portal over an internal address for installers."""
+    if not is_distribution_path(path) or not cfg.get("employee_office_url"):
+        return ""
+    from rag_catalog.integrations.employee_portal import employee_office_url
+
+    return employee_office_url(cfg)
+
+
+def _distribution_scope(parsed: Dict[str, Any]) -> str:
+    path = str(parsed.get("path_filter") or "").replace("\\", "/").strip("/")
+    return path if is_distribution_path(path) else ""
+
+
+def _search_distributions(
+    cfg: Dict[str, Any],
+    user: Dict[str, Any] | None,
+    parsed: Dict[str, Any],
+    *,
+    limit: int,
+    file_type: Optional[str],
+    content_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """Search the current registry directly, including files with no index entry."""
+    if content_only or not user:
+        return []
+    service = _cd_get_service(cfg)
+    if service is None:
+        return []
+    scope = _distribution_scope(parsed)
+    if scope:
+        parsed = dict(parsed, path_filter=scope)
+    query = str(parsed.get("semantic_query") or "").casefold()
+    terms = [] if parsed.get("has_bool") else query.split()
+    extension = str(file_type or "").lower().lstrip(".")
+    matches: List[Dict[str, Any]] = []
+    batch: List[Dict[str, Any]] = []
+
+    def flush() -> None:
+        candidates = _apply_query_operators(batch, parsed)
+        matches.extend(_filter_cloud_drive_search_results(
+            cfg, user, candidates, service=service, registry_metadata=True,
+        ))
+        batch.clear()
+
+    for row in service.registry.iter_distribution_metadata():
+        path, name = row["path"], row["name"]
+        folded = path.casefold()
+        if scope and not folded.startswith(scope.casefold() + "/"):
+            continue
+        if extension and not folded.endswith("." + extension):
+            continue
+        if not all(term in folded for term in terms):
+            continue
+        filename = name.casefold()
+        score = 1.0 if filename == query else 0.96 if all(t in filename for t in terms) else 0.8
+        batch.append({
+            "filename": name, "path": path, "cloud_path": path, "cloud_file_id": row["id"],
+            "type": "file_metadata", "retrieval_source": "cloud_metadata", "score": score,
+            "extension": Path(name).suffix.lower(), "modified": row["updated_at"],
+            "size_mb": round(row["size_bytes"] / 1_048_576, 2),
+        })
+        if len(batch) >= 64:
+            flush()
+            if len(matches) >= limit:
+                break
+    if batch:
+        flush()
+    return sorted(matches, key=lambda item: -item["score"])[:limit]
+
+
 def _run_authorized_quick_name_search(
     searcher: RAGSearcher,
     *,
@@ -1647,6 +1732,8 @@ def _run_authorized_quick_name_search(
     query: str,
     limit: int,
     file_type: Optional[str],
+    parsed_query: Optional[Dict[str, Any]] = None,
+    content_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run quick retrieval and ACL filtering in the same worker thread."""
     results = _run_quick_name_search(
@@ -1655,7 +1742,12 @@ def _run_authorized_quick_name_search(
         limit=limit,
         file_type=file_type,
     )
-    return _filter_cloud_drive_search_results(cfg, user, results)
+    allowed = _filter_cloud_drive_search_results(cfg, user, results)
+    metadata = _search_distributions(
+        cfg, user, parsed_query or _parse_search_query(query),
+        limit=limit, file_type=file_type, content_only=content_only,
+    )
+    return _merge_search_results(allowed, metadata, limit=limit) if metadata else allowed
 
 
 def _run_authorized_catalog_search(

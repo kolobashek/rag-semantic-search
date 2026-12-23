@@ -21,22 +21,24 @@ from urllib.parse import quote
 
 from nicegui import events, run, ui
 
-from rag_catalog.core.cloud_drive import CloudDriveService
 from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION
-from .file_job_badges import FileJobBadges
+from rag_catalog.core.cloud_drive import CloudDriveService
+from rag_catalog.core.distributions import DISTRIBUTIONS_ROOT, is_distribution_path
 
+from .file_job_badges import FileJobBadges
 from .helpers import (
     PAGE_SIZE,
     _apply_explorer_filter_input,
     _cd_breadcrumb_chain,
+    _cd_direct_shares,
     _cd_file_size,
     _cd_get_service,
     _cd_list_children,
-    _cd_direct_shares,
     _cd_registry_acl_allows,
     _cd_registry_acl_filter,
     _cd_visible_trash,
     _cloud_drive_max_upload_bytes,
+    _distribution_public_origin,
     _file_badge_html,
     _file_icon_svg,
     _file_rows,
@@ -524,6 +526,14 @@ def render_explorer_screen(
                 ui.label("Загрузить файлы").classes("text-lg font-semibold")
                 parent = page_state.explorer_cd_path or ""
                 ui.label(f"В папку: {parent or '/'}").classes("rag-path text-xs")
+                if is_distribution_path(parent):
+                    hint = "Содержимое файлов не индексируется."
+                    if page_state.cfg.get("cloud_drive_public_links_enabled"):
+                        hint += (
+                            " После загрузки выберите файл и нажмите «Поделиться»."
+                            " Скачать файл сможет любой, кому вы передадите публичную ссылку."
+                        )
+                    ui.label(hint).classes("text-sm")
                 max_bytes = _cloud_drive_max_upload_bytes(page_state.cfg)
 
                 async def _handle_upload(e: Any) -> None:
@@ -1258,14 +1268,17 @@ def render_explorer_screen(
                         create_public_button.set_enabled(public_links_enabled)
                         public_links_box = ui.column().classes("w-full gap-1")
 
-                        def _copy_public_link(token: str) -> None:
+                        async def _copy_public_link(token: str) -> None:
                             url_path = f"/api/cloud-drive/public/download?token={quote(token, safe='')}"
-                            ui.run_javascript(
-                                "navigator.clipboard && navigator.clipboard.writeText("
-                                f"window.location.origin + {json.dumps(url_path)}"
-                                ")"
+                            origin = _distribution_public_origin(page_state.cfg, single_path)
+                            copied = await ui.run_javascript(
+                                f"const url = ({json.dumps(origin)} || window.location.origin) + {json.dumps(url_path)};"
+                                "try { await navigator.clipboard.writeText(url); return true; }"
+                                "catch { window.prompt('Скопируйте публичную ссылку', url); return false; }",
+                                timeout=120,
                             )
-                            ui.notify("Публичная ссылка скопирована.", type="positive")
+                            if copied:
+                                ui.notify("Публичная ссылка скопирована.", type="positive")
 
                         def _render_public_links() -> None:
                             public_links_box.clear()
@@ -1331,10 +1344,9 @@ def render_explorer_screen(
                                         expires_at=str(share_expires.value or "").strip(),
                                     )
                                 link = await run.io_bound(_create_link)
-                                _copy_public_link(str(link.get("token") or ""))
                                 _log_app_event(page_state, "cd_explorer", "share_public_link", details={"path": path})
                                 _render_public_links()
-                                ui.notify("Публичная ссылка скопирована в буфер.", type="positive")
+                                await _copy_public_link(str(link.get("token") or ""))
                             except Exception as exc:
                                 ui.notify(f"Не удалось создать ссылку: {exc}", type="negative")
 
@@ -1604,15 +1616,17 @@ def render_explorer_screen(
                 return
             with ui.button(icon="more_vert", color=None).props('flat round dense aria-label="Действия"'):
                 with ui.menu():
-                    ui.menu_item("Переименовать", on_click=lambda: _cd_rename_dialog(node.path, node.name),
-                                 auto_close=True)
-                    ui.menu_item("Переместить в…",
-                                 on_click=lambda: _cd_move_dialog(node.path, node.name, is_folder=folder),
-                                 auto_close=True)
-                    if not folder and _is_admin(state):
+                    if not folder or node.path.casefold() != DISTRIBUTIONS_ROOT.casefold():
+                        ui.menu_item("Переименовать", on_click=lambda: _cd_rename_dialog(node.path, node.name),
+                                     auto_close=True)
+                        ui.menu_item("Переместить в…",
+                                     on_click=lambda: _cd_move_dialog(node.path, node.name, is_folder=folder),
+                                     auto_close=True)
+                    if not folder and _is_admin(state) and not is_distribution_path(node.path):
                         ui.separator()
                         ui.menu_item("Переиндексировать", on_click=lambda: _cd_reindex_file(node.path), auto_close=True)
-                    ui.separator()
+                    if not folder or node.path.casefold() != DISTRIBUTIONS_ROOT.casefold():
+                        ui.separator()
                     ui.menu_item("Удалить папку…" if folder else "Удалить файл…",
                                  on_click=lambda: _cd_delete_dialog(node.path, node.name, is_folder=folder),
                                  auto_close=True).classes("text-negative")
@@ -1729,7 +1743,10 @@ def render_explorer_screen(
                     up_btn.disable()
                 ui.button(icon="refresh", on_click=lambda: render_fn(), color=None).props("flat round dense").classes("rag-explorer-iconbtn").tooltip("Обновить")
                 folder_search = ui.input(
-                    placeholder="семантический поиск в этой папке",
+                    placeholder=(
+                        "Поиск по имени файла и пути" if is_distribution_path(cd_path)
+                        else "семантический поиск в этой папке"
+                    ),
                 ).props("dense borderless clearable").classes("rag-explorer-folder-search")
 
                 async def _search_current_folder() -> None:
@@ -1916,7 +1933,7 @@ def render_explorer_screen(
             if cd_path:
                 ui.button(
                     "Найти в этой папке", icon="search",
-                    on_click=query_handler(f"path:{cd_path}"), color=None,
+                    on_click=query_handler(f'path:"{cd_path}"'), color=None,
                 ).props("flat dense no-caps align=left").classes("w-full")
             ui.separator()
             ui.label("Фильтры").classes("font-semibold text-sm")

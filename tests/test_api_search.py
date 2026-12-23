@@ -129,6 +129,72 @@ def acl_env(tmp_path, monkeypatch):
     ui_helpers._CD_SERVICE_CACHE.clear()
 
 
+@pytest.fixture
+def distributions(acl_env, tmp_path):
+    cfg = acl_env["cfg"]
+    cfg["cloud_drive_enabled"] = True
+    service = CloudDriveService.from_config(cfg)
+    service.create_folder(name="Дистрибутивы")
+    for subfolder in ("Новые утилиты", "Новые утилиты старые"):
+        folder = service.create_folder(parent_path="Дистрибутивы", name=subfolder)
+        path = tmp_path / "Драйвер-24.09.MSI"
+        path.write_bytes(b"not to be indexed")
+        service.upload_file(parent_path=folder["path"], filename=path.name, source_path=str(path))
+    return service
+
+
+def test_distribution_search_uses_registry_without_model_and_checks_acl(client, acl_env, distributions, monkeypatch):
+    monkeypatch.setattr(cloud_api, "_get_api_searcher", lambda *_: pytest.fail("opened Qdrant"))
+    headers = {"Authorization": f"Bearer {acl_env['token']}"}
+    folder = "Дистрибутивы/Новые утилиты"
+
+    def search(q="ДРАЙВЕР 24.09", **options):
+        response = client.get("/api/search", headers=headers, params={"q": f'{q} path:"{folder}"', **options})
+        assert response.status_code == 200
+        return response.json()["results"]
+
+    assert search() == []
+    distributions.grant_path_permission(
+        subject_type="user", subject_id="ivan", path="Дистрибутивы", access_level="viewer",
+    )
+    result, = search(type="msi")
+    assert result["path"] == f"{folder}/Драйвер-24.09.MSI"
+    assert result["cloud_file_id"] and result["retrieval_source"] == "cloud_metadata"
+    assert not result["snippet"]
+    assert search("type:msi") == [result]
+    assert search(type="exe") == []
+    assert search(content_only="true") == []
+    assert search("indexed") == []
+    moved = distributions.move_node(source_path=result["path"], dest_parent_path=folder, new_name="Новое.exe")
+    assert not search()
+    assert search("новое")[0]["cloud_file_id"] == result["cloud_file_id"]
+    distributions.delete_node(moved["path"])
+    assert search("новое") == []
+
+
+def test_global_search_distributions_metadata_only_and_rejects_stale_chunks(client, acl_env, distributions):
+    headers = {"Authorization": f"Bearer {acl_env['token']}"}
+    folder = "Дистрибутивы/Новые утилиты"
+    distributions.grant_path_permission(subject_type="user", subject_id="ivan", path=folder, access_level="viewer")
+    file = distributions.registry.get_file_by_path(f"{folder}/Драйвер-24.09.MSI")
+    acl_env["searcher"]._results = [{
+        "cloud_file_id": file.id, "cloud_path": "Allowed/old.txt",
+        "text": "old indexed text", "type": "content", "score": 1.0,
+    }]
+    params = {"q": "утилиты драйвер"}
+    response = client.get("/api/search", headers=headers, params=params)
+    item, = response.json()["results"]
+    assert item["cloud_file_id"] == file.id
+    assert not item["snippet"] and item["type"] == "file_metadata"
+    response = client.get("/api/search", headers=headers, params=dict(params, content_only="true"))
+    assert response.json()["results"] == []
+    user = acl_env["auth"].get_user(username="ivan")
+    hits = ui_helpers._run_authorized_quick_name_search(
+        acl_env["searcher"], cfg=acl_env["cfg"], user=user, query="драйвер", limit=3, file_type=".msi",
+    )
+    assert [row["cloud_file_id"] for row in hits] == [file.id]
+
+
 def test_search_requires_authorization(client, acl_env) -> None:
     response = client.get("/api/search", params={"q": "отчёт"})
 

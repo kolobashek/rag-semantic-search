@@ -9,11 +9,13 @@ import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
+from ..distributions import DISTRIBUTIONS_ROOT, is_distribution_path
 from ..embedding_collections import resolve_collection_name_from_config
 from ..sqlite_runtime import cached_database
 from .content_integrity import check_incoming
@@ -21,6 +23,8 @@ from .models import CloudDriveImportSource, CloudDriveJob, CloudDriveStats, Clou
 from .registry import CloudDriveRegistryDB
 from .shared_folders import SharedFolders, shared_write
 from .storage import StorageAdapter, compute_file_checksum, guess_mime_type, resolve_storage_adapter
+
+_METADATA_ONLY_MESSAGE = f'В папке «{DISTRIBUTIONS_ROOT}» доступен только поиск по имени и метаданным.'
 
 INDEXABLE_EXTENSIONS = {
     ".doc",
@@ -470,7 +474,11 @@ class CloudDriveService:
         indexed_current = 0
         indexable_total = 0
         indexable_indexed_current = 0
+        metadata_only = 0
         for file_row in files:
+            if is_distribution_path(file_row['path']):
+                metadata_only += 1
+                continue
             is_indexable = self._is_indexable_registry_file(file_row)
             if is_indexable:
                 indexable_total += 1
@@ -515,7 +523,7 @@ class CloudDriveService:
             if is_indexable:
                 indexable_indexed_current += 1
 
-        total = len(files)
+        total = len(files) - metadata_only
         coverage_pct = round((indexed_current / total) * 100, 2) if total else 100.0
         indexable_coverage_pct = (
             round((indexable_indexed_current / indexable_total) * 100, 2)
@@ -525,7 +533,8 @@ class CloudDriveService:
         return {
             "index_state_db_path": str(index_path),
             "index_available": index_available,
-            "registry_files": total,
+            "registry_files": len(files),
+            "metadata_only": metadata_only,
             "indexed_current": indexed_current,
             "indexable_registry_files": indexable_total,
             "indexable_indexed_current": indexable_indexed_current,
@@ -618,7 +627,8 @@ class CloudDriveService:
                 skipped_missing_file += 1
                 continue
             job = self._queue_reindex_file(registry_file, reason=f"coverage_{reason}")
-            queued.append({"job_id": job.id, "file_id": file_id, "path": registry_file.path, "reason": reason})
+            if job is not None:
+                queued.append({"job_id": job.id, "file_id": file_id, "path": registry_file.path, "reason": reason})
 
         return {
             "ok": True,
@@ -667,7 +677,7 @@ class CloudDriveService:
         if not dry_run:
             for file_row, reason in candidates:
                 registry_file = self.registry.get_file_by_id(str(file_row.get("id") or ""))
-                if registry_file is None or registry_file.deleted_at:
+                if registry_file is None or registry_file.deleted_at or is_distribution_path(registry_file.path):
                     continue
                 self._queue_cleanup_file(
                     registry_file,
@@ -761,7 +771,7 @@ class CloudDriveService:
     @staticmethod
     def _is_indexable_registry_file(file_row: dict[str, Any]) -> bool:
         path = Path(str(file_row.get("path") or file_row.get("name") or ""))
-        if path.name.startswith("~$"):
+        if path.name.startswith("~$") or is_distribution_path(str(path)):
             return False
         ext = path.suffix.lower()
         return ext in INDEXABLE_EXTENSIONS
@@ -1324,7 +1334,7 @@ class CloudDriveService:
         target_path = f'{clean_parent}/{clean_name}' if clean_parent else clean_name
         actual_mime = str(mime_type or '').strip() or guess_mime_type(source)
         checksum = compute_file_checksum(source)
-        integrity = check_incoming(source, clean_name, checksum)
+        integrity = 'not_applicable' if is_distribution_path(target_path) else check_incoming(source, clean_name, checksum)
         storage_key = self._immutable_storage_key(checksum=checksum, filename=clean_name)
         if not self.storage.exists(storage_key):
             self.storage.put_file(source, storage_key)
@@ -1415,7 +1425,8 @@ class CloudDriveService:
                     or snapshot.stat().st_size != before.st_size):
                 raise RuntimeError('Source changed while copying; retry after editing stops')
             checksum = compute_file_checksum(snapshot)
-            check_incoming(snapshot, name, checksum)
+            if not is_distribution_path(actual_path):
+                check_incoming(snapshot, name, checksum)
             storage_key = self._immutable_storage_key(checksum=checksum, filename=name)
             if not self.storage.exists(storage_key):
                 self.storage.put_file(snapshot, storage_key)
@@ -1473,7 +1484,10 @@ class CloudDriveService:
                     or snapshot.stat().st_size != before.st_size):
                 raise RuntimeError('Source changed while copying; retry after editing stops')
             checksum = compute_file_checksum(snapshot)
-            if checksum != current.checksum and before.st_mtime > current.source_mtime:
+            if (
+                checksum != current.checksum and before.st_mtime > current.source_mtime
+                and not is_distribution_path(current.path)
+            ):
                 check_incoming(snapshot, current.name, checksum)
             storage_key = self._immutable_storage_key(checksum=checksum, filename=current.name)
             if not self.storage.exists(storage_key):
@@ -1507,7 +1521,8 @@ class CloudDriveService:
                 new_name=new_name,
             )
             if file_row.path != source_node.path:
-                self._queue_cleanup_file(source_node, reason='move', path=source_node.path)
+                reason = 'move_to_distributions' if is_distribution_path(file_row.path) else 'move'
+                self._queue_cleanup_file(source_node, reason=reason, path=source_node.path)
             self._queue_reindex_file(file_row, reason='move')
             return {
                 'node_type': 'file',
@@ -1538,7 +1553,8 @@ class CloudDriveService:
             for child in self.registry.list_files_under_path(folder.path):
                 suffix = child.path[len(folder.path):].lstrip('/')
                 old_path = f'{old_prefix}/{suffix}' if suffix else old_prefix
-                self._queue_cleanup_file(child, reason='move_folder', path=old_path)
+                reason = 'move_to_distributions' if is_distribution_path(child.path) else 'move_folder'
+                self._queue_cleanup_file(child, reason=reason, path=old_path)
                 self._queue_reindex_file(child, reason='move_folder')
         return {
             'node_type': 'folder',
@@ -1650,6 +1666,10 @@ class CloudDriveService:
         if job.job_type not in {'reindex', 'cleanup'}:
             raise RuntimeError(f'Retry не поддержан для job_type={job.job_type}')
         payload = dict(job.payload or {})
+        if job.job_type == 'reindex':
+            current = self.registry.get_file_by_id(job.file_id) if job.file_id else None
+            if is_distribution_path(current.path if current else payload.get('path', '')):
+                raise RuntimeError(_METADATA_ONLY_MESSAGE)
         progress = dict(payload.get('progress') or {})
         progress.update(
             {
@@ -1701,10 +1721,21 @@ class CloudDriveService:
             if job.job_type == 'cleanup':
                 deleted_points = 0
                 if index_config:
+                    entering_library = job.payload.get('reason') == 'move_to_distributions'
                     deleted_points = self._delete_index_vectors(
                         index_config=index_config,
                         payload_match=self._cleanup_payload_match(job),
+                        wait=entering_library,
                     )
+                    # The cache uses a stable cloud id. Returning a file to its
+                    # original path must recreate vectors even with the same hash.
+                    db_root = str(index_config.get('qdrant_db_path') or '').strip()
+                    if entering_library and deleted_points and job.file_id and db_root:
+                        state_path = Path(db_root) / 'index_state.db'
+                        if state_path.is_file():
+                            from ..index_state_db import IndexStateDB
+
+                            cached_database(IndexStateDB, state_path).delete_entries([f'cloud:{job.file_id}'])
                 progress.update(
                     {
                         'status': 'done',
@@ -1717,6 +1748,15 @@ class CloudDriveService:
                 return self.registry.update_job(job.id, status='completed', payload={'progress': progress})
 
             file_row = self._resolve_job_file(job)
+            # A job can predate the policy or a move. Check the current virtual
+            # path before resolving storage, downloading a blob or loading a model.
+            if is_distribution_path(file_row.path):
+                progress.update({
+                    'status': 'done', 'action': 'reindex', 'path': file_row.path,
+                    'indexed': False, 'points_added': 0, 'skip_reason': 'metadata_only',
+                    'finished_at': datetime.now(timezone.utc).isoformat(),
+                })
+                return self.registry.update_job(job.id, status='completed', payload={'progress': progress})
             if file_row.deleted_at:
                 raise RuntimeError(f'Файл удалён и не может быть переиндексирован: {file_row.path}')
             target_path, source_path_text, storage_ref, storage_origin, temp_dir = self._resolve_reindex_target_path(file_row)
@@ -1819,8 +1859,13 @@ class CloudDriveService:
         completed: list[CloudDriveJob] = []
         if not self.registry.list_pending_jobs(job_types=['reindex', 'cleanup'], limit=1):
             return completed
-        previous_shared = getattr(self, "_shared_reindex_indexer", None)
-        self._shared_reindex_indexer = self._build_shared_reindex_indexer(index_config or {})
+
+        @cache
+        def load_indexer():
+            return self._build_shared_reindex_indexer(index_config or {})
+
+        previous_shared = getattr(self, "_shared_reindex_loader", None)
+        self._shared_reindex_loader = load_indexer
         try:
             for _ in range(max(1, int(limit or 1))):
                 job = self.registry.claim_pending_job(
@@ -1838,7 +1883,7 @@ class CloudDriveService:
                     if failed is not None:
                         completed.append(failed)
         finally:
-            self._shared_reindex_indexer = previous_shared
+            self._shared_reindex_loader = previous_shared
         return completed
 
     def run_bootstrap_job(self, job_id: str) -> CloudDriveStats:
@@ -2120,7 +2165,7 @@ class CloudDriveService:
                         or existing.current_version_id != file_row.current_version_id
                         or existing.deleted_at != ''
                     )
-                    if changed:
+                    if changed and not is_distribution_path(file_row.path):
                         if import_files:
                             check_incoming(file_path, filename, checksum)
                         self._queue_reindex_file(file_row, reason='import')
@@ -2290,7 +2335,7 @@ class CloudDriveService:
                     storage_key = self._immutable_storage_key(checksum=checksum, filename=filename)
                     if import_files and not self.storage.exists(storage_key):
                         self.storage.put_file(file_path, storage_key)
-                    if import_files:
+                    if import_files and not is_distribution_path(str(rel_file)):
                         check_incoming(file_path, filename, checksum)
                     self.registry.upsert_file(
                         folder_id=base_id,
@@ -2324,9 +2369,14 @@ class CloudDriveService:
         file_row = self.registry.get_file_by_path(path)
         if file_row is None:
             raise RuntimeError(f'Файл не найден в registry: {path}')
-        return self._queue_reindex_file(file_row, reason='manual')
+        job = self._queue_reindex_file(file_row, reason='manual')
+        if job is None:
+            raise RuntimeError(_METADATA_ONLY_MESSAGE)
+        return job
 
-    def _queue_reindex_file(self, file_row, *, reason: str) -> CloudDriveJob:
+    def _queue_reindex_file(self, file_row, *, reason: str) -> Optional[CloudDriveJob]:
+        if is_distribution_path(file_row.path):
+            return None
         return self.registry.queue_job(
             job_type='reindex',
             file_id=file_row.id,
@@ -2334,7 +2384,10 @@ class CloudDriveService:
             payload=reindex_payload(file_row.path, file_row.storage_key, file_row.source_path, reason),
         )
 
-    def _queue_cleanup_file(self, file_row, *, reason: str, path: str) -> CloudDriveJob:
+    def _queue_cleanup_file(self, file_row, *, reason: str, path: str) -> Optional[CloudDriveJob]:
+        # Use the old path: a move into the library must still clear vectors.
+        if is_distribution_path(path):
+            return None
         return self.registry.queue_job(
             job_type='cleanup',
             file_id=file_row.id,
@@ -2393,7 +2446,8 @@ class CloudDriveService:
                 logical_path = None
             except Exception:
                 index_root = target_path.parent
-        shared_indexer = getattr(self, "_shared_reindex_indexer", None)
+        load_shared = getattr(self, "_shared_reindex_loader", None)
+        shared_indexer = load_shared() if load_shared else None
         indexer = (
             shared_indexer
             if shared_indexer is not None and self._indexer_root_matches(shared_indexer, index_root)
@@ -2464,7 +2518,9 @@ class CloudDriveService:
             fulltext_enabled=bool(index_config.get('retrieval_fulltext_enabled') or False),
         )
 
-    def _delete_index_vectors(self, *, index_config: Dict[str, object], payload_match: Dict[str, Any]) -> int:
+    def _delete_index_vectors(
+        self, *, index_config: Dict[str, object], payload_match: Dict[str, Any], wait: bool = False,
+    ) -> int:
         if not payload_match:
             return 0
         qdrant_db_path = str(index_config.get('qdrant_db_path') or '').strip()
@@ -2493,10 +2549,12 @@ class CloudDriveService:
                 return 0
             client.delete(
                 collection_name=collection_name,
-                wait=False,
+                wait=wait,
                 timeout=int(index_config.get('qdrant_timeout_sec') or 60),
                 points_selector=FilterSelector(filter=Filter(must=conditions)),
             )
             return -1
-        except Exception:
-            return 0
+        except Exception as exc:
+            if not wait:
+                return 0
+            raise RuntimeError(f'Не удалось удалить записи из поискового индекса: {exc}') from exc

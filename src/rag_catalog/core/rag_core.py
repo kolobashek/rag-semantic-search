@@ -27,6 +27,7 @@ apply_windows_platform_workarounds()
 
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchText, MatchValue, Range
 
+from .distributions import is_distribution_path, is_distribution_source
 from .document_facts import answer_from_facts, facts_for_result, matches_query, parse_fact_query
 from .embedding_collections import resolve_collection_name_from_config
 from .exact_tokens import (
@@ -1172,6 +1173,8 @@ class RAGSearcher:
                         rel = str(full_path.relative_to(root))
                     except ValueError:
                         rel = str(full_path)
+                    if is_distribution_path(rel):
+                        continue
                     size_b = int(entry.get("size_bytes") or 0)
                     mtime = float(entry.get("mtime") or 0.0)
                     logical_rel = rel + '/' + member.replace('\\', '/') if member else rel
@@ -1195,6 +1198,8 @@ class RAGSearcher:
                     return items
                 for dirpath, dirnames, _filenames in os.walk(root):
                     base = Path(dirpath)
+                    if base == root:
+                        dirnames[:] = [name for name in dirnames if not is_distribution_path(name)]
                     for dirname in dirnames:
                         add_folder(str((base / dirname).relative_to(root)))
                         if len(items) >= max_items:
@@ -1206,6 +1211,8 @@ class RAGSearcher:
 
         for dirpath, dirnames, filenames in os.walk(root):
             base = Path(dirpath)
+            if base == root:
+                dirnames[:] = [name for name in dirnames if not is_distribution_path(name)]
             for dirname in dirnames:
                 p = base / dirname
                 rel = str(p.relative_to(root))
@@ -1651,6 +1658,8 @@ class RAGSearcher:
             if time.perf_counter() - started > max_seconds:
                 break
             full_path = str(item.get("full_path") or "")
+            if is_distribution_source(full_path, getattr(self, "config", {}).get("catalog_path")):
+                continue
             path_obj = Path(full_path)
             if not path_obj.exists() or not path_obj.is_file():
                 continue
@@ -2982,6 +2991,8 @@ class RAGSearcher:
         return [x for x in dict.fromkeys(aliases) if x]
 
     def _read_lightweight_file_text(self, full_path: str) -> str:
+        if is_distribution_source(full_path, getattr(self, "config", {}).get("catalog_path")):
+            return ""
         path = Path(full_path)
         if not path.exists() or path.suffix.lower() != ".pdf":
             return ""

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from rag_catalog.core.db_contract import ensure_schema_version
+from rag_catalog.core.distributions import DISTRIBUTIONS_ROOT, is_distribution_path
 from rag_catalog.core.sqlite_runtime import ClosingConnection, prepare_sqlite_connection
 
 from .models import (
@@ -784,7 +785,7 @@ class CloudDriveRegistryDB:
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'')''',
                 (file_id, parent_id, name, path, storage_key, mime_type, size_bytes, checksum,
                  source_path, source_mtime, version_id, now, now))
-            if create_id:
+            if create_id and not is_distribution_path(path):
                 # A retried messenger delivery must publish metadata and schedule search indexing exactly once.
                 payload = json.dumps(reindex_payload(path, storage_key, source_path, 'upload'), ensure_ascii=False)
                 conn.execute("""INSERT INTO cloud_jobs
@@ -1002,6 +1003,25 @@ class CloudDriveRegistryDB:
         папки задевало чужие поддеревья в обход проверенных прав.
         """
         return f"{cls._escape_like(path)}/%"
+
+    def iter_distribution_metadata(self) -> Iterable[Dict[str, Any]]:
+        """Only live files in the library. Use the path index, never the object store."""
+        with self._connect() as conn:
+            folders = conn.execute(
+                "SELECT path FROM cloud_folders WHERE parent_id IN "
+                "(SELECT id FROM cloud_folders WHERE path='') AND deleted_at=''"
+            )
+            for folder in folders:
+                root = folder["path"]
+                if not is_distribution_path(root):
+                    continue
+                # '/' is immediately followed by '0' in SQLite's binary collation.
+                for row in conn.execute(
+                    "SELECT id, path, name, size_bytes, updated_at FROM cloud_files "
+                    "WHERE path >= ? AND path < ? AND deleted_at='' ORDER BY path",
+                    (root + "/", root + "0"),
+                ):
+                    yield dict(row)
 
     def search_nodes_page(
         self,
@@ -2074,6 +2094,8 @@ class CloudDriveRegistryDB:
             raise RuntimeError(f'Каталог не найден: {clean_source}')
         if folder.is_root:
             raise RuntimeError('Корневой каталог нельзя перемещать или переименовывать.')
+        if folder.path.casefold() == DISTRIBUTIONS_ROOT.casefold():
+            raise RuntimeError(f'Папку «{DISTRIBUTIONS_ROOT}» нельзя перемещать или переименовывать.')
         clean_parent = self._normalize_path(dest_parent_path)
         parent = self.get_root_folder() if not clean_parent else self.get_folder_by_path(clean_parent)
         if parent is None:

@@ -30,7 +30,9 @@ apply_windows_platform_workarounds()
 from qdrant_client.models import PointStruct
 from sentence_transformers import SentenceTransformer
 
+from . import nightly_index
 from .chunking import chunk_text, semantic_chunk_end
+from .distributions import is_distribution_path, is_distribution_source
 from .document_facts import compact_facts
 from .embedding_collections import resolve_embedding_collection_name
 from .exact_tokens import add_numeric_tokens
@@ -58,11 +60,11 @@ from .extractors import (
 )
 from .index_state_db import IndexStateDB
 from .indexer_control import read_indexer_control
-from . import nightly_index
 from .indexing import delete_file_vectors, ensure_collection, upsert_points
 from .indexing.ocr_deferral import EMBEDDED_MEDIA_EXTENSIONS as _EMBEDDED_MEDIA_EXTENSIONS
 from .indexing.ocr_deferral import IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS
 from .indexing.ocr_deferral import document_has_deferred_embedded_ocr, document_ocr_error, is_deferred_ocr_candidate
+from .indexing.stage_runner import iter_inventory_paths
 from .log_history import build_log_handler, install_env_log_handler
 from .ocr_runtime import resolve_ocr_runtime
 from .qdrant_connection import create_qdrant_client
@@ -776,6 +778,8 @@ class RAGIndexer:
         return normalized
 
     def _is_excluded_path(self, filepath: Path) -> bool:
+        if is_distribution_source(filepath, self.catalog_path):
+            return True
         if not getattr(self, "exclude_patterns", None):
             return False
         try:
@@ -1400,6 +1404,12 @@ class RAGIndexer:
         delete_payload_match: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Обработать один файл: извлечь текст, нарезать и записать батчем."""
+        if (
+            is_distribution_source(filepath, self.catalog_path)
+            or is_distribution_path(logical_path or "")
+            or is_distribution_path((payload_extra or {}).get("cloud_path", ""))
+        ):
+            return
         relative_path = Path(logical_path) if logical_path else filepath.relative_to(self.catalog_path)
         fingerprint, mtime = self._get_file_fingerprint(filepath)
         if fingerprint_override:
@@ -1801,7 +1811,10 @@ class RAGIndexer:
                     filtered_keys.append(key)
                     continue
                 if archive_path not in archive_exists:
-                    archive_exists[archive_path] = Path(archive_path).is_file()
+                    archive_exists[archive_path] = (
+                        not is_distribution_source(archive_path, getattr(self, "catalog_path", ""))
+                        and Path(archive_path).is_file()
+                    )
                 exists = archive_exists[archive_path]
                 if exists:
                     retained_archive_members += 1
@@ -1942,6 +1955,8 @@ class RAGIndexer:
                 if not raw:
                     return
                 path = Path(raw)
+                if is_distribution_source(path, self_indexer.catalog_path):
+                    return
                 if path.suffix.lower() in SUPPORTED_EXTENSIONS and not path.name.startswith("~$"):
                     available_at = time.time() + zip_debounce_seconds if path.suffix.lower() == ".zip" else None
                     self_indexer.state_db.enqueue_index_task(
@@ -2502,7 +2517,7 @@ def _run_parsed(cfg, args, parser) -> None:
             logger.info("Режим --cleanup: поиск и удаление удалённых файлов из индекса…")
             all_files = [
                 f
-                for f in indexer.catalog_path.rglob("*")
+                for f in iter_inventory_paths(indexer.catalog_path)
                 if f.is_file()
                 and f.suffix.lower() in SUPPORTED_EXTENSIONS
                 and not f.name.startswith("~$")

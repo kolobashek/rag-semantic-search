@@ -20,6 +20,7 @@ from zipfile import ZipFile
 from qdrant_client.models import PointStruct
 from tqdm import tqdm
 
+from ..distributions import is_distribution_path, is_distribution_source
 from ..document_facts import compact_facts
 from ..exact_tokens import add_numeric_tokens, repair_zip_member_name
 from ..extractors import ExtractedDocument, extract_doc_meta, is_unreadable_source_error
@@ -349,9 +350,27 @@ def _verify_virtual_drive_paths(paths: list[Path]) -> bool:
     return True
 
 
+def iter_inventory_paths(catalog: Path) -> Iterator[Path]:
+    """Prune the Cloud-only root before walking any of its subdirectories."""
+    for directory, subdirs, names in os.walk(catalog):
+        base = Path(directory)
+        if base == catalog:
+            subdirs[:] = [name for name in subdirs if not is_distribution_path(name)]
+        for name in names:
+            yield base / name
+
+
 def _direct_inventory_paths(catalog: Path, requested: set[str]) -> list[Path] | None:
     """Use exact catalog paths only. Fall back to the normal inventory for the whole batch on ambiguity."""
-    if not requested or len(requested) > _SMALL_SELECTION_LIMIT or not catalog.is_absolute():
+    if not requested:
+        return None
+    requested = {
+        path for path in requested
+        if not is_distribution_source(path, catalog) and not is_distribution_path(path)
+    }
+    if not requested:
+        return []
+    if len(requested) > _SMALL_SELECTION_LIMIT or not catalog.is_absolute():
         return None
     if os.name == "nt" and (len(catalog.drive) != 2 or not catalog.drive[0].isalpha()):
         return None  # UNC and device namespaces
@@ -500,7 +519,7 @@ class IndexStageRunner:
         requested = getattr(indexer, "only_paths", None) or set()
         only_paths = {_normalize_only_path_key(path) for path in requested if str(path or "").strip()}
         direct = _direct_inventory_paths(indexer.catalog_path, requested)
-        candidates = direct if direct is not None else indexer.catalog_path.rglob("*")
+        candidates = direct if direct is not None else iter_inventory_paths(indexer.catalog_path)
         all_files = [
             f
             for f in candidates
