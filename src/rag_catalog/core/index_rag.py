@@ -1442,6 +1442,11 @@ class RAGIndexer:
 
         logger.info("Индексирование: %s", filepath)
         ext = filepath.suffix.lower()
+        if not ext and (payload_extra or {}).get("cloud_file_id"):
+            # Some scanner uploads have no suffix and application/octet-stream.
+            with filepath.open("rb") as stream:
+                if stream.read(5) == b"%PDF-":
+                    ext = ".pdf"
         full_text = ""
         extracted_doc: Optional[ExtractedDocument] = None
         file_type = ext.lstrip(".") or "file"
@@ -1530,7 +1535,7 @@ class RAGIndexer:
             size_bytes = 0
         stat = filepath.stat()
         tags = _generate_tags(filepath, relative_path, full_text, getattr(self, "synonym_map", {}) or {})
-        meta_text = f"Файл: {filepath.name} | Путь: {relative_path} | Расширение: {filepath.suffix}"
+        meta_text = f"Файл: {filepath.name} | Путь: {relative_path} | Расширение: {ext}"
         if doc_meta.get("doc_author"):
             meta_text += f" | Автор: {doc_meta['doc_author']}"
         if doc_meta.get("doc_last_editor"):
@@ -1653,7 +1658,10 @@ class RAGIndexer:
         )
         status = "ok" if chunks else "empty"
         last_error = ""
-        if bool(getattr(self, "skip_ocr", False)) and document_has_deferred_embedded_ocr(extracted_doc):
+        if bool(getattr(self, "skip_ocr", False)) and (
+            document_has_deferred_embedded_ocr(extracted_doc)
+            or ((ext == ".pdf" or ext in IMAGE_EXTENSIONS) and not full_text.strip())
+        ):
             # Внутри docx/xlsx/pptx есть картинки, OCR пропущен: как скан PDF при --no-ocr —
             # файл ждёт OCR-прогона (stage=metadata, status=deferred_ocr).
             stage = "metadata"
@@ -1670,13 +1678,14 @@ class RAGIndexer:
                 "last_error": last_error,
                 "next_retry_at": 0,
                 "size_bytes": size_bytes,
-                "extension": filepath.suffix.lower(),
+                "extension": ext,
                 "content_hash": content_hash,
                 "indexed_chunks": len(chunks),
                 "total_chunks": total_chunks,
                 **(payload_extra or {}),
             }
         )
+        self.state_db.clear_failed_path(file_key)
 
     # ── directory scan ─────────────────────────────────────────────────
 

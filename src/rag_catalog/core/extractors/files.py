@@ -1282,6 +1282,27 @@ def ocr_pdf(
         return ""
 
 
+def open_decoded_image(filepath: Path):
+    """Force the first decode before handing an image to the OCR engine."""
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        image = Image.open(filepath)
+        try:
+            image.load()
+        except Exception:
+            image.close()
+            raise
+        return image
+    except UnidentifiedImageError as exc:
+        raise UnreadableSourceError("unrecognized image format") from exc
+    except OSError as exc:
+        # Never turn access, network or filesystem failures into terminal source errors.
+        if exc.errno is None and "broken data stream" in str(exc).lower():
+            raise UnreadableSourceError("broken image data stream") from exc
+        raise
+
+
 def extract_image(
     filepath: Path,
     *,
@@ -1346,7 +1367,7 @@ def extract_image(
     try:
         apply_tesseract_runtime(pytesseract, tesseract_cmd)
         parts: list[str] = []
-        with Image.open(filepath) as img:
+        with open_decoded_image(filepath) as img:
             n_frames: int = getattr(img, "n_frames", 1)
             if n_frames > max_pages:
                 logger.warning(
@@ -1386,6 +1407,8 @@ def extract_image(
     except Exception as exc:
         logger.warning("OCR изображения не удался для %s: %s", filepath, exc)
         if raise_on_failure:
+            if isinstance(exc, UnreadableSourceError):
+                raise
             raise RuntimeError(f"Tesseract image OCR failed for {filepath}: {exc}") from exc
         return ""
 

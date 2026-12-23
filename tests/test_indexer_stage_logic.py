@@ -644,6 +644,49 @@ def test_malformed_office_is_not_empty_and_changed_file_bypasses_backoff(tmp_pat
     assert idx.state_db.get_entry(str(path))["stage"] == "content"
 
 
+def test_extensionless_cloud_pdf_without_text_is_deferred_and_clears_failed_retry(tmp_path: Path):
+    p = tmp_path / "scan"
+    p.write_bytes(b"%PDF-1.6")
+    idx = _make_indexer(tmp_path, extracted_text="")
+    idx.qdrant_timeout_sec = 10
+    idx.skip_ocr = True
+    idx.state_db.record_failed_path("cloud:1", error="timeout")
+    idx.process_file(p, state_key="cloud:1", payload_extra={"cloud_file_id": "1"})
+    row = idx.state_db.get_entry("cloud:1")
+    assert (row["extension"], row["stage"], row["status"]) == (".pdf", "metadata", "deferred_ocr")
+    assert not idx.state_db.failures
+    assert idx.qdrant.points[0].payload["extension"] == ".pdf"
+    assert idx.qdrant.points[0].payload["filename"] == "scan"
+
+
+def test_unreadable_images_distinguish_decode_from_access_failure(tmp_path, monkeypatch):
+    from PIL import Image
+    from rag_catalog.core.extractors.files import open_decoded_image
+
+    p = tmp_path / "broken.jpg"
+    p.write_bytes(bytes(1024))
+    with pytest.raises(UnreadableSourceError, match="unrecognized"):
+        open_decoded_image(p)
+    with pytest.raises(FileNotFoundError):
+        open_decoded_image(tmp_path / "missing.jpg")
+    closed = []
+
+    def broken():
+        raise OSError("broken data stream when reading image file")
+
+    monkeypatch.setattr(Image, "open", lambda _: SimpleNamespace(load=broken, close=lambda: closed.append(True)))
+    with pytest.raises(UnreadableSourceError, match="broken image"):
+        open_decoded_image(p)
+    assert closed == [True]
+
+    def denied(_):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(Image, "open", denied)
+    with pytest.raises(PermissionError):
+        open_decoded_image(p)
+
+
 def test_single_file_read_error_does_not_replace_points(tmp_path: Path) -> None:
     path = tmp_path / "report.docx"
     path.write_bytes(b"broken")
