@@ -208,6 +208,15 @@ def _shift_link(row):
     return f'смена №{row["id"]} от {date.fromisoformat(row["work_date"]):%d.%m.%Y}{number}'
 
 
+def copy_number_issue(source, work_date, waybill_number):
+    original = source["waybill_number"].strip()
+    if original and work_date == source["work_date"]:
+        number = (waybill_number or "").strip()
+        if not number or number.casefold() == original.casefold():
+            return f'Путевой №{original} уже указан в смене №{source["id"]} на эту дату. Измените номер или дату.'
+    return ""
+
+
 def _employment_conflict(row):
     return ValueError(f'Нельзя изменить трудоустройство: подтверждена {_shift_link(row)} в «{row["organization"]}». '
                       'Сохраните период, включающий этот день, или сначала исправьте смену.')
@@ -813,8 +822,10 @@ class WorkShiftJournal:
         return self._event(conn, old["id"], user, "edit")
 
     def save(self, token: str, data: dict, *, shift_id: int | None = None, revision: int | None = None,
-             source_event_id: str = "", require_equipment_category=False) -> dict:
+             source_event_id: str = "", require_equipment_category=False, copy_from: tuple[int, int] | None = None) -> dict:
         user = self._user(token)
+        if copy_from is not None and (shift_id is not None or revision is not None or source_event_id):
+            raise ValueError("Копия создаётся только как новая смена")
         if source_event_id and (shift_id is not None or len(source_event_id) > 256):
             raise ValueError("Некорректный идентификатор запроса создания смены")
         values = _payload(data)
@@ -854,6 +865,24 @@ class WorkShiftJournal:
                 else:
                     org = self.organization_for(user, values["organization"], scope, old)
                 manager = _manager(user, org)
+                if copy_from is not None:
+                    source_id, source_revision = copy_from
+                    source = self._row(conn, user, source_id, source_revision)
+                    if not manager or source["organization_id"] != org:
+                        raise PermissionError("Копирование доступно диспетчеру в пределах одного журнала")
+                    if values["entry_type"] == "vehicle":
+                        issue = copy_number_issue(source, values["work_date"], values["waybill_number"])
+                        if issue:
+                            raise ValueError(issue)
+                        if values["waybill_number"]:
+                            same_day = conn.execute("""SELECT id, organization, waybill_number FROM shifts
+                                WHERE organization_id=? AND deleted=0 AND work_date=? AND waybill_number<>''""",
+                                (org, values["work_date"]))
+                            for entry in same_day:
+                                if (entry["organization"].casefold() == values["organization"].casefold()
+                                        and entry["waybill_number"].casefold() == values["waybill_number"].casefold()):
+                                    raise ValueError(f'На эту дату путевой с таким номером уже есть в смене №{entry["id"]}. '
+                                                     'Измените номер или дату.')
                 if not manager and employee != user["username"]:
                     raise PermissionError("Нельзя создавать смены другого сотрудника")
                 values.update(organization_id=org, employee=employee, employee_name=self._employee_name(
@@ -864,9 +893,17 @@ class WorkShiftJournal:
                     if not manager and value != old.get(key, ""):
                         raise PermissionError("Назначение изменяет диспетчер")
                     values[key] = value
-                self._prepare_assignment(conn, user, values, old, strict=require_equipment_category)
+                self._prepare_assignment(conn, user, values, old, strict=require_equipment_category or copy_from is not None)
                 values["time_from"], values["time_to"] = ops.shift_times(
                     data.get("time_from",old.get("time_from")), data.get("time_to",old.get("time_to")))
+                if copy_from is not None:
+                    # Check again under BEGIN IMMEDIATE. The source and concurrent copies count too.
+                    probe = dict(values, id=None)
+                    matches = {}
+                    ops.conflicts(conn, [probe], *_scope_sql(user, management=True), matches=matches)
+                    if matches:
+                        raise ValueError(f'Копия пересекается со сменой №{min(matches)}: {probe["conflict"]}. '
+                                         'Проверьте дату, номер смены и время.')
                 values["time_lines"] = shift_time.prepare(conn, values, old, data.get("extra_minutes"))
                 if values["entry_type"] == "attendance" and not shift_time.lines(values):
                     raise ValueError("Укажите фактически отработанные часы")
@@ -901,7 +938,8 @@ class WorkShiftJournal:
                 if source_event_id:
                     conn.execute("INSERT INTO shift_create_requests(source_event_id, actor, shift_id) VALUES(?,?,?)",
                                  (source_event_id, user["username"], shift_id))
-                return self._event(conn, shift_id, user, "create")
+                reason = f"Копия смены №{copy_from[0]}" if copy_from is not None else ""
+                return self._event(conn, shift_id, user, "create", reason)
         except sqlite3.IntegrityError:
             raise ValueError("Для сотрудника, даты, номера смены и техники уже существует запись") from None
 

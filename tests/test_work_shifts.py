@@ -740,6 +740,44 @@ def test_actual_and_customer_rosters_are_independent_and_rechecked(company_journ
     assert j.get(dispatch, updated["id"])["status"] == "draft"
 
 
+def test_copy_is_a_guarded_new_draft_and_never_mutates_source(company_journal, payload):
+    j, tokens = company_journal
+    dispatch, org = tokens["mixed"], "north"
+    j.save_reference(dispatch, "equipment", "Truck A", organization_id=org,
+                     equipment_category="truck", licence_kind="road", licence_mark="C")
+    j.set_categories(dispatch, org, "northie", ["truck"], licences={
+        "road": dict(marks=["C"], since="2026-01-01", until="2030-01-01")})
+    values = dict(payload, organization_id=org, organization="Север", employee="northie",
+                  time_from="22:00", time_to="06:00", repair_hours=2)
+    original = j.save(dispatch, values)
+    approved = j.transition(dispatch, original["id"], original["revision"], "approved")
+    source = (approved["id"], approved["revision"])
+    with pytest.raises(PermissionError):
+        j.save(tokens["northie"], values, copy_from=source)
+    with pytest.raises(ValueError, match="новая смена"):
+        j.save(dispatch, values, shift_id=source[0], revision=source[1], copy_from=source)
+    with pytest.raises(ValueError, match="уже изменена"):
+        j.save(dispatch, values, copy_from=(source[0], original["revision"]))
+    for number in ("001", " 001 ", ""):
+        with pytest.raises(ValueError, match="Измените номер или дату"):
+            j.save(dispatch, dict(values, waybill_number=number, shift_number=2), copy_from=source)
+    for patch in (dict(waybill_number="002"), dict(work_date="2026-10-07", time_from="05:59")):
+        with pytest.raises(ValueError, match="пересекается со сменой"):
+            j.save(dispatch, dict(values, **patch), copy_from=source)
+    assert len(listing(j, dispatch)["rows"]) == 1
+    next_day = dict(values, work_date="2026-10-07", time_from="06:00", time_to="14:00")
+    created = j.save(dispatch, next_day, copy_from=source)
+    assert created["id"] != approved["id"] and created["status"] == "draft"
+    assert created["waybill_number"] == "001" and created["repair_minutes"] == 120
+    with pytest.raises(ValueError, match="путевой с таким номером"):
+        j.save(dispatch, next_day, copy_from=source)
+    with pytest.raises(ValueError, match="пересекается со сменой"):
+        j.save(dispatch, dict(next_day, waybill_number="002"), copy_from=source)
+    assert j.get(dispatch, approved["id"]) == approved
+    assert len(j.history(dispatch, approved["id"])) == 2
+    assert j.history(dispatch, created["id"])[0]["reason"] == f"Копия смены №{approved['id']}"
+
+
 def test_approved_shift_preserves_employment_for_both_people(company_journal, payload):
     j, tokens = company_journal
     dispatch = tokens["mixed"]

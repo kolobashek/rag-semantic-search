@@ -16,7 +16,7 @@ from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_s
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
 from rag_catalog.core.shift_trash import RETENTION_DAYS
-from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes
+from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_issue
 
 from .shift_batch_dialog import show_batch_edit
 from .shift_comments import comment_button, show_comments
@@ -153,7 +153,7 @@ def render_work_shifts(state: PageState) -> None:
         same_scope = len({r["organization_id"] for r in rows}) == 1
         multiple = len(rows) > 1
         allowed = {
-            "open": status is not None, "edit": status is not None,
+            "open": status is not None, "edit": status is not None, "copy": manager and status is not None,
             "batch": multiple and can_change and same_scope,
             "submitted": can_change and states == {"draft"}, "delete": can_change and same_scope,
             "approved": can_change and states <= {"draft", "submitted"}, "history": status is not None,
@@ -165,7 +165,7 @@ def render_work_shifts(state: PageState) -> None:
         for key, button in action_buttons.items():
             if key == "batch":
                 button.set_visibility(multiple)
-            elif key in ("open", "edit", "history", "attachments", "comments", "waybill", "print"):
+            elif key in ("open", "edit", "copy", "history", "attachments", "comments", "waybill", "print"):
                 button.set_visibility(not multiple)
             button.set_enabled(not busy and allowed[key])
         if admin:
@@ -357,21 +357,24 @@ def render_work_shifts(state: PageState) -> None:
             return None
         return dict(rows[0])
 
-    async def edit(new=False, *, shift_id=None, expected_revision=None):
+    async def edit(new=False, *, shift_id=None, expected_revision=None, copying=False):
         if journal is None:
             return
         row = {}
         try:
-            if not new:
+            if not new or copying:
                 if shift_id is None:
                     selection = selected()
                     if selection is None:
                         return
                     shift_id = selection["id"]
                 row = await call(journal.get, shift_id)
-                if row.get("register_locked"):
+                if copying and row["organization_id"] not in managed_orgs:
+                    raise PermissionError("Копирование доступно диспетчеру журнала")
+                if not copying and row.get("register_locked"):
                     raise ValueError(row["register_locked"])
-                events = await call(journal.history, shift_id)
+                if not copying:
+                    events = await call(journal.history, shift_id)
                 if expected_revision is not None and row["revision"] != expected_revision:
                     raise ValueError("Смена уже изменилась. Откройте путевой лист заново.")
             organizations = await call(journal.organizations)
@@ -382,11 +385,12 @@ def render_work_shifts(state: PageState) -> None:
             return
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl").style("background: var(--rag-surface-strong)") as editor_card:
             with ui.row().classes("w-full items-center justify-between"):
-                ui.label("Новая смена" if new else f"Смена №{row['id']}").classes("text-lg font-semibold")
-                if row and row["organization_id"] in managed_orgs:
+                title = "Новая смена" if new else f"Смена №{row['id']}"
+                ui.label(f"Черновик · копия смены №{row['id']}" if copying else title).classes("text-lg font-semibold")
+                if not new and row["organization_id"] in managed_orgs:
                     comment_button(journal, call, error, row["organization_id"], "shift", row["id"],
                                    f"Смена №{row['id']} · {row['work_date']} · {row['employee_name']}")
-            if row:
+            if not new:
                 ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
             with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full").style("max-height: 45vh; overflow-y: auto"):
                 inputs = {}
@@ -395,7 +399,7 @@ def render_work_shifts(state: PageState) -> None:
                 if expected_revision is not None:
                     inputs["entry_type"].disable()
                 org = ui.select(organizations, label="Организация журнала", value=initial_org).classes("w-full")
-                org.set_enabled(new and len(organizations) > 1)
+                org.set_enabled(new and not copying and len(organizations) > 1)
                 org.set_visibility(len(organizations) > 1)
                 picker_actions = {}
                 people_options, roster, permits = {}, {}, {}
@@ -626,7 +630,19 @@ def render_work_shifts(state: PageState) -> None:
                 split = ui.label().classes("col-span-full text-sm whitespace-pre-line")
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
                     inputs[k] = ui.input(label, value=row.get(k,"")).props("type=time")
-            refresh_rates, work_lines = shift_work_editor(journal, call, org, inputs, row, error)
+            refresh_rates, work_lines = shift_work_editor(journal, call, org, inputs, row, error, copying=copying)
+            copy_warning = ui.label().classes("text-warning text-sm break-words").props("role=status") if copying else None
+            roster_ready = saving = False
+
+            def update_save():
+                issue = ""
+                if copying:
+                    if inputs["entry_type"].value == "vehicle":
+                        issue = copy_number_issue(row, inputs["work_date"].value, inputs["waybill_number"].value)
+                    copy_warning.set_text(issue)
+                    copy_warning.set_visibility(bool(issue))
+                save_button.set_enabled(roster_ready and not saving and not issue)
+
             warning = ui.label().classes("text-negative font-medium").props("role=status")
             warning.set_visibility(False)
             no_match = ui.label().classes("text-warning text-sm").props("role=status")
@@ -646,7 +662,8 @@ def render_work_shifts(state: PageState) -> None:
                 if not values["work_date"] or bool(values["time_from"]) != bool(values["time_to"]):
                     return
                 try:
-                    clashes = await call(journal.conflict_preview,organization_id=org.value,shift_id=row.get("id"),**values)
+                    clashes = await call(journal.conflict_preview, organization_id=org.value,
+                                         shift_id=None if new else row["id"], **values)
                     if version == checks and dialog.value:
                         warning.set_text("Пересечение смен: " + clashes)
                         warning.set_visibility(bool(clashes))
@@ -658,11 +675,15 @@ def render_work_shifts(state: PageState) -> None:
             inputs["comment"] = ui.textarea("Комментарий для печати и выгрузки", value=row.get("comment", "")).classes("w-full").props("maxlength=2000 rows=2")
 
             def same_assignment():
-                return row and all((inputs[key].value or "") == row[key] for key in
+                return not new and all((inputs[key].value or "") == row[key] for key in
                                    ("organization", "work_date", "entry_type", "equipment", "assigned_equipment"))
 
             async def save():
-                save_button.disable()
+                nonlocal saving
+                if saving:
+                    return
+                saving = True
+                update_save()
                 try:
                     if not org.value or not inputs["organization"].value:
                         raise ValueError("Выберите организацию")
@@ -683,18 +704,26 @@ def render_work_shifts(state: PageState) -> None:
                     values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
                                   extra_minutes={k: v for k, v in times.items() if v})
                     saved = await call(journal.save, dict(values, organization_id=org.value, work_lines=work_lines()),
-                                       shift_id=row.get("id"), revision=row.get("revision"), require_equipment_category=True)
+                                       shift_id=None if new else row["id"], revision=None if new else row["revision"],
+                                       copy_from=(row["id"], row["revision"]) if copying else None,
+                                       require_equipment_category=True)
                     dialog.submit(saved)
                     await refresh()
-                    ui.notify("Смена сохранена", type="positive")
+                    ui.notify(f'Создан черновик смены №{saved["id"]}' if copying else "Смена сохранена", type="positive")
                 except Exception as exc:
                     error(exc)
                 finally:
-                    save_button.enable()
+                    saving = False
+                    update_save()
 
             with ui.row().classes("w-full justify-end"):
                 ui.button("Отмена", on_click=dialog.close).props("flat")
                 save_button = ui.button("Сохранить" if admin else "Сохранить и отправить", icon="save", on_click=save)
+            if copying:
+                inputs["waybill_number"].on_value_change(update_save)
+                inputs["entry_type"].on_value_change(update_save)
+                dialog.on("show", check_overlap)
+
             def set_reference(key, value):
                 field = inputs[key]
                 options = {r["name"] for r in references if r["organization_id"] == org.value and r["kind"] == key}
@@ -703,6 +732,8 @@ def render_work_shifts(state: PageState) -> None:
                         options.add(organizations[org.value])
                     if not value and len(options) == 1:
                         value = next(iter(options))
+                if copying and value not in options:
+                    value = None
                 if value:
                     options.add(value)
                 field.set_options(sorted(options), value=value)
@@ -819,13 +850,14 @@ def render_work_shifts(state: PageState) -> None:
                 return org.value, inputs["organization"].value, inputs["work_date"].value
 
             async def refresh_people(*, select=None, initial=False):
-                nonlocal pairing, roster_version, people_options, roster
+                nonlocal pairing, roster_version, people_options, roster, roster_ready
                 roster_version += 1
                 version = roster_version
                 scope, company, day = context = roster_context()
                 manager = scope in managed_orgs
                 ready = bool(scope and company and day)
-                save_button.disable()
+                roster_ready = False
+                update_save()
                 driver, substitute = inputs["employee"], inputs["assigned_employee"]
                 driver.disable()
                 substitute.disable()
@@ -859,7 +891,7 @@ def render_work_shifts(state: PageState) -> None:
                 finally:
                     pairing = False
                 pair()
-                if initial and row:
+                if initial and not new:
                     # Preserve existing records for unrelated edits, never as selectable options.
                     for key in ("employee", "assigned_employee"):
                         if row[key] and row[key] not in inputs[key].options:
@@ -867,7 +899,8 @@ def render_work_shifts(state: PageState) -> None:
                     if retained:
                         pair()
                 save_button.set_text("Сохранить" if manager else "Сохранить и отправить")
-                save_button.set_enabled(ready)
+                roster_ready = ready
+                update_save()
 
             for key in ("employee", "assigned_employee"):
                 inputs[key].on_value_change(lambda k=key: None if pairing else retained.pop(k, None))
@@ -901,7 +934,8 @@ def render_work_shifts(state: PageState) -> None:
                     return
                 rules.clear()
                 rules.update(options)
-                rules.update(original)
+                for code, line in original.items():
+                    rules[code] = dict(line, **options.get(code, {})) if copying else line
                 extra_fields.clear()
                 for code in list(clock):
                     if code not in ("work", "repair"):
@@ -1339,6 +1373,8 @@ def render_work_shifts(state: PageState) -> None:
             action_buttons["open"] = ui.button("Открыть смену", icon="open_in_new", on_click=open_selected).props("outline no-caps")
             action_buttons["edit"] = ui.button("Изменить смену", icon="edit", on_click=lambda: edit()).props("no-caps")
             if admin:
+                action_buttons["copy"] = ui.button("Копировать смену", icon="content_copy",
+                    on_click=lambda: edit(new=True, copying=True)).props("outline no-caps")
                 action_buttons["batch"] = ui.button("Изменить выбранные", icon="edit",
                     on_click=lambda: show_batch_edit(journal, call, selection(), refresh, error)).props("no-caps")
                 action_buttons["delete"] = ui.button("Удалить смену", icon="delete_outline", color="negative",

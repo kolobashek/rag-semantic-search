@@ -7,7 +7,7 @@ from nicegui import ui
 from rag_catalog.core.shift_operations import UNITS
 
 
-def shift_work_editor(journal, call, org, fields, row, report):
+def shift_work_editor(journal, call, org, fields, row, report, *, copying=False):
     original = json.loads(row.get("work_lines", "[]"))
     entries = []
     generation = 0
@@ -54,11 +54,18 @@ def shift_work_editor(journal, call, org, fields, row, report):
             return
         if version != generation or ctx != context():
             return
+        previous = available
         available = {r["id"]: r for r in found}
-        if ctx == tuple(row.get(k) for k in ("organization_id","work_date","equipment","workplace")):
+        if not copying and ctx == tuple(row.get(k) for k in ("organization_id","work_date","equipment","workplace")):
             available.update({r["rate_id"]: r for r in original})
         for rate, _ in entries:
-            rate.set_options(options(), value=rate.value if rate.value in available else None)
+            value = rate.value if rate.value in available else None
+            if copying and value is None and rate.value in previous:
+                # Carry work and units, not yesterday's tariff.
+                old = previous[rate.value]
+                value = next((r["id"] for r in found if r["unit"] == old["unit"]
+                              and r["work"].casefold() == old["work"].casefold()), None)
+            rate.set_options(options(), value=value)
         update_trip_input()
         add.set_enabled(bool(available))
 

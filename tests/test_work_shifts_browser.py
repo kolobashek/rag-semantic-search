@@ -683,6 +683,62 @@ def test_dispatcher_restores_archived_equipment_by_plate(office, pages):
     assert restored["id"] == ref["id"] and all(restored[k] == v for k, v in machine.items())
 
 
+def test_copy_shift_prefills_number_and_date_and_keeps_original(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    j = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    token = auth.create_session(username=ADMIN)
+    j.save_reference(token, "equipment", "Машина копирования", organization_id="north", **TRUCK)
+    person = j.save_employee(token, organization_id="north", offline=True, create=True,
+                             display_name="Исполнитель копии")
+    driver = j.save_employee(token, organization_id="north", offline=True, create=True, display_name="Водитель копии",
+                             categories=["truck"], licences=TRUCK_DOC)
+    day = date.today().isoformat()
+    row = j.save(token, dict(organization_id="north", organization=ORG, work_date=day, employee=person,
+                  assigned_employee=driver, equipment="Машина копирования", workplace="Двор", partner="Заказчик копии",
+                  shift_number=1, waybill_number="00451", hours=3.5, repair_hours=2, breaks=0.25, comment="Примечание",
+                  time_from="08:00", time_to="14:00"))
+    original = j.transition(token, row["id"], row["revision"], "approved")
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("row").filter(has_text="Машина копирования").get_by_role("checkbox").click()
+    copy = page.get_by_role("button", name="Копировать смену", exact=True)
+    copy.click()
+    form = page.get_by_role("dialog").first
+    expect(form.get_by_text(f'Черновик · копия смены №{row["id"]}')).to_be_visible()
+    expect(form.get_by_label("Дата", exact=True)).to_have_value(day)
+    number = form.get_by_label("Номер путевого листа", exact=True)
+    expect(number).to_have_value("00451")
+    expect(form.get_by_label("Фактически отработал", exact=True)).to_have_value("Исполнитель копии (без входа)")
+    expect(form.get_by_label("Отражён для заказчика", exact=True)).to_have_value("Водитель копии (без входа)")
+    save = form.get_by_role("button", name="Сохранить", exact=True)
+    expect(save).to_be_disabled()
+    expect(form.get_by_text("Измените номер или дату.", exact=False)).to_be_visible()
+    form.get_by_role("button", name="Отмена", exact=True).click()
+    assert j.list(token, date_from=day, date_to=day, employee=person)["count"] == 1
+    copy.click()
+    number.fill("00452")
+    expect(save).to_be_enabled()
+    expect(form.get_by_text("Пересечение смен:", exact=False)).to_be_visible()
+    form.get_by_label("Номер смены", exact=True).click()
+    page.get_by_role("option", name="2", exact=True).click()
+    form.get_by_label("Начало смены", exact=True).fill("14:00")
+    form.get_by_label("Окончание смены", exact=True).fill("20:00")
+    number.fill("00451")
+    expect(save).to_be_disabled()
+    number.fill("00452")
+    save.click()
+    form.wait_for(state="hidden", timeout=7000)
+    rows = j.list(token, date_from=day, date_to=day, employee=person)["rows"]
+    new, = [r for r in rows if r["id"] != original["id"]]
+    assert (new["status"], new["waybill_number"], new["shift_number"]) == ("draft", "00452", 2)
+    assert j.get(token, original["id"]) == original
+    for key in ("employee", "assigned_employee", "equipment", "partner", "workplace", "comment",
+                "work_minutes", "repair_minutes", "break_minutes"):
+        assert new[key] == original[key]
+
+
 def test_machine_filters_customer_driver_only_in_either_selection_order(office,pages):
     _,url,auth,password=office
     page,_=pages
