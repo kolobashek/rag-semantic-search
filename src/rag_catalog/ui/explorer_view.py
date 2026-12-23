@@ -1319,8 +1319,8 @@ def render_explorer_screen(
                                 if not ok:
                                     raise RuntimeError("Ссылка уже отозвана или не найдена.")
                                 _log_app_event(page_state, "cd_explorer", "share_public_link_revoke", details={"path": single_path})
-                                _render_public_links()
                                 ui.notify("Публичная ссылка отозвана.", type="positive")
+                                _render_public_links()
                             except Exception as exc:
                                 ui.notify(f"Не удалось отозвать ссылку: {exc}", type="negative")
 
