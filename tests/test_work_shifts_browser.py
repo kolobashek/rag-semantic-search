@@ -388,7 +388,7 @@ def test_personal_payroll_access_for_dispatcher(office, pages):
     assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
 
 
-def test_company_and_date_filter_both_people_in_shift(office, pages):
+def test_company_and_date_filter_only_the_assigned_employee_in_attendance(office, pages):
     from playwright.sync_api import expect
 
     _, url, auth, password = office
@@ -414,8 +414,8 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     employer = form.get_by_label("Организация в путевом листе", exact=True)
     employer.click()
     page.get_by_role("option", name="Альфа", exact=True).click()
-    empty = form.get_by_text("На дату смены в организации нет доступных сотрудников.")
-    expect(empty).to_be_visible()
+    empty = form.get_by_text("На дату смены в организации нет доступных сотрудников для назначения.")
+    expect(empty).to_be_hidden()
     form.get_by_role("button", name="Периоды работы").click()
     child = page.get_by_role("dialog").filter(has_text="Работодатель")
     child.get_by_label("Сотрудник", exact=True).click()
@@ -433,17 +433,16 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     page.get_by_role("option", name="Рабочий первый (без входа)").click()
     day.fill("2026-03-16")
     expect(empty).to_be_visible()
-    expect(actual).to_have_value("")
+    expect(actual).to_have_value("Рабочий первый (без входа)")
     expect(assigned).to_have_value("")
     day.fill("2026-03-01")
     expect(empty).to_be_hidden()
-    actual.click()
-    page.get_by_role("option", name="Рабочий первый (без входа)").click()
     form.get_by_role("button", name="Очистить: Организация в путевом листе").click()
     employer.click()
     page.get_by_role("option", name="Бета", exact=True).click()
     expect(empty).to_be_visible()
-    expect(actual).to_have_value("")
+    expect(actual).to_have_value("Рабочий первый (без входа)")
+    form.get_by_role("button", name="Очистить: Фактически отработал").click()
     form.get_by_role("button", name="Добавить сотрудника", exact=True).click()
     card = page.get_by_role("dialog").filter(has_text="Создать учётную запись для входа")
     card.get_by_label("ФИО", exact=True).fill("Новый сотрудник Беты")
@@ -464,6 +463,64 @@ def test_company_and_date_filter_both_people_in_shift(office, pages):
     child.get_by_label("Дата увольнения", exact=True).fill("2026-03-16")
     child.get_by_role("button", name="Сохранить период").click()
     expect(row).to_contain_text("Бета: 01.03.2026 – 16.03.2026")
+
+
+def test_dispatcher_can_record_unlicensed_worker_without_changing_customer(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    org = "actual"
+    assert auth.create_employee_organization(admin_username=root, organization_id=org, name="Журнал факта")["ok"]
+    assert auth.admin_create_user(username="fact-dispatch", password=password, roles=["dispatcher"],
+                                  organization_id=org, must_change_password=False)
+    token = auth.create_session(username="fact-dispatch")
+    j = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    j.save_reference(token, "organization", "База", organization_id=org)
+    employer = j.references(token)[0]["id"]
+    j.save_reference(token, "equipment", "Бульдозер 147", organization_id=org,
+                     equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    worker = j.save_employee(token, organization_id=org, offline=True, create=True, display_name="Исполнитель без допуска")
+    j.save_employee(token, organization_id=org, offline=True, create=True, display_name="Истекли права",
+                    categories=["dozer"], employer_id=employer, hire_date="2000-01-01",
+                    licences={"tractor": dict(marks=["E"], since="2001-01-01", until="2010-01-01")})
+    customer = j.save_employee(token, organization_id=org, offline=True, create=True, display_name="Штатный водитель",
+                               categories=["dozer"], employer_id=employer, hire_date="2000-01-01",
+                               licences={"tractor": dict(marks=["E"], since="2001-01-01", until="2090-01-01")})
+    row = j.save(token, dict(organization_id=org, organization="База", work_date=date.today().isoformat(),
+                             shift_number=1, workplace="Разрез", equipment="Бульдозер 147", employee=customer, hours=8))
+    sign_in(page, url, "fact-dispatch", password)
+    page.get_by_role("button", name="Новая смена", exact=True).click()
+    form = page.get_by_role("dialog").first
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    form.get_by_label("Отражён для заказчика", exact=True).click()
+    expect(page.get_by_role("option", name="Штатный водитель (без входа)")).to_be_visible()
+    expect(page.get_by_role("option", name="Истекли права (без входа)")).to_have_count(0)
+    page.keyboard.press("Escape")
+    form.get_by_role("button", name="Отмена", exact=True).click()
+    page.get_by_role("row").filter(has_text="Бульдозер 147").get_by_role("checkbox").click()
+    page.get_by_role("button", name="Изменить смену", exact=True).click()
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    form.get_by_label("Категория для заказчика", exact=True).click()
+    page.get_by_role("option", name="Бульдозеры", exact=True).click()
+    assigned = form.get_by_label("Отражён для заказчика", exact=True)
+    assigned.click()
+    driver = page.get_by_role("option", name="Штатный водитель (без входа)", exact=True)
+    expect(driver).to_be_visible()
+    option = page.get_by_role("option", name="Исполнитель без допуска (без входа)", exact=True)
+    expect(option).to_have_count(0)
+    driver.click()
+    form.get_by_role("button", name="Очистить: Фактически отработал").click()
+    actual = form.get_by_label("Фактически отработал", exact=True)
+    actual.fill("Испол")
+    option.click()
+    expect(assigned).to_have_value("Штатный водитель (без входа)")
+    expect(form.get_by_label("Фактическая техника / госномер", exact=True)).to_have_value("Бульдозер 147")
+    form.get_by_role("button", name="Сохранить", exact=True).click()
+    form.wait_for(state="hidden")
+    saved = j.get(token, row["id"])
+    assert (saved["employee"], saved["assigned_employee"], saved["status"]) == (worker, customer, "draft")
 
 
 def test_dispatcher_checks_missing_driver_and_repairs_cards_in_place(office, pages):
@@ -499,13 +556,13 @@ def test_dispatcher_checks_missing_driver_and_repairs_cards_in_place(office, pag
     page.get_by_role("button", name="Изменить смену", exact=True).click()
     actual = form.get_by_label("Фактически отработал", exact=True)
     assigned = form.get_by_label("Отражён для заказчика", exact=True)
-    expect(actual).to_have_value("")
+    expect(actual).to_have_value("Сменщик Иван (без входа)")
     customer_machine = form.get_by_label("Техника для заказчика", exact=True)
     expect(assigned).to_be_hidden()
     expect(customer_machine).to_be_hidden()
     form.get_by_label("Номер путевого листа", exact=True).fill("613")
-    form.get_by_role("button", name="Очистить: Фактически отработал").click()
-    actual.fill("Сменщ")
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    assigned.fill("Сменщ")
     popup = page.locator(".q-menu:visible")
     popup.get_by_role("button", name="Проверить допуск").click()
     review = page.get_by_role("dialog").filter(has_text="Проверка допуска").last
@@ -526,9 +583,9 @@ def test_dispatcher_checks_missing_driver_and_repairs_cards_in_place(office, pag
     expect(review.get_by_text("По выбранным условиям ограничений нет.")).to_be_visible()
     page.keyboard.press("Escape")
     expect(form.get_by_label("Номер путевого листа", exact=True)).to_have_value("613")
-    actual.click()
+    assigned.click()
     page.get_by_role("option", name="Сменщик Иван (без входа)").click()
-    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    form.get_by_role("button", name="Очистить: Отражён для заказчика").click()
     expect(customer_machine).to_be_hidden()
     assigned.click()
     page.get_by_role("option", name="Водитель Пётр (без входа)").click()
@@ -626,7 +683,7 @@ def test_dispatcher_restores_archived_equipment_by_plate(office, pages):
     assert restored["id"] == ref["id"] and all(restored[k] == v for k, v in machine.items())
 
 
-def test_driver_and_machine_filter_each_other(office,pages):
+def test_machine_filters_customer_driver_only_in_either_selection_order(office,pages):
     _,url,auth,password=office
     page,_=pages
     j=WorkShiftJournal(Path(auth.db_path).parent/"work_shifts.db",auth)
@@ -644,6 +701,10 @@ def test_driver_and_machine_filter_each_other(office,pages):
     page.get_by_role("option",name="Грейдер Г-78",exact=True).click()
     form.get_by_label("Фактически отработал",exact=True).click()
     page.get_by_role("option",name="Оператор Грейдер Г-78 (без входа)",exact=True).wait_for()
+    page.get_by_role("option",name="Оператор Легковой Б-78 (без входа)",exact=True).click()
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    form.get_by_label("Отражён для заказчика", exact=True).click()
+    page.get_by_role("option",name="Оператор Грейдер Г-78 (без входа)",exact=True).wait_for()
     assert not page.get_by_role("option",name="Оператор Легковой Б-78 (без входа)",exact=True).is_visible()
     page.keyboard.press("Escape")
     form.get_by_role("button",name="Отмена",exact=True).click()
@@ -652,7 +713,11 @@ def test_driver_and_machine_filter_each_other(office,pages):
     page.get_by_role("option",name="Оператор Легковой Б-78 (без входа)",exact=True).click()
     form.get_by_label("Фактическая техника / госномер",exact=True).click()
     page.get_by_role("option",name="Легковой Б-78",exact=True).wait_for()
-    assert not page.get_by_role("option",name="Грейдер Г-78",exact=True).is_visible()
+    page.get_by_role("option",name="Грейдер Г-78",exact=True).click()
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    form.get_by_label("Отражён для заказчика", exact=True).click()
+    page.get_by_role("option",name="Оператор Грейдер Г-78 (без входа)",exact=True).click()
+    assert form.get_by_label("Фактически отработал",exact=True).input_value()=="Оператор Легковой Б-78 (без входа)"
 
 
 def test_freight_note_editor_keeps_kg_and_derives_trips(office, pages):

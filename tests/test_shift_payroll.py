@@ -40,6 +40,31 @@ def payroll(accounts, tmp_path):
     return journal, MonthlyPayroll(journal), tokens
 
 
+def test_actual_worker_has_no_permit_or_employer_but_gets_the_hours_and_pay(payroll):
+    from rag_catalog.core.waybill_registers import WaybillRegisters
+
+    journal, service, tokens = payroll
+    dispatch, boss = tokens["dispatch"], tokens["cloud"]
+    journal.save_reference(dispatch, "organization", "Org")
+    employer = journal.references(dispatch)[0]["id"]
+    journal.save_reference(dispatch, "equipment", "Truck", equipment_category="truck",
+                           licence_kind="road", licence_mark="C")
+    journal.save_employment(dispatch, organization_id="default", employee="driver",
+                            employer_id=employer, hired_on="2026-01-01")
+    journal.set_categories(dispatch, "default", "driver", ["truck"], licences={
+        "road": dict(marks=["C"], since="2026-01-01", until="2026-10-07")})
+    actual = journal.save_employee(dispatch, create=True, offline=True, display_name="Исполнитель")
+    service.set_pay_method(boss, "default", "2026-10", actual, "hour", "270")
+    row = journal.save(dispatch, data(employee=actual, assigned_employee="driver", partner="Заказчик",
+                                     waybill_number="147"), require_equipment_category=True)
+    journal.transition(dispatch, row["id"], row["revision"], "approved")
+    people = service.sheet(boss, "default", "2026-10")["people"]
+    assert people[actual]["estimate"] == 8 * 27000 and "driver" not in people
+    assert journal.month_sheet(dispatch, "2026-10")[actual]["approved"] == 480
+    line, = WaybillRegisters(journal).open(dispatch, "default", "2026-10", "Заказчик")["rows"]
+    assert line["employee_name"] == row["assigned_employee_name"] != row["employee_name"]
+
+
 def test_employee_pay_modes_by_month_repair_overrides_and_legacy_settings(payroll):
     j, service, tokens = payroll
     boss, dispatch = tokens["cloud"], tokens["dispatch"]

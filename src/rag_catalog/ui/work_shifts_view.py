@@ -398,7 +398,7 @@ def render_work_shifts(state: PageState) -> None:
                 org.set_enabled(new and len(organizations) > 1)
                 org.set_visibility(len(organizations) > 1)
                 picker_actions = {}
-                people_options, permits = {}, {}
+                people_options, roster, permits = {}, {}, {}
                 review_buttons, searches = [], {}
                 retained = {}
                 pairing = False
@@ -449,7 +449,8 @@ def render_work_shifts(state: PageState) -> None:
                     with editor_card:
                         await show_assignment_review(journal, call, scope, organizations[scope], error, updated,
                             company=company, day=day, equipment=inputs[machine].value or "",
-                            category=category.value or "", query=query.removesuffix(" (без входа)"))
+                            category=(category.value or "") if key == "assigned_employee" else "",
+                            query=query.removesuffix(" (без входа)"))
 
                 def review_action(key):
                     field = inputs[key]
@@ -494,7 +495,7 @@ def render_work_shifts(state: PageState) -> None:
                                     else:
                                         set_reference(key, value if any(r["name"] == value and r["kind"] == kind
                                                       and r["organization_id"] == saved_org for r in refs) else None)
-                                    pair("equipment")
+                                    pair()
 
                         try:
                             refs = await call(journal.references) if selected else references
@@ -557,10 +558,10 @@ def render_work_shifts(state: PageState) -> None:
 
                 inputs["work_date"] = ui.input("Дата", value=row.get("work_date", date.today().isoformat())).props("type=date")
                 picker("organization", "Организация в путевом листе", "Добавить организацию")
-                category = ui.select(CATEGORIES, label="Категория сотрудника", clearable=True).classes("w-full")
                 with ui.column().classes("w-full min-w-0 gap-1"):
                     picker("employee", "Фактически отработал", "Добавить сотрудника").props("stack-label")
                     other_person = ui.checkbox("Для заказчика другой водитель", value=bool(row.get("assigned_employee"))).props("dense")
+                    category = ui.select(CATEGORIES, label="Категория для заказчика", clearable=True).classes("w-full")
                     picker("assigned_employee", "Отражён для заказчика", "Добавить сотрудника для заказчика").props("stack-label")
                 with ui.column().classes("w-full min-w-0 gap-1") as vehicle_fields:
                     picker("equipment", "Фактическая техника / госномер", "Добавить технику").props("stack-label")
@@ -713,6 +714,9 @@ def render_work_shifts(state: PageState) -> None:
                     assigned.set_options(sorted(options | ({current} if current else set())), value=current)
 
             def show_replacements():
+                category.set_visibility(org.value in managed_orgs and other_person.value)
+                if not other_person.value:
+                    category.value = None
                 for toggle, key in ((other_person, "assigned_employee"), (other_machine, "assigned_equipment")):
                     inputs[key].set_visibility(toggle.value)
                     if not toggle.value:
@@ -726,6 +730,7 @@ def render_work_shifts(state: PageState) -> None:
                 other_person.set_visibility(manager)
                 other_machine.set_visibility(manager)
                 vehicle_fields.set_visibility(vehicle)
+                category.set_label("Категория для заказчика" if vehicle else "Категория назначенного сотрудника")
                 inputs["assigned_employee"].set_label("Отражён для заказчика" if vehicle else "Назначенный сотрудник")
                 repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
@@ -753,7 +758,7 @@ def render_work_shifts(state: PageState) -> None:
                 for update in picker_actions.values():
                     update()
 
-            def pair(prefer="employee"):
+            def pair():
                 nonlocal pairing
                 if pairing:
                     return
@@ -761,7 +766,8 @@ def render_work_shifts(state: PageState) -> None:
                 try:
                     driver, machine = inputs["employee"],inputs["equipment"]
                     who,which = driver.value,machine.value
-                    opts = {k:v for k,v in people_options.items() if not category.value or category.value in permits.get(k,())}
+                    manager = org.value in managed_orgs
+                    opts = {k:v for k,v in roster.items() if not category.value or category.value in permits.get(k,())}
                     vehicle = inputs["entry_type"].value=="vehicle"
                     eqs = {r["name"]:r for r in references if r["kind"]=="equipment" and r["organization_id"]==org.value
                            and r["equipment_category"] and r["licence_kind"] and r["licence_mark"]}
@@ -772,34 +778,37 @@ def render_work_shifts(state: PageState) -> None:
                         r = eqs.get(name)
                         rights = permits.get(person,())
                         return bool(r and r["equipment_category"] in rights and r["licence_kind"]+":"+r["licence_mark"] in rights)
-                    who = who if who in opts else None
+                    who = who if who in people_options else None
                     which = which if vehicle and which in eqs else None
-                    if who and which and not allowed(who,which):
-                        if prefer=="equipment" and org.value in managed_orgs:
-                            who=None
-                        else:
-                            which=None
-                    possible_people = {k:v for k,v in opts.items() if not which or allowed(k,which)}
-                    possible_eqs = sorted(k for k in eqs if not who or allowed(who,k))
+                    if not manager and who and which and not allowed(who, which):
+                        which = None
+                    possible_eqs = sorted(k for k in eqs if manager or not who or allowed(who,k))
                     assigned = inputs["assigned_employee"]
                     assigned_machine = (inputs["assigned_equipment"].value or which) if vehicle else None
-                    candidates = {k:v for k,v in opts.items() if not assigned_machine or allowed(k,assigned_machine)}
+                    machines = (assigned_machine,) if assigned_machine else eqs
+                    candidates = {k: v for k, v in opts.items()
+                                  if not vehicle or any(allowed(k, name) for name in machines)}
                     if assigned.options != candidates or (assigned.value and assigned.value not in candidates):
                         assigned.set_options(candidates, value=assigned.value if assigned.value in candidates else None)
-                    if driver.options!=possible_people or driver.value!=who:
-                        driver.set_options(possible_people,value=who)
                     if machine.options!=possible_eqs or machine.value!=which:
                         machine.set_options(possible_eqs,value=which)
-                    empty_roster = org.value and inputs["organization"].value and inputs["work_date"].value and not people_options
-                    msg = ("На дату смены в организации нет доступных сотрудников." if empty_roster else
-                           "Нет сотрудников с подходящими допусками на дату смены." if which and not possible_people else
-                           "Нет подходящей техники. Проверьте допуски сотрудника и требования в карточке техники." if who and not possible_eqs else "")
+                    msg = ""
+                    if all(roster_context()) and (vehicle or other_person.value or not manager):
+                        if not roster:
+                            msg = "На дату смены в организации нет доступных сотрудников для назначения."
+                        elif other_person.value and not candidates:
+                            msg = "Нет подходящих сотрудников для назначения. Проверьте категорию и допуски."
+                        elif vehicle and who and not other_person.value and who not in candidates:
+                            msg = ("Для заказчика: нет периода работы в этой организации на дату смены."
+                                   if who not in roster else "Для заказчика: проверьте допуск к технике на дату смены.")
+                        elif vehicle and who and not possible_eqs:
+                            msg = "Нет подходящей техники. Проверьте допуски и требования в карточке техники."
                     if same_assignment() and not who and "employee" in retained:
-                        msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте допуск."
+                        msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте карточку сотрудника."
                     if same_assignment() and not assigned.value and "assigned_employee" in retained:
                         msg += f" {assigned.label}: {row['assigned_employee_name']}. Проверьте допуск."
                     no_match.set_text(msg)
-                    no_match.set_visibility(bool(msg and (empty_roster or vehicle or historic)))
+                    no_match.set_visibility(bool(msg))
                 finally:
                     pairing = False
                 driver_labels()
@@ -810,7 +819,7 @@ def render_work_shifts(state: PageState) -> None:
                 return org.value, inputs["organization"].value, inputs["work_date"].value
 
             async def refresh_people(*, select=None, initial=False):
-                nonlocal pairing, roster_version
+                nonlocal pairing, roster_version, people_options, roster
                 roster_version += 1
                 version = roster_version
                 scope, company, day = context = roster_context()
@@ -824,7 +833,7 @@ def render_work_shifts(state: PageState) -> None:
                 for button in review_buttons:
                     button.set_visibility(manager)
                 try:
-                    people = await call(journal.users, organization_id=scope, organization=company, work_date=day) if ready else {}
+                    people, eligible = await call(journal.shift_people, organization_id=scope, organization=company, work_date=day)
                     marks = await call(journal.qualifications, scope, work_date=day) if ready else {}
                 except Exception as exc:
                     if version == roster_version:
@@ -833,43 +842,45 @@ def render_work_shifts(state: PageState) -> None:
                 if version != roster_version or context != roster_context():
                     return
                 if select and ready and select not in people:
-                    ui.notify("Сотрудник недоступен на дату смены в выбранной организации.", type="warning")
+                    ui.notify("Сотрудник недоступен в этом журнале.", type="warning")
                 current = row.get("employee") if initial else (select or driver.value)
                 if not manager:
                     current = (state.current_user or {}).get("username")
                 assigned = row.get("assigned_employee") if initial else substitute.value
-                people_options.clear()
-                people_options.update(people)
+                people_options, roster = people, eligible
                 permits.clear()
                 permits.update(marks)
                 pairing = True
                 try:
                     driver.set_options(people, value=current if current in people else None)
-                    substitute.set_options(people, value=assigned if assigned in people else None)
-                    driver.set_enabled(manager and ready)
+                    substitute.set_options(roster, value=assigned if assigned in roster else None)
+                    driver.set_enabled(manager)
                     substitute.set_enabled(manager and ready)
                 finally:
                     pairing = False
-                pair("equipment")
+                pair()
                 if initial and row:
                     # Preserve existing records for unrelated edits, never as selectable options.
                     for key in ("employee", "assigned_employee"):
                         if row[key] and row[key] not in inputs[key].options:
                             retained[key] = row[key]
                     if retained:
-                        pair("equipment")
+                        pair()
                 save_button.set_text("Сохранить" if manager else "Сохранить и отправить")
                 save_button.set_enabled(ready)
 
             for key in ("employee", "assigned_employee"):
                 inputs[key].on_value_change(lambda k=key: None if pairing else retained.pop(k, None))
             inputs["assigned_employee"].on_value_change(driver_labels)
-            other_person.on_value_change(show_replacements)
+            def change_driver_role():
+                show_replacements()
+                pair()
+            other_person.on_value_change(change_driver_role)
             other_machine.on_value_change(show_replacements)
             category.on_value_change(lambda:pair())
-            inputs["employee"].on_value_change(lambda:pair("employee"))
-            inputs["equipment"].on_value_change(lambda:pair("equipment"))
-            inputs["assigned_equipment"].on_value_change(lambda:pair("equipment"))
+            inputs["employee"].on_value_change(pair)
+            inputs["equipment"].on_value_change(pair)
+            inputs["assigned_equipment"].on_value_change(pair)
             inputs["work_date"].on_value_change(refresh_people)
             def entry_changed():
                 set_entry_type()
@@ -900,7 +911,6 @@ def render_work_shifts(state: PageState) -> None:
                         if code not in ("work", "repair"):
                             duration(code, kind["label"], kind.get("minutes", 0))
                 pairing=True
-                category.set_visibility(manager)
                 category.value = None
                 inputs["assigned_equipment"].value = None
                 inputs["assigned_equipment"].set_enabled(manager)

@@ -395,6 +395,10 @@ def two_issuers(app):
     for ref in journal.references("dispatcher"):
         journal.save_employment("dispatcher", organization_id="north", employee="driver",
                                 employer_id=ref["id"], hired_on="2026-01-01")
+    journal.save_reference("dispatcher", "equipment", "Трактор", organization_id="north",
+                           equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    journal.set_categories("dispatcher", "north", "driver", ["dozer"], licences={
+        "tractor": dict(marks=["E"], since="2026-01-01", until="2030-01-01")})
     return journal, regs
 
 

@@ -698,6 +698,48 @@ def test_assignment_review_is_scoped_and_never_waives_restrictions(company_journ
     assert j.save(t, values, require_equipment_category=True)["assigned_employee"] == "northie"
 
 
+def test_actual_and_customer_rosters_are_independent_and_rechecked(company_journal, payload):
+    j, tokens = company_journal
+    dispatch, org = tokens["mixed"], "north"
+    for name in ("Альфа", "Бета"):
+        j.save_reference(dispatch, "organization", name, organization_id=org)
+    employers = {r["name"]: r["id"] for r in j.references(dispatch)}
+    j.save_reference(dispatch, "equipment", payload["equipment"], organization_id=org,
+                     equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    other = j.save_employee(dispatch, organization_id=org, create=True, offline=True, display_name="Другой работодатель",
+                            categories=["dozer"], employer_id=employers["Бета"], hire_date="2020-01-01",
+                            licences={"tractor": dict(marks=["E"], since="2020-01-01", until="2026-06-30")})
+    unlinked = j.save_employee(dispatch, organization_id=org, create=True, offline=True, display_name="Без периода")
+    j.save_employment(dispatch, organization_id=org, employee="northie",
+                      employer_id=employers["Альфа"], hired_on="2020-01-01")
+    j.set_categories(dispatch, org, "northie", ["dozer"], licences={
+        "tractor": dict(marks=["E"], since="2020-01-01", until="2030-01-01")})
+    scope = dict(organization_id=org, organization="Альфа", work_date=payload["work_date"])
+    people, roster = j.shift_people(dispatch, **scope)
+    assert {other, unlinked, "northie"} <= people.keys() and set(roster) == {"northie"}
+    assert "southie" not in people
+    own, _ = j.shift_people(tokens["northie"], **scope)
+    assert set(own) == {"northie"}
+    values = dict(payload, **scope, employee=other, assigned_employee="northie")
+    with pytest.raises(ValueError, match="не оформлен"):
+        j.save(dispatch, dict(values, assigned_employee=""), require_equipment_category=True)
+    with pytest.raises(ValueError, match="недоступен"):
+        j.save(dispatch, dict(values, employee="southie"), require_equipment_category=True)
+    saved = j.save(dispatch, values, require_equipment_category=True)
+    updated, = j.batch_edit(dispatch, [(saved["id"], saved["revision"])], {"employee": unlinked})
+    assert (updated["employee"], updated["assigned_employee"]) == (unlinked, "northie")
+    j.set_categories(dispatch, org, "northie", ["dozer"], licences={
+        "tractor": dict(marks=["E"], since="2020-01-01", until="2026-10-05")})
+    with pytest.raises(ValueError, match="удостоверения"):
+        j.transition(dispatch, updated["id"], updated["revision"], "approved")
+    machine = next(r for r in j.references(dispatch) if r["kind"] == "equipment")
+    j.save_reference(dispatch, "equipment", machine["name"], organization_id=org, record_id=machine["id"],
+                     revision=machine["revision"], equipment_category="dozer")
+    with pytest.raises(ValueError, match="требуемое удостоверение"):
+        j.transition(dispatch, updated["id"], updated["revision"], "approved")
+    assert j.get(dispatch, updated["id"])["status"] == "draft"
+
+
 def test_approved_shift_preserves_employment_for_both_people(company_journal, payload):
     j, tokens = company_journal
     dispatch = tokens["mixed"]
@@ -708,6 +750,10 @@ def test_approved_shift_preserves_employment_for_both_people(company_journal, pa
     shared = dict(organization_id="north", employer_id=refs["Альфа"], hired_on="2026-10-01")
     staff = ("northie", other)
     periods = [j.save_employment(dispatch, employee=p, **shared) for p in staff]
+    j.save_reference(dispatch, "equipment", payload["equipment"], organization_id="north",
+                     equipment_category="truck", licence_kind="road", licence_mark="C")
+    j.set_categories(dispatch, "north", other, ["truck"], licences={
+        "road": dict(marks=["C"], since="2026-01-01", until="2030-01-01")})
     shift = j.save(dispatch, dict(payload, organization_id="north", organization="Альфа",
                                   employee=staff[0], assigned_employee=other))
     j.transition(dispatch, shift["id"], shift["revision"], "approved")

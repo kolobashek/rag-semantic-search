@@ -198,6 +198,10 @@ def test_month_book_preview_filters_issuers_and_exports_visible_registers(office
     for issuer, _, _ in docs:
         journal.save_reference(token, "organization", issuer, organization_id=scope)
     employers = {r["name"]: r["id"] for r in journal.references(token) if r["kind"] == "organization"}
+    journal.save_reference(token, "equipment", "Самосвал 45", organization_id=scope,
+                           equipment_category="truck", licence_kind="road", licence_mark="C")
+    journal.set_categories(token, scope, admin, ["truck"], licences={
+        "road": dict(marks=["C"], since="2025-01-01", until="2030-01-01")})
     for day, (issuer, partner, number) in enumerate(docs, 1):
         journal.save_employment(token, organization_id=scope, employee=admin, employer_id=employers[issuer],
                                 hired_on="2025-07-01")

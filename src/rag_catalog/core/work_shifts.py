@@ -439,6 +439,19 @@ class WorkShiftJournal:
             result = {k:v for k,v in result.items() if k in members}
         return result
 
+    def shift_people(self, token, *, organization_id, organization, work_date):
+        """Return the journal directory and the narrower roster for the waybill."""
+        user = self._user(token)
+        if not organization_id:
+            return {}, {}
+        people = self.users(token, organization_id=organization_id)
+        roster = {}
+        if organization and work_date:
+            with self._connection() as conn:
+                eligible = self._eligible_staff(conn, organization_id, organization, _day(work_date))
+            roster = people if eligible is None else {k: v for k, v in people.items() if k in eligible}
+        return (people if _manager(user, organization_id) else roster), roster
+
     @staticmethod
     def _eligible_staff(conn, org, organization, day):
         # A journal is an access boundary. Its waybill employers have separate, dated rosters.
@@ -729,22 +742,43 @@ class WorkShiftJournal:
         )
         return _journal_row(row)
 
+    def _validate_assignment(self, conn, user, values, *, strict, approving=False):
+        # Without a separate customer driver the actual worker fills both roles.
+        vehicle = values["entry_type"] == "vehicle"
+        org, day = values["organization_id"], values["work_date"]
+        manager = _manager(user, org)
+        if not vehicle and manager and not values["assigned_employee"]:
+            return
+        eligible = self._eligible_staff(conn, org, values["organization"], day)
+        key = "assigned_employee" if values["assigned_employee"] else "employee"
+        checks = [(key, values["assigned_equipment"] or values["equipment"])]
+        if not manager and (values["assigned_employee"] or values["assigned_equipment"]):
+            # Self-service cannot use an existing substitution to bypass its own checks.
+            checks.append(("employee", values["equipment"]))
+        for field, equipment in checks:
+            person = values[field]
+            if eligible is not None and person not in eligible:
+                if approving:
+                    raise ValueError(f'{values[field + "_name"]}: нет периода работы в «{values["organization"]}» '
+                                     f'на {day}. Откройте «Периоды работы» в карточке сотрудника.')
+                role = "Водитель для заказчика" if vehicle and manager else "Сотрудник"
+                raise ValueError(f"{role} не оформлен в выбранной организации на дату смены")
+            if approving or field == "assigned_employee":
+                self._employee_name(conn, user, org, person)
+            if vehicle:
+                # Legacy journals without employer directories can contain free-text equipment.
+                self._check_assignment(conn, org, person, equipment.casefold(), day,
+                                       strict or (approving and eligible is not None))
+
     def _prepare_assignment(self, conn, user, values, old, *, strict):
-        org, employee = values["organization_id"], values["employee"]
+        org = values["organization_id"]
         assigned = values["assigned_employee"]
         # A correction to a waybill number is not a new assignment of a legacy driver.
         changed = any(values[k] != old.get(k) for k in (
             "organization", "work_date", "employee", "assigned_employee", "entry_type", "equipment", "assigned_equipment"
         ))
         if changed:
-            eligible = self._eligible_staff(conn, org, values["organization"], values["work_date"])
-            if eligible is not None and (employee not in eligible or (assigned and assigned not in eligible)):
-                raise ValueError("Сотрудник не оформлен в выбранной организации на дату смены")
-        if changed and values["entry_type"] == "vehicle":
-            self._check_assignment(conn, org, employee, values["equipment_key"], values["work_date"], strict)
-            if assigned:
-                self._check_assignment(conn, org, assigned, (values["assigned_equipment"] or values["equipment"]).casefold(),
-                                       values["work_date"], strict)
+            self._validate_assignment(conn, user, values, strict=strict)
         if assigned == old.get("assigned_employee"):
             values["assigned_employee_name"] = old["assigned_employee_name"]
         else:
@@ -890,18 +924,7 @@ class WorkShiftJournal:
                     if message := self.register_lock(conn, row, approving=status == "approved"):
                         raise ValueError(message)
                     if status == "approved":
-                        eligible = self._eligible_staff(conn, row["organization_id"], row["organization"], row["work_date"])
-                        for key in ("employee", "assigned_employee"):
-                            if row[key] and eligible is not None and row[key] not in eligible:
-                                raise ValueError(f'{row[key + "_name"]}: нет периода работы в «{row["organization"]}» '
-                                                 f'на {row["work_date"]}. Откройте «Периоды работы» в карточке сотрудника.')
-                    if status == "approved" and row["entry_type"] == "vehicle":
-                        self._check_assignment(conn, row["organization_id"], row["employee"], row["equipment_key"],
-                                               row["work_date"], False)
-                        if row["assigned_employee"]:
-                            self._check_assignment(conn, row["organization_id"], row["assigned_employee"],
-                                                   (row["assigned_equipment"] or row["equipment"]).casefold(),
-                                                   row["work_date"], False)
+                        self._validate_assignment(conn, user, row, strict=False, approving=True)
                     has_cargo = row["trip_count"] > 0 and bool(json.loads(row["cargo_lines"]))
                     if status in {"submitted", "approved"} and not shift_time.lines(row) and not has_cargo:
                         raise ValueError("Перед отправкой на проверку укажите отработанные часы")

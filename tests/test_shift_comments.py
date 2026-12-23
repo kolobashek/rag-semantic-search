@@ -22,6 +22,10 @@ def cards(tmp_path):
     auth = SimpleNamespace(get_user_by_session=people.get, get_user=lambda username: people.get(username),
                            list_employee_organizations=lambda: [dict(id="north", name="North"), dict(id="south", name="South")])
     journal = WorkShiftJournal(tmp_path / "shifts.db", auth)
+    journal.save_reference("dispatcher", "equipment", "Truck", organization_id="north",
+                           equipment_category="truck", licence_kind="road", licence_mark="C")
+    journal.set_categories("dispatcher", "north", "driver", ["truck"], licences={
+        "road": dict(marks=["C"], since="2026-01-01", until="2030-01-01")})
     row = journal.save("dispatcher", dict(organization="North", organization_id="north", work_date="2026-11-14",
                                           employee="driver", equipment="Truck", workplace="Site", partner="Partner",
                                           waybill_number="001", hours=8.5, shift_number=2, comment="Public"))
