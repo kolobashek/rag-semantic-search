@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from nicegui import Client, app, ui
 
@@ -73,7 +74,11 @@ def test_distribution_can_be_shared_as_a_revocable_download(cloud, monkeypatch, 
     url = link["url"]
     assert url.startswith("https://cloud.example.test/api/cloud-drive/public/download?token=")
     assert link["access_level"] == "viewer"
-    anonymous = TestClient(app)
+    # Keep the actual public download route and FastAPI error responses. NiceGUI's
+    # HTML 404 renderer needs a full ui.run() lifecycle on older server versions.
+    anonymous = TestClient(FastAPI(routes=[
+        route for route in app.routes if getattr(route, "path", "") == "/api/cloud-drive/public/download"
+    ]))
     download = anonymous.get(url)
     assert download.status_code == 200
     assert download.content == content
