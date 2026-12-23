@@ -643,6 +643,13 @@ def _spreadsheet_row_text(row: Any) -> str:
     return text
 
 
+def _xlsx_rows(sheet: Any) -> Iterator[Any]:
+    # Exporters can declare A1 even when sheetData contains hundreds of rows.
+    # In read-only mode use the streamed XML, not the advertised rectangle.
+    sheet.reset_dimensions()
+    return sheet.iter_rows(values_only=True)
+
+
 def extract_xlsx(filepath: Path, *, max_chars: int = 0) -> str:
     """Extract text from XLSX with optional early stop by accumulated chars."""
     wb: Any | None = None
@@ -656,7 +663,7 @@ def extract_xlsx(filepath: Path, *, max_chars: int = 0) -> str:
                 break
             sheet_name = ws.title
             parts.append(f"Лист: {sheet_name}")
-            for row in ws.iter_rows(values_only=True):
+            for row in _xlsx_rows(ws):
                 row_text = _spreadsheet_row_text(row)
                 if row_text:
                     parts.append(row_text)
@@ -709,7 +716,7 @@ def extract_xlsx_document(
             if done:
                 break
             sheet_name = str(ws.title)
-            for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+            for row_idx, row in enumerate(_xlsx_rows(ws), start=1):
                 row_text = _spreadsheet_row_text(row)
                 if not row_text:
                     continue

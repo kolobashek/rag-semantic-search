@@ -144,6 +144,30 @@ def _write_missing_shared_strings_xlsx(path: Path) -> None:
         )
 
 
+def test_read_only_xlsx_uses_rows_beyond_incorrect_dimensions(tmp_path: Path) -> None:
+    source = tmp_path / "source.xlsx"
+    exported = tmp_path / "exported.xlsx"
+    wb = Workbook()
+    wb.active["C7"] = "First visible record"
+    wb.active["D12"] = "Last visible record"
+    wb.save(source)
+    with ZipFile(source) as src, ZipFile(exported, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                assert b'dimension ref="C7:D12"' in data
+                data = data.replace(b'dimension ref="C7:D12"', b'dimension ref="A1"')
+            dst.writestr(name, data)
+
+    text = extract_xlsx(exported)
+    assert "First visible record" in text and "Last visible record" in text
+    doc = extract_xlsx_document(exported, skip_ocr=True)
+    assert [(b.row_start, b.text) for b in doc.blocks] == [
+        (7, "First visible record"), (12, "Last visible record"),
+    ]
+    assert len(extract_xlsx_document(exported, max_chars=5, skip_ocr=True).blocks) == 1
+
+
 def test_extract_xlsx_tolerates_shared_strings_case(tmp_path: Path) -> None:
     path = tmp_path / "case-broken.xlsx"
     _write_case_broken_shared_strings_xlsx(path)
