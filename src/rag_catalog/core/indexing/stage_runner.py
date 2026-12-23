@@ -20,6 +20,7 @@ from zipfile import ZipFile
 from qdrant_client.models import PointStruct
 from tqdm import tqdm
 
+from .. import nightly_index
 from ..distributions import is_distribution_path, is_distribution_source
 from ..document_facts import compact_facts
 from ..exact_tokens import add_numeric_tokens, repair_zip_member_name
@@ -132,8 +133,8 @@ def _bounded_executor_results(
         completed, _ = wait(tuple(futures), return_when=FIRST_COMPLETED)
         for future in completed:
             source_item = futures.pop(future)
-            submit_next()
             yield future, source_item
+            submit_next()
 
 
 def _hidden_subprocess_kwargs() -> Dict[str, Any]:
@@ -499,11 +500,17 @@ class IndexStageRunner:
             raise ValueError(f"Неизвестный stage: {stage!r}. Допустимо: {self._stages} или 'content'")
         indexer = self._indexer
         indexer.current_stage = stage
+        tail = stage == "large" and getattr(indexer, "nightly", False)
+        if tail and (not indexer.skip_ocr or not getattr(indexer, "_nightly_tasks", None)):
+            raise RuntimeError("Ночной этап требует ограниченную выборку без OCR")
 
         # ONNX can retain the largest inference allocation until the process exits.
         # Limit the encoder independently of how often we flush to Qdrant.
         ENCODE_BATCH = getattr(indexer, "encode_batch_size", 64)
         WRITE_BATCH = max(64, min(2048, int(getattr(indexer, "batch_size", 1000) or 1000)))
+        if tail:
+            ENCODE_BATCH = min(ENCODE_BATCH, 4)
+            WRITE_BATCH = 1  # Finish one file before checking the next resource budget.
 
         # Семафор ограничивает число одновременно «зависших» daemon-потоков.
         # При массовых SMB-таймаутах без ограничения они накапливаются до OOM.
@@ -519,7 +526,7 @@ class IndexStageRunner:
         requested = getattr(indexer, "only_paths", None) or set()
         only_paths = {_normalize_only_path_key(path) for path in requested if str(path or "").strip()}
         direct = _direct_inventory_paths(indexer.catalog_path, requested)
-        candidates = direct if direct is not None else iter_inventory_paths(indexer.catalog_path)
+        candidates = () if tail else (direct if direct is not None else iter_inventory_paths(indexer.catalog_path))
         all_files = [
             f
             for f in candidates
@@ -750,7 +757,7 @@ class IndexStageRunner:
                 return []
             return tasks
 
-        all_tasks: List[Dict[str, Any]] = []
+        all_tasks: List[Dict[str, Any]] = list(indexer._nightly_tasks) if tail else []
         for filepath in all_files:
             if only_paths:
                 keys = {str(filepath), str(filepath.relative_to(indexer.catalog_path))}
@@ -847,7 +854,7 @@ class IndexStageRunner:
             reverse=True,
         )
         state_db = getattr(indexer, "state_db", None)
-        if only_paths and len(scope_files) <= _SMALL_SELECTION_LIMIT and hasattr(state_db, "get_entry"):
+        if (tail or only_paths) and len(scope_files) <= _SMALL_SELECTION_LIMIT and hasattr(state_db, "get_entry"):
             # A small OCR retry should not materialize the entire catalog in RAM.
             state_snapshot = {}
             for item in scope_files:
@@ -857,6 +864,9 @@ class IndexStageRunner:
                     state_snapshot[key] = entry
         else:
             state_snapshot = state_db.entries_snapshot() if hasattr(state_db, "entries_snapshot") else {}
+
+        if stage == "small" and getattr(indexer, "nightly", False) and not only_paths and not getattr(indexer, "dry_run", False):
+            indexer._nightly_tasks = nightly_index.select_tail(all_tasks, state_snapshot)
 
         stage_stats: Dict[str, int] = {
             "total_files": len(scope_files),
@@ -1149,6 +1159,12 @@ class IndexStageRunner:
             size_bytes = int(item.get("size_bytes") or 0)
 
             existing_entry = state_snapshot.get(file_key)
+            if tail:
+                if not nightly_index.tail_eligible(item, existing_entry):
+                    return {"skipped": True}
+                disk_fingerprint = indexer._get_file_fingerprint(source_path)[0]
+                if disk_fingerprint != fingerprint.split(":", 1)[0]:
+                    return {"skipped": True}
             existing_status = str((existing_entry or {}).get("status") or (existing_entry or {}).get("stage") or "")
             if (
                 existing_entry
@@ -1180,7 +1196,7 @@ class IndexStageRunner:
 
             # Таймаут на извлечение. Для large-этапа PDFs включает OCR (tesseract),
             # который может занимать несколько минут на многостраничных документах.
-            FILE_TIMEOUT = 600 if stage == "large" else 45  # секунд
+            FILE_TIMEOUT = 600 if stage == "large" and not tail else 45  # секунд
 
             t_start = time.monotonic()
             full_text = ""
@@ -1409,6 +1425,18 @@ class IndexStageRunner:
                     append_from_chunk = 0
                 if append_from_chunk > 0:
                     append_only = True
+            if tail:
+                if failure_error:
+                    raise RuntimeError("Ошибка чтения при доиндексации: " + failure_error)
+                if append_only and (deferred_ocr or not nightly_index.prefix_matches(
+                    indexer, file_key, relative_path, chunks, append_from_chunk,
+                )):
+                    raise RuntimeError("Не подтверждено совпадение с началом документа в индексе")
+                if indexer._get_file_fingerprint(source_path)[0] != disk_fingerprint:
+                    return {"skipped": True}
+                limit = min(nightly_index.TAIL_PER_FILE, nightly_index.TAIL_POINTS - stage_stats["points_added"])
+                chunks = chunks[:append_from_chunk + limit]
+                chunk_items = chunk_items[:append_from_chunk + limit]
             content_hash = indexer._content_hash(full_text)
             duplicate_of = ""
             if content_hash and hasattr(indexer, "state_db"):
@@ -1567,6 +1595,19 @@ class IndexStageRunner:
                 "skipped": False,
             }
 
+        def night_tasks():
+            for item in scope_files:
+                if stage_stats["points_added"] >= nightly_index.TAIL_POINTS:
+                    indexer._tail_stop = "лимит фрагментов"
+                    self._logger.info("Ночная доиндексация: достигнут лимит фрагментов")
+                    break
+                reason = nightly_index.tail_stop_reason(indexer.catalog_path, indexer._tail_deadline)
+                if reason:
+                    indexer._tail_stop = reason
+                    self._logger.info("Ночная доиндексация приостановлена: %s", reason)
+                    break
+                yield item
+
         # ── основной pipeline ────────────────────────────────────────
         with ThreadPoolExecutor(max_workers=indexer.read_workers) as pool:
             # Не отправляем весь корпус в executor сразу: завершённый Future
@@ -1578,8 +1619,8 @@ class IndexStageRunner:
                 _bounded_executor_results(
                     pool,
                     extract_one,
-                    scope_files,
-                    max_in_flight=max_in_flight,
+                    night_tasks() if tail else scope_files,
+                    max_in_flight=1 if tail else max_in_flight,
                 ),
                 total=len(scope_files),
                 desc=f"Этап {stage}",
@@ -1764,7 +1805,7 @@ class IndexStageRunner:
                     elif result.get("has_content") or result.get("append_only"):
                         file_stage = (
                             "partial"
-                            if stage == "small" and total_chunks > 0 and indexed_chunks < total_chunks
+                            if (stage == "small" or tail) and total_chunks > 0 and indexed_chunks < total_chunks
                             else "content"
                         )
                     else:

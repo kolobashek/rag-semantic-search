@@ -1713,14 +1713,39 @@ class RAGIndexer:
             "error_files": 0,
             "points_added": 0,
         }
+        night = getattr(self, "nightly", False)
+        if night and stages == list(nightly_index.PHASES) and not (
+            getattr(self, "dry_run", False) or getattr(self, "only_paths", None)
+        ):
+            self._nightly_tasks = []
+            self._tail_note = "нет подходящих файлов"
+            self._tail_stop = ""
+            stages.append("large")
         for stage in stages:
-            if getattr(self, "nightly", False):
+            if night and stage == "large":
+                if not getattr(self, "_nightly_tasks", None):
+                    break
+                self._tail_deadline = time.monotonic() + nightly_index.TAIL_SECONDS
+                reason = nightly_index.tail_stop_reason(self.catalog_path, self._tail_deadline)
+                if reason:
+                    logger.info("Ночная доиндексация отложена: %s", reason)
+                    self._tail_note = reason
+                    break
+                self.read_workers = 1
+            elif night:
                 available = nightly_index.check_resources(self.catalog_path)
                 self.read_workers = nightly_index.read_workers(self.read_workers, available)
             # point_count — счётчик на сессию, сбрасываем между этапами чтобы
             # логи «итого» были понятнее.
             self.point_count = 0
             stage_stats = self.index_directory(stage=stage)
+            if night and stage == "large":
+                self._tail_note = (
+                    f"{stage_stats['processed_files']} из {stage_stats['total_files']}, "
+                    f"фрагментов: {stage_stats['points_added']}"
+                )
+                if self._tail_stop:
+                    self._tail_note += f", {self._tail_stop}"
             totals["total_files"] = max(totals["total_files"], int(stage_stats.get("total_files", 0)))
             for k in (
                 "processed_files",
@@ -1731,7 +1756,7 @@ class RAGIndexer:
                 "points_added",
             ):
                 totals[k] += int(stage_stats.get(k, 0))
-        logger.info("✔ Все этапы завершены: %s", ", ".join(stages))
+        logger.info("Индексация завершена, ошибок файлов: %d", totals["error_files"])
         return totals
 
     def quality_report(self) -> Dict[str, Any]:
@@ -2590,6 +2615,11 @@ def _run_parsed(cfg, args, parser) -> None:
             run_totals["total_files"] = max(run_totals["total_files"], int(totals.get("total_files", 0)))
             for k in ("added_files", "updated_files", "skipped_files", "error_files", "points_added"):
                 run_totals[k] += int(totals.get(k, 0))
+        note = "ошибки файлов" if run_totals["error_files"] else "ok"
+        if nightly:
+            note = f"stage={stage} | {note}"
+            if isinstance(getattr(indexer, "_tail_note", None), str):
+                note += f" | Дозагрузка: {indexer._tail_note}"
         indexer.telemetry.finish_index_run(
             run_id=run_id,
             status="completed",
@@ -2600,7 +2630,7 @@ def _run_parsed(cfg, args, parser) -> None:
             deleted_files=indexer._run_deleted_files,
             error_files=run_totals["error_files"],
             points_added=run_totals["points_added"],
-            note=f"stage={stage} | ok" if nightly else "ok",
+            note=note,
         )
     except (KeyboardInterrupt, IndexerCancelled) as exc:
         indexer.telemetry.finish_index_run(

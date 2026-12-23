@@ -27,7 +27,7 @@ from rag_catalog.core.telemetry_db import TelemetryDB
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 _STAGE_LABELS: Dict[str, str] = {
-    nightly_index.STAGE: "Ночной: метаданные и быстрый проход",
+    nightly_index.STAGE: "Ночной: быстрый проход и дозагрузка",
     "all": "Все этапы",
     "full": "full",
     "metadata": "metadata",

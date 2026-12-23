@@ -200,3 +200,35 @@ def test_nightly_does_not_start_quick_phase_under_memory_pressure(monkeypatch, t
     with pytest.raises(RuntimeError, match="low RAM"):
         index_rag.RAGIndexer.index_all_stages(engine, list(nightly_index.PHASES))
     engine.index_directory.assert_called_once_with(stage="metadata")
+
+
+def test_tail_checks_night_window_time_memory_and_cpu(monkeypatch, tmp_path):
+    clock = SimpleNamespace(hour=3)
+    monkeypatch.setattr(nightly_index, "datetime", SimpleNamespace(now=lambda: clock))
+    monkeypatch.setattr(nightly_index.psutil, "virtual_memory", lambda: SimpleNamespace(available=4096 << 20))
+    monkeypatch.setattr(nightly_index.psutil, "cpu_percent", lambda interval: 79)
+    assert nightly_index.tail_stop_reason(tmp_path, float("inf")) == ""
+    assert nightly_index.tail_stop_reason(tmp_path, 0)
+    clock.hour = 6
+    assert nightly_index.tail_stop_reason(tmp_path, float("inf"))
+    clock.hour = 5
+    monkeypatch.setattr(nightly_index.psutil, "cpu_percent", lambda interval: 80)
+    assert "процессора" in nightly_index.tail_stop_reason(tmp_path, float("inf"))
+    monkeypatch.setattr(nightly_index.psutil, "virtual_memory", lambda: SimpleNamespace(available=4095 << 20))
+    assert "RAM" in nightly_index.tail_stop_reason(tmp_path, float("inf"))
+
+
+def test_tail_limits_input_and_rejects_stale_uncovered_and_cloud_entries():
+    tasks = [dict(state_key=str(i), size_bytes=1, fingerprint="fp") for i in range(100)]
+    state = {t["state_key"]: dict(status="ok", stage="partial", extension=".docx",
+                                  indexed_chunks=5, fingerprint="fp") for t in tasks}
+    assert len(nightly_index.select_tail(tasks, state)) == nightly_index.TAIL_FILES
+    for t in tasks:
+        t["size_bytes"] = 8 << 20
+    assert len(nightly_index.select_tail(tasks, state)) == 4
+    state["0"]["status"] = "deferred_ocr"
+    state["1"]["fingerprint"] = "old"
+    state["2"]["cloud_file_id"] = "id"
+    tasks[3]["size_bytes"] += 1
+    state["4"]["stage"] = "content"
+    assert nightly_index.select_tail(tasks[:5], state) == []

@@ -736,6 +736,51 @@ def test_small_stage_truncates_all_files_and_large_appends_remainder(tmp_path: P
     assert len(idx.qdrant.points) > quick_points
 
 
+def test_nightly_continues_in_bounded_batches_without_deleting_prefix(tmp_path, monkeypatch):
+    from rag_catalog.core import nightly_index
+
+    p = tmp_path / "long.docx"
+    p.write_bytes(b"source")
+    idx = _make_indexer(tmp_path, extracted_text=" ".join(["word"] * 950))
+    idx.max_chunks_per_file = 5
+    idx.min_chunk_chars = 20
+    idx.nightly = idx.skip_ocr = True
+    idx._delete_file_vectors = lambda _: pytest.fail("unexpected deletion")
+    idx._cleanup_deleted_files = lambda _: pytest.fail("unexpected cleanup")
+    idx.qdrant.retrieve = lambda **kwargs: [pt for pt in idx.qdrant.points if pt.id in kwargs["ids"]]
+    monkeypatch.setattr(nightly_index, "check_resources", lambda _: 8192)
+    monkeypatch.setattr(nightly_index, "tail_stop_reason", lambda *_: "")
+    monkeypatch.setattr(nightly_index, "TAIL_PER_FILE", 2)
+    phases = list(nightly_index.PHASES)
+    with monkeypatch.context() as m:
+        m.setattr(nightly_index, "tail_stop_reason", lambda *_: "window closed")
+        idx.index_all_stages(phases)
+    assert idx.state_db.get_entry(str(p))["indexed_chunks"] == 5
+    idx.index_all_stages(phases)
+    row = idx.state_db.get_entry(str(p))
+    assert row["stage"] == "partial" and row["indexed_chunks"] == 7
+    assert idx.read_workers == 1
+    before = len(idx.qdrant.points)
+    with monkeypatch.context() as m:
+        m.setattr(nightly_index, "tail_stop_reason", lambda *_: "low RAM")
+        idx.index_all_stages(phases)
+        assert idx._tail_note == "low RAM"
+        assert len(idx.qdrant.points) == before
+    with monkeypatch.context() as m:
+        m.setattr(idx.qdrant, "retrieve", lambda **kwargs: [])
+        assert idx.index_all_stages(phases)["error_files"] == 1
+        assert idx.state_db.get_entry(str(p)) == row
+        assert len(idx.qdrant.points) == before
+    monkeypatch.setattr(nightly_index, "TAIL_POINTS", 1)
+    assert idx.index_all_stages(phases)["points_added"] == 1
+    monkeypatch.setattr(nightly_index, "TAIL_POINTS", 100)
+    monkeypatch.setattr(nightly_index, "TAIL_PER_FILE", 100)
+    idx.index_all_stages(phases)
+    final = idx.state_db.get_entry(str(p))
+    assert final["stage"] == "content"
+    assert len(idx.qdrant.points) == len({pt.id for pt in idx.qdrant.points}) == final["total_chunks"] + 1
+
+
 def test_large_empty_extraction_preserves_partial_state_for_retry(tmp_path: Path) -> None:
     p = tmp_path / "unstable.docx"
     p.write_text("dummy", encoding="utf-8")

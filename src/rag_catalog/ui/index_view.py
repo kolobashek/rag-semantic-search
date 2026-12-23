@@ -149,6 +149,10 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
         parts.append(f"завершён {local(finished[0]['ts_finished'])}, ошибок: {finished[0]['error_files']}")
     else:
         parts.append(f"последний успех {local(finished[0]['ts_finished'])}" if finished else "успешных проходов нет")
+    if finished:
+        tail = str(finished[0].get("note") or "").partition(" | Дозагрузка: ")[2]
+        if tail:
+            parts.append(f"Дозагрузка: {tail}")
     return " · ".join(parts)
 
 
