@@ -138,6 +138,9 @@ class IndexStateDB:
                     """
                     UPDATE state_entries
                     SET status=CASE
+                            WHEN stage='empty' AND status='empty' AND size_bytes=0 AND last_error='zero_bytes'
+                                THEN 'unreadable'
+                            WHEN status NOT IN ('', 'ok') THEN status
                             WHEN stage='error' THEN 'error'
                             WHEN stage='empty' THEN 'empty'
                             WHEN status='' THEN 'ok'
@@ -148,7 +151,10 @@ class IndexStateDB:
                             WHEN stage IN ('metadata', 'content', 'small', 'large') THEN stage
                             ELSE indexed_stage
                         END
-                    WHERE status='' OR stage IN ('error', 'empty') OR indexed_stage=''
+                    WHERE status=''
+                       OR (status='ok' AND stage IN ('error', 'empty'))
+                       OR (indexed_stage='' AND stage IN ('metadata', 'content', 'small', 'large'))
+                       OR (stage='empty' AND status='empty' AND size_bytes=0 AND last_error='zero_bytes')
                     """
                 )
                 conn.executescript(

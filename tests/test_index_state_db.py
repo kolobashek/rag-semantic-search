@@ -9,6 +9,28 @@ import pytest
 from rag_catalog.core.index_state_db import IndexStateDB
 
 
+def test_reopening_preserves_terminal_status_and_repairs_only_known_zero_bytes(tmp_path):
+    path = str(tmp_path / "index_state.db")
+    db = IndexStateDB(path)
+    db.upsert_many([
+        dict(full_path=name, stage="empty", indexed_stage="large", status=status,
+             last_error=reason, size_bytes=size, fingerprint=f"{size}_1", mtime=1)
+        for name, status, reason, size in [
+            ("broken.jpg", "unreadable", "bad image", 12),
+            ("known.docx", "empty", "zero_bytes", 0),
+            ("blank.txt", "empty", "", 0),
+            ("later.xlsx", "empty", "empty_extraction", 120),
+        ]
+    ])
+    for _ in range(2):
+        db = IndexStateDB(path)
+        assert db.get_entry("broken.jpg")["status"] == "unreadable"
+        assert db.get_entry("known.docx")["status"] == "unreadable"
+        assert db.get_entry("blank.txt")["status"] == "empty"
+        assert db.get_entry("later.xlsx")["status"] == "empty"
+        assert db.dashboard_stats()["unreadable_zero_bytes"] == 1
+
+
 def test_search_entries_keep_sqlite_path_collation_and_storage_types(tmp_path):
     path = tmp_path / "index_state.db"
     with sqlite3.connect(path) as db:
