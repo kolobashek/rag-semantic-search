@@ -594,6 +594,38 @@ def test_directory_shortcut_double_click_and_equipment_batch(office, pages):
     expect(card.get_by_label("ФИО", exact=True)).to_have_value("Сотрудник группы")
 
 
+def test_dispatcher_restores_archived_equipment_by_plate(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    assert auth.admin_create_user(username="fleet-dispatch", password=password, roles=["dispatcher"],
+                                  organization_id="north", must_change_password=False)
+    token = auth.create_session(username="fleet-dispatch")
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    machine = dict(organization_id="north", registration_number="5252 МВ 42", equipment_category="dozer",
+                   licence_kind="tractor", licence_mark="E")
+    name = journal.save_reference(token, "equipment", "Тест Т-25", **machine)
+    ref = next(r for r in journal.references(token) if r["name"] == name)
+    journal.save_reference(token, "equipment", "Тест Т-25", record_id=ref["id"], revision=ref["revision"],
+                           archived=True, **machine)
+    sign_in(page, url, "fleet-dispatch", password)
+    page.get_by_role("button", name="Справочники", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_label("Название или номер").fill("5252")
+    row = desk.get_by_role("row").filter(has_text=name)
+    expect(row).to_contain_text("Архив")
+    row.get_by_text(name, exact=True).dblclick()
+    card = page.get_by_role("dialog").last
+    archived = card.get_by_role("checkbox", name="В архиве")
+    expect(archived).to_be_checked()
+    archived.click()
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(row).to_contain_text("Активна")
+    restored, = [r for r in journal.references(token) if r["name"] == name]
+    assert restored["id"] == ref["id"] and all(restored[k] == v for k, v in machine.items())
+
+
 def test_driver_and_machine_filter_each_other(office,pages):
     _,url,auth,password=office
     page,_=pages
