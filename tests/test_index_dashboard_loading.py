@@ -100,6 +100,34 @@ def test_legacy_nightly_success_matches_launch_time_and_pid(tmp_path):
     conn.close()
 
 
+def test_nightly_finished_with_file_errors_is_not_a_clean_success(tmp_path):
+    class DB:
+        def fetch_dicts(self, sql, args=()):
+            if "SELECT ts,details_json" in sql:
+                return []
+            return [dict(status="completed", ts_started="2026-12-22T20:00:00Z",
+                         ts_finished="2026-12-22T20:10:00Z", error_files=39)]
+
+    slot = dict(id="night", stage="nightly_quick", enabled=1, time="03:00")
+    summary = view._nightly_summary(DB(), [slot])
+    assert "ошибок: 39" in summary and "последний успех" not in summary
+
+
+def test_dashboard_coverage_counts_partial_but_not_failed_or_deferred(tmp_path):
+    with sqlite3.connect(tmp_path / "index_state.db") as db:
+        db.execute("CREATE TABLE state_entries(extension, size_bytes, stage, status)")
+        db.executemany("INSERT INTO state_entries VALUES ('.docx',?,?,?)", [
+            (30, "content", "ok"), (40, "partial", ""), (10, "partial", "error"),
+            (50, "metadata", "deferred_ocr"), (0, "empty", "unreadable"),
+            (0, "error", "error"), (35, "content", "reindexing"),
+        ])
+    stats = view._read_index_stats({"qdrant_db_path": str(tmp_path)})
+    assert stats["by_stage"]["partial"] == 2
+    assert view._coverage_display(stats) == (
+        "2 / 7", 2 / 7, "Полностью: 1 · частично: 1 · без покрытия: 5 (с пометкой «0 байт»: 1)",
+    )
+
+
 def test_dashboard_stats_only_need_existing_entries(tmp_path):
     path = tmp_path / "index_state.db"
     with sqlite3.connect(path) as db:
@@ -111,6 +139,7 @@ def test_dashboard_stats_only_need_existing_entries(tmp_path):
     assert (stats["total"], stats["total_size_bytes"]) == (3, 13)
     assert stats["by_ext_size"] == {".pdf": 10, ".txt": 3}
     assert stats["by_stage"] == {"metadata": 2, "content": 1}
+    assert view._coverage_display(stats)[0] == "1 / 3"
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT name FROM sqlite_master").fetchall() == [("state_entries",)]
 
@@ -148,7 +177,8 @@ def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypa
     result_at = datetime(2026, 12, 20, 14, 18, 33).astimezone().isoformat()
     last = dict(status="completed", ts_started=started, found_scanned=32, processed_pdfs=31)
     large = dict(stage="large", status="running", processed_files=123, total_files=456)
-    telemetry = dict(last_ocr=last, active_stages=[large])
+    small = dict(stage="small", status="completed", processed_files=39, total_files=39, error_files=39)
+    telemetry = dict(last_ocr=last, active_stages=[large], latest_stages=[small])
     read_inventory = Mock(return_value=dict(found=True, eligible_total=200, recognized_files=150,
                                           latest_recognized_at=result_at, pending_candidates=50))
     monkeypatch.setattr(view, "_read_ocr_inventory", read_inventory)
@@ -165,6 +195,7 @@ def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypa
             await user.should_see("Последний отдельный запуск OCR")
             await user.should_see("22.05.2026 10:30:00")
             await user.should_see("Обработано 31 из 32 файлов")
+            await user.should_see("Завершено с ошибками")
             await user.should_not_see("97%")
             read_inventory.assert_not_called()
             user.find("Подробная статистика OCR").click()
@@ -172,7 +203,9 @@ def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypa
             await user.should_see("Последний результат OCR с текстом — 20.12.2026 14:18:33")
             await user.should_see("Обработано 31 из 32 файлов")
             telemetry["active_ocr"] = dict(status="running", found_scanned=8, processed_pdfs=3)
+            small["error_files"] = 0
             await state.index_progress_timer.callback()
+            await user.should_not_see("Завершено с ошибками")
             await user.should_see("Текущий отдельный запуск OCR")
             await user.should_see("Обработано 3 из 8 файлов")
             await user.should_see("123 / 456")

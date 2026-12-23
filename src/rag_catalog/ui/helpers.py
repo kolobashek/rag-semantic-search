@@ -1838,6 +1838,8 @@ def _read_index_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "by_ext": dict(stats.get("by_ext") or {}),
         "by_ext_size": dict(stats.get("by_ext_size") or {}),
         "by_stage": dict(stats.get("by_stage") or {}),
+        "covered_by_stage": dict(stats.get("covered_by_stage") or {}),
+        "unreadable_zero_bytes": int(stats.get("unreadable_zero_bytes") or 0),
     })
     try:
         out["last_modified"] = time.strftime("%d.%m.%Y %H:%M", time.localtime(state_file.stat().st_mtime))

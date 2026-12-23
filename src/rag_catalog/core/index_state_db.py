@@ -922,10 +922,21 @@ class IndexStateDB:
         """Only the aggregates shown in the web dashboard; no duplicate or queue scan."""
         with self._connect() as conn:
             exts = conn.execute("SELECT extension, COUNT(*), SUM(size_bytes) FROM state_entries GROUP BY extension").fetchall()
-            stages = conn.execute("SELECT COALESCE(NULLIF(stage, ''), 'metadata') AS s, COUNT(*) FROM state_entries GROUP BY s").fetchall()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(state_entries)")}
+            # Old read-only snapshots predate status. Do not migrate them on page load.
+            covered = self._COVERED_SQL if "status" in columns else "stage IN ('content','partial')"
+            zero = "status='unreadable' AND size_bytes=0" if "status" in columns else "0"
+            stages = conn.execute(f"""
+                SELECT COALESCE(NULLIF(stage, ''), 'metadata') AS s, COUNT(*),
+                       SUM(CASE WHEN {covered} THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN {zero} THEN 1 ELSE 0 END)
+                FROM state_entries GROUP BY s
+            """).fetchall()
         exts.sort(key=lambda row: (-row[1], row[0]))
         return {
-            "total": sum(row[1] for row in exts),
+            "total": sum(row[1] for row in stages),
+            "covered_by_stage": {row[0]: row[2] for row in stages if row[2]},
+            "unreadable_zero_bytes": sum(row[3] for row in stages),
             "total_size_bytes": sum(row[2] or 0 for row in exts),
             "by_ext": {row[0] or "(без расширения)": row[1] for row in exts},
             "by_ext_size": {row[0] or "(без расширения)": row[2] or 0 for row in exts},

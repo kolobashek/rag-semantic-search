@@ -759,7 +759,7 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .rag-phase-status.completed { color: #16a34a; }
         .rag-phase-status.failed { color: #dc2626; }
-        .rag-phase-status.cancelled { color: #f59e0b; }
+        .rag-phase-status.cancelled, .rag-phase-status.warning { color: #f59e0b; }
         .rag-phase-status.idle { color: var(--rag-muted); }
         .rag-index-layout {
           display: grid;
@@ -811,7 +811,7 @@ def _install_css(initial_theme: str = "light") -> None:
           color: #dc2626;
           border-color: color-mix(in srgb, #dc2626 45%, var(--rag-border));
         }
-        .rag-status-chip.cancelled {
+        .rag-status-chip.cancelled, .rag-status-chip.warning {
           color: #f59e0b;
           border-color: color-mix(in srgb, #f59e0b 45%, var(--rag-border));
         }

@@ -99,8 +99,8 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     """
     latest = db.fetch_dicts("SELECT ts_started,ts_finished,status,note " + nightly_runs +
                            " ORDER BY ts_started DESC LIMIT 1")
-    success = db.fetch_dicts("SELECT ts_finished " + nightly_runs +
-                            " AND status='completed' AND ts_finished<>'' ORDER BY ts_finished DESC LIMIT 1")
+    finished = db.fetch_dicts("SELECT r.* " + nightly_runs +
+                             " AND status='completed' AND ts_finished<>'' ORDER BY ts_finished DESC LIMIT 1")
     parts = [f"Ночной проход: {times}"]
     # A busy planner cannot safely write app_events while a backup owns the lock.
     # Never label a past retry as a missed night, or hide a later real launch.
@@ -118,7 +118,7 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
     observations = (
         last_event[0] if last_event else None,
         latest[0].get('ts_started') if latest else None,
-        success[0].get('ts_finished') if success else None,
+        finished[0].get('ts_finished') if finished else None,
     )
     if deferred and not any(value and parsed(value) >= deferred for value in observations):
         parts.append(f"попытка {deferred:%d.%m %H:%M} отложена: планировщик занят")
@@ -145,8 +145,27 @@ def _nightly_summary(db, schedules: list[dict]) -> str:
         if "database is locked" in str(run.get("note") or "").lower():
             status = "база занята"
         parts.append(f"проход {local(run['ts_started'])}: {status}")
-    parts.append(f"последний успех {local(success[0]['ts_finished'])}" if success else "успешных проходов нет")
+    if finished and int(finished[0].get("error_files") or 0):
+        parts.append(f"завершён {local(finished[0]['ts_finished'])}, ошибок: {finished[0]['error_files']}")
+    else:
+        parts.append(f"последний успех {local(finished[0]['ts_finished'])}" if finished else "успешных проходов нет")
     return " · ".join(parts)
+
+
+def _coverage_display(stats: dict) -> tuple[str, float, str]:
+    stages = stats.get("covered_by_stage", stats.get("by_stage")) or {}
+    total = int(stats.get("total") or 0)
+    full = int(stages.get("content") or 0)
+    partial = int(stages.get("partial") or 0)
+    covered = full + partial
+    ratio = covered / total if total else 0.0
+    detail = (
+        f"Полностью: {full:,} · частично: {partial:,} · без покрытия: {total - covered:,}"
+    )
+    zero = int(stats.get("unreadable_zero_bytes") or 0)
+    if zero:
+        detail += f" (с пометкой «0 байт»: {zero:,})"
+    return f"{covered:,} / {total:,}".replace(",", " "), ratio, detail.replace(",", " ")
 
 
 def _ocr_local_time(value: Any) -> str:
@@ -524,10 +543,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     "Запустить полный пайплайн: metadata → быстрый проход → полный проход. OCR запускается отдельным этапом."
                 )
             _coverage_refs["bar"] = ui.linear_progress(value=0, show_value=False).props("color=indigo-5").classes("w-full mt-1")
-            ui.label(
-                "Файлы со stage=content уже имеют проиндексированное содержимое. "
-                "Остальные пока представлены метаданными, частичным quick-покрытием или ждут отдельного OCR."
-            ).classes("rag-meta")
+            _coverage_refs["detail"] = ui.label("").classes("rag-meta")
 
         progress_area = ui.column().classes("w-full gap-2")
         with progress_area:
@@ -627,6 +643,10 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 "cancelled": "Отменено",
                 "idle": "Не запускалось",
             }.get(status_str, status_str)
+            if not is_ocr and status_str == "completed" and int(row.get("error_files") or 0):
+                status_cls = "warning"
+                status_icon_name = "warning"
+                status_title = "Завершено с ошибками"
             issue_text = ""
             if status_str in {"failed", "cancelled"}:
                 issue_text = str(row.get("run_note") or "").strip()
@@ -730,6 +750,8 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             refs["shared_row"].clear()
             refs["shared_row"].update(d["shared_row"])
             refs["icon_e"]._props["name"] = d["status_icon_name"]
+            for element in (refs["icon_e"], refs["chip_e"]):
+                element.classes(remove="idle running completed cancelled failed warning", add=d["status_cls"])
             refs["icon_e"].update()
             refs["time_e"].set_text(d["time_label"])
             refs["chip_e"].set_text(d["status_title"])
@@ -791,12 +813,10 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             chip_text = "Запущено: " + ", ".join(active_names) if active_names else chip or "Нет активных задач"
             active_chip.set_text(chip_text)
             header_active_chip.set_text(chip_text)
-            by_stage = dict(stats.get("by_stage") or {})
-            total_files = int(stats.get("total") or 0)
-            content_files = int(by_stage.get("content") or 0)
-            coverage_pct = min(1.0, content_files / total_files) if total_files > 0 else 0.0
-            _coverage_refs["count"].set_text(f"{content_files:,} / {total_files:,}".replace(",", " "))
-            _coverage_refs["pct"].set_text(f"{coverage_pct * 100:.0f}%")
+            count, coverage_pct, detail = _coverage_display(stats)
+            _coverage_refs["count"].set_text(count)
+            _coverage_refs["detail"].set_text(detail)
+            _coverage_refs["pct"].set_text(f"{coverage_pct * 100:.2f}%".replace(".", ","))
             _coverage_refs["bar"].set_value(coverage_pct)
             stage_rows = _get_stage_rows(fresh)
             if not _progress_rendered[0]:
@@ -834,7 +854,8 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 fresh = await run.io_bound(_dashboard_progress, state.cfg)
                 if not current():
                     return
-                if not automatic or ((active or fresh.get("active_runs")) and monotonic() - last_stats >= 60):
+                just_finished = active and not (fresh.get("active_runs") or fresh.get("active_stages") or fresh.get("active_ocr"))
+                if not automatic or just_finished or ((active or fresh.get("active_runs")) and monotonic() - last_stats >= 60):
                     stats = await run.io_bound(_read_index_stats, state.cfg)
                     last_stats = monotonic()
                 if current():
@@ -1209,7 +1230,7 @@ _BLIND_SPOT_REASON_LABELS: Dict[str, str] = {
     "deferred_ocr": "ждут OCR",
     "empty": "пустой текст",
     "unreadable": "нечитаемые",
-    "error": "ошибка извлечения",
+    "error": "ошибка индексации",
     "reindexing": "переиндексация",
     "ok": "только метаданные",
 }
@@ -1239,10 +1260,6 @@ def render_blind_spots_card(coverage: Dict[str, Any], heartbeat: Dict[str, Any])
                     ui.label(f"· {heartbeat.get('detail')}").classes("rag-meta text-xs")
             if heartbeat.get("description"):
                 hb_chip.tooltip(str(heartbeat.get("description")))
-        ui.label(
-            "Файлы, у которых в индексе только метаданные — содержимое не извлечено. "
-            "То же, что `index_rag --coverage-report`."
-        ).classes("rag-meta")
         if not coverage.get("found"):
             ui.label(
                 f"index_state.db не найден или не читается: {coverage.get('error') or coverage.get('state_file')}"
@@ -1251,7 +1268,8 @@ def render_blind_spots_card(coverage: Dict[str, Any], heartbeat: Dict[str, Any])
         total = int(coverage.get("total") or 0)
         uncovered = int(coverage.get("uncovered") or 0)
         with ui.row().classes("w-full gap-3 flex-wrap"):
-            ui.label(f"Без содержимого: {uncovered:,} из {total:,} ({100 - float(coverage.get('coverage_pct') or 0):.1f}%)".replace(",", " ")).classes("font-semibold")
+            pct = f"{uncovered / total if total else 0:.2%}".replace(".", ",")
+            ui.label(f"Без покрытия: {uncovered:,} из {total:,}".replace(",", " ") + f" ({pct})").classes("font-semibold")
         by_status = dict(coverage.get("uncovered_by_status") or {})
         if by_status:
             with ui.row().classes("w-full gap-2 flex-wrap"):
