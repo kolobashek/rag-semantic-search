@@ -77,6 +77,11 @@ async def _store_explorer_upload(event, parent, service, can_edit, max_bytes):
             raise PermissionError('Нет прав на загрузку в эту папку.')
 
     authorize()
+    size = getattr(upload, "size", None)
+    if callable(size):
+        size = size()
+    if isinstance(size, int) and size > max_bytes:
+        raise ValueError('Превышен допустимый размер файла.')
     with tempfile.TemporaryDirectory(prefix='rag-web-upload-') as folder:
         local = Path(folder) / ('upload' + Path(name).suffix)
         if hasattr(upload, 'save'):
@@ -526,15 +531,15 @@ def render_explorer_screen(
                 ui.label("Загрузить файлы").classes("text-lg font-semibold")
                 parent = page_state.explorer_cd_path or ""
                 ui.label(f"В папку: {parent or '/'}").classes("rag-path text-xs")
+                max_bytes = _cloud_drive_max_upload_bytes(page_state.cfg, parent)
                 if is_distribution_path(parent):
-                    hint = "Содержимое файлов не индексируется."
+                    hint = f"До {max_bytes // 1024**3} ГБ на файл. Содержимое файлов не индексируется."
                     if page_state.cfg.get("cloud_drive_public_links_enabled"):
                         hint += (
                             " После загрузки выберите файл и нажмите «Поделиться»."
                             " Скачать файл сможет любой, кому вы передадите публичную ссылку."
                         )
                     ui.label(hint).classes("text-sm")
-                max_bytes = _cloud_drive_max_upload_bytes(page_state.cfg)
 
                 async def _handle_upload(e: Any) -> None:
                     try:

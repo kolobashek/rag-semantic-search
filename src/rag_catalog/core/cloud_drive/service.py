@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
-from ..distributions import DISTRIBUTIONS_ROOT, is_distribution_path
+from ..distributions import DISTRIBUTION_UPLOAD_BYTES, DISTRIBUTIONS_ROOT, is_distribution_path
 from ..embedding_collections import resolve_collection_name_from_config
 from ..sqlite_runtime import cached_database
 from .content_integrity import check_incoming
@@ -1332,9 +1332,12 @@ class CloudDriveService:
         if not source.exists() or not source.is_file():
             raise RuntimeError(f'Временный файл не найден: {source}')
         target_path = f'{clean_parent}/{clean_name}' if clean_parent else clean_name
+        distribution = is_distribution_path(parent.path)
+        if distribution and source.stat().st_size > DISTRIBUTION_UPLOAD_BYTES:
+            raise RuntimeError('В «Дистрибутивах» можно загружать файлы размером до 10 ГБ.')
         actual_mime = str(mime_type or '').strip() or guess_mime_type(source)
         checksum = compute_file_checksum(source)
-        integrity = 'not_applicable' if is_distribution_path(target_path) else check_incoming(source, clean_name, checksum)
+        integrity = 'not_applicable' if distribution else check_incoming(source, clean_name, checksum)
         storage_key = self._immutable_storage_key(checksum=checksum, filename=clean_name)
         if not self.storage.exists(storage_key):
             self.storage.put_file(source, storage_key)

@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
 from rag_catalog.core.cloud_drive import CloudDriveService
-from rag_catalog.core.distributions import is_distribution_path, is_distribution_source
+from rag_catalog.core.distributions import DISTRIBUTION_UPLOAD_BYTES, is_distribution_path, is_distribution_source
 from rag_catalog.core.document_facts import facts_for_result, matches_query, parse_fact_query
 from rag_catalog.core.exact_tokens import numeric_query_has_trusted_context
 from rag_catalog.core.index_state_db import IndexStateDB
@@ -1440,7 +1440,9 @@ def _cd_registry_acl_filter(
         return []
 
 
-def _cloud_drive_max_upload_bytes(cfg: Dict[str, Any]) -> int:
+def _cloud_drive_max_upload_bytes(cfg: Dict[str, Any], parent_path: str = "") -> int:
+    if is_distribution_path(parent_path) and ".." not in parent_path.replace("\\", "/").split("/"):
+        return DISTRIBUTION_UPLOAD_BYTES
     try:
         max_mb = int(cfg.get("cloud_drive_max_upload_mb") or 512)
     except (TypeError, ValueError):

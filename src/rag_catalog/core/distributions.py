@@ -3,6 +3,7 @@
 from pathlib import Path, PureWindowsPath
 
 DISTRIBUTIONS_ROOT = "Дистрибутивы"
+DISTRIBUTION_UPLOAD_BYTES = 10 * 1024**3
 _ROOT_KEY = DISTRIBUTIONS_ROOT.casefold()
 
 

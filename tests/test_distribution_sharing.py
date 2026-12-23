@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
@@ -35,9 +36,67 @@ def cloud(tmp_path, monkeypatch):
     return cfg, service
 
 
+def test_distribution_limit_is_per_file_and_only_for_library():
+    cfg = {"cloud_drive_max_upload_mb": 12}
+    for path in ["Дистрибутивы", "Дистрибутивы/Новые", r"\дистрибутивы\архив"]:
+        assert helpers._cloud_drive_max_upload_bytes(cfg, path) == 10_737_418_240
+    for path in ["", "Дистрибутивы2", "Отдел/Дистрибутивы", "Дистрибутивы/../Отдел"]:
+        assert helpers._cloud_drive_max_upload_bytes(cfg, path) == 12 * 1024**2
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_streamed_upload_boundary_without_allocating_ten_gib(extra):
+    limit = helpers._cloud_drive_max_upload_bytes({}, "Дистрибутивы")
+    remaining = 10_737_418_240 + extra
+    chunk = b"x" * api._UPLOAD_CHUNK_BYTES
+    total = 0
+
+    def read(n):
+        nonlocal remaining
+        assert n == len(chunk)
+        size = min(n, remaining)
+        remaining -= size
+        return chunk[:size]
+
+    def write(block):
+        nonlocal total
+        total += len(block)
+
+    upload = SimpleNamespace(size=None, file=SimpleNamespace(read=read))
+    target = SimpleNamespace(write=write)
+    if extra:
+        with pytest.raises(api.HTTPException) as exc:
+            api._write_bounded_upload(upload, target, max_bytes=limit)
+        assert exc.value.status_code == 413
+    else:
+        assert api._write_bounded_upload(upload, target, max_bytes=limit) == limit
+    assert total == limit
+
+
+def test_oversized_distribution_rejected_before_copy_or_hash(cloud, tmp_path, monkeypatch):
+    cfg, service = cloud
+    folder = "Дистрибутивы"
+    limit = helpers._cloud_drive_max_upload_bytes(cfg, folder)
+    upload = SimpleNamespace(name="large.zip", size=lambda: limit + 1)
+    with pytest.raises(ValueError, match="размер"):
+        asyncio.run(explorer_view._store_explorer_upload(upload, folder, service, lambda *_: True, limit))
+    with pytest.raises(api.HTTPException) as exc:
+        api._write_bounded_upload(SimpleNamespace(size=limit + 1), None, max_bytes=limit)
+    assert exc.value.status_code == 413
+    source = tmp_path / upload.name
+    source.write_bytes(b"test")
+    monkeypatch.setattr("rag_catalog.core.cloud_drive.service.DISTRIBUTION_UPLOAD_BYTES", 3)
+    monkeypatch.setattr("rag_catalog.core.cloud_drive.service.compute_file_checksum",
+                        lambda *_: pytest.fail("hashed oversized file"))
+    with pytest.raises(RuntimeError, match="10 ГБ"):
+        service.upload_file(parent_path=folder, filename=source.name, source_path=str(source))
+    assert service.registry.get_file_by_path(f"{folder}/{upload.name}") is None
+
+
 @pytest.mark.parametrize("extension", [".exe", ".msi", ".zip"])
 def test_distribution_can_be_shared_as_a_revocable_download(cloud, monkeypatch, extension):
     cfg, service = cloud
+    cfg["cloud_drive_max_upload_mb"] = 1  # A distribution may exceed the ordinary folder limit.
     root = "Дистрибутивы"
     folder = service.create_folder(parent_path=root, name="Утилиты")["path"]
     auth = UserAuthDB(cfg["users_db_path"])
@@ -142,6 +201,9 @@ def test_distribution_explorer_search_upload_and_admin_menu(cloud, tmp_path, mon
             await callbacks["Загрузить"]()
             text = " ".join(e.text for e in elements if isinstance(e, ui.label))
             assert ("Содержимое файлов не индексируется" in text) is distribution
+            assert ("10 ГБ на файл" in text) is distribution
+            uploader = next(e for e in elements if isinstance(e, ui.upload))
+            assert uploader.props["max-file-size"] == (10_737_418_240 if distribution else 512 * 1024**2)
             assert ("публичную ссылку" in text) is (distribution and public_links)
 
     client = Client(ui.page("/test-distribution"))

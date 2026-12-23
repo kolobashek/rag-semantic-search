@@ -65,17 +65,23 @@ _RFC2047_FILENAME_PATTERN = re.compile(r"=\?[^?\s]+\?[bBqQ]\?[^?]*\?=")
 
 
 def _write_bounded_upload(file: UploadFile, target: Any, *, max_bytes: int) -> int:
+    def check_size(size: int) -> None:
+        if size > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Файл превышает допустимый размер {max_bytes // (1024 * 1024)} МБ.",
+            )
+
+    # Starlette normally knows the size of the spooled part. Keep the streamed
+    # check as well for unknown or inaccurate sizes.
+    check_size(getattr(file, "size", None) or 0)
     written = 0
     while True:
         chunk = file.file.read(_UPLOAD_CHUNK_BYTES)
         if not chunk:
             return written
         written += len(chunk)
-        if written > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Файл превышает допустимый размер {max_bytes // (1024 * 1024)} МБ.",
-            )
+        check_size(written)
         target.write(chunk)
 
 
@@ -2580,7 +2586,7 @@ def _store_cloud_drive_upload(parent_path: str, file: UploadFile, authorization:
 
     require_upload_access()
     suffix = Path(filename).suffix
-    max_upload_bytes = _cloud_drive_max_upload_bytes(cfg)
+    max_upload_bytes = _cloud_drive_max_upload_bytes(cfg, clean_parent)
     tmp_path = ""
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
