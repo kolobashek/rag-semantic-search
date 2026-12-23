@@ -840,7 +840,14 @@ class RAGIndexer:
             and str(existing.get("indexed_stage") or "") in {"small", "large"}
             and is_deferred_ocr_candidate(extension, existing_status)
         ):
-            return True
+            # Do not probe the large OCR cache on ordinary nightly passes. An
+            # explicit selection may have acquired usable text since its last pass.
+            if not getattr(self, "only_paths", None) or (extension != ".pdf" and extension not in IMAGE_EXTENSIONS):
+                return True
+            if existing.get("mtime") is None or existing.get("indexed_chunks"):
+                return True
+            cached = self._cached_ocr_for_identity(file_key, float(existing["mtime"]))
+            return not (cached and cached.get("status") == "ok" and str(cached.get("extracted_text") or "").strip())
         # Если текущий этап = metadata, а файл уже проиндексирован (любым этапом) —
         # можем пропустить: мета-запись у файла уже есть.
         if self.current_stage == "metadata":
@@ -1003,6 +1010,12 @@ class RAGIndexer:
     def _get_cached_ocr_result(self, filepath: Path) -> Optional[Dict[str, Any]]:
         try:
             logical_path, logical_mtime = self._ocr_result_identity(filepath)
+        except OSError:
+            return None
+        return self._cached_ocr_for_identity(logical_path, logical_mtime)
+
+    def _cached_ocr_for_identity(self, logical_path: str, logical_mtime: float) -> Optional[Dict[str, Any]]:
+        try:
             cached = self.telemetry.get_ocr_file_result(logical_path, logical_mtime)
             if isinstance(cached, dict):
                 current_engine = str(getattr(self, "ocr_engine", "") or "tesseract").strip().lower()

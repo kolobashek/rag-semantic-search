@@ -527,6 +527,31 @@ def test_stage_scan_skips_file_removed_between_walk_and_stat(tmp_path: Path) -> 
     assert idx.state_db.get_entry(str(kept)) is not None
 
 
+def test_targeted_retry_uses_only_matching_cached_text_without_starting_ocr(tmp_path: Path) -> None:
+    path = tmp_path / "scan.jpg"
+    path.write_bytes(b"binary")
+    idx = _make_indexer(tmp_path, extracted_text="")
+    idx.skip_ocr = True
+    idx._extract_image = lambda _: pytest.fail("unexpected recognition")
+    cached = {}
+    idx.telemetry = SimpleNamespace(get_ocr_file_result=lambda key, mtime: cached.get((key, mtime)))
+    idx.index_directory(stage="large")
+    key = str(path)
+    mtime = path.stat().st_mtime
+    assert idx.state_db.get_entry(key)["status"] == "deferred_ocr"
+    idx.only_paths = {key}
+    cached[(key, mtime - 60)] = dict(status="ok", extracted_text="old")
+    assert idx.index_directory(stage="large")["skipped_files"] == 1
+    cached[(key, mtime)] = dict(status="ok", extracted_text="current", requested_engine="rapidocr")
+    assert idx.index_directory(stage="large")["skipped_files"] == 1
+    cached[(key, mtime)] = dict(status="ok", extracted_text="current")
+    idx.only_paths = set()
+    assert idx.index_directory(stage="large")["skipped_files"] == 1
+    idx.only_paths = {key}
+    assert idx.index_directory(stage="large")["updated_files"] == 1
+    assert idx.state_db.get_entry(key)["stage"] == "content"
+
+
 def test_no_ocr_pdf_without_cached_text_is_deferred_and_not_retried_by_quick_pass(tmp_path: Path) -> None:
     p = tmp_path / "scan.pdf"
     p.write_bytes(b"%PDF-1.4\n")

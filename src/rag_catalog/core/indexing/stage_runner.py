@@ -909,6 +909,9 @@ class IndexStageRunner:
                         and existing_stage in {"metadata", "empty"}
                         and str(existing.get("indexed_stage") or "") in {"small", "large"}
                         and is_deferred_ocr_candidate(existing_ext, existing_status)
+                        and indexer._should_skip_for_stage(
+                            file_key, fingerprint, existing_entry=existing, entry_loaded=True,
+                        )
                     ):
                         skipped += 1
                         continue
