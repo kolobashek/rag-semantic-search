@@ -986,7 +986,7 @@ class RAGIndexer:
 
     def _extract_pdf_document(self, filepath: Path) -> ExtractedDocument:
         doc = extract_pdf_document(filepath, skip_ocr=self.skip_ocr, ocr=self._ocr_pdf)
-        if doc.blocks or not self.skip_ocr:
+        if doc.blocks or doc.read_error or not self.skip_ocr:
             return doc
         cached = document_from_legacy_text(self._cached_ocr_text(filepath))
         return ExtractedDocument(blocks=cached.blocks, metadata=doc.metadata)
@@ -1473,18 +1473,20 @@ class RAGIndexer:
         else:
             logger.debug("Неподдерживаемый формат (только метаданные): %s", ext)
 
+        ocr_error = document_ocr_error(extracted_doc)
+        failure = extracted_doc.read_error if extracted_doc is not None else ""
+        if ocr_error or failure:
+            failure = failure or f"embedded_ocr_failed: {ocr_error}"
+            self._upsert_state_entry({
+                **(existing_entry or {}), "full_path": file_key, "fingerprint": fingerprint,
+                "mtime": mtime, "extension": ext, "stage": "error", "status": "error",
+                "last_error": failure, **(payload_extra or {}),
+            })
+            raise RuntimeError(failure)
         doc_meta = extracted_doc.metadata.get("pdf_properties") if ext == ".pdf" and extracted_doc else None
         if doc_meta is None:
             doc_meta = extract_doc_meta(filepath)
         payload_extra = {**(payload_extra or {}), **doc_meta}
-        ocr_error = document_ocr_error(extracted_doc)
-        if ocr_error:
-            self._upsert_state_entry({
-                **(existing_entry or {}), "full_path": file_key, "fingerprint": fingerprint,
-                "mtime": mtime, "stage": "error", "status": "error",
-                "last_error": f"embedded_ocr_failed: {ocr_error}", **(payload_extra or {}),
-            })
-            raise RuntimeError(f"embedded_ocr_failed: {ocr_error}")
         chunk_source = extracted_doc if extracted_doc is not None else full_text
         chunk_items = self._chunk_text_with_provenance(chunk_source) if full_text.strip() else []
         chunks = [str(item.get("text") or "") for item in chunk_items]

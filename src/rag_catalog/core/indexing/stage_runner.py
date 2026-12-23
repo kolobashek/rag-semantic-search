@@ -884,6 +884,9 @@ class IndexStageRunner:
                     existing_stage = str(existing.get("stage") or "content")
                     existing_status = str(existing.get("status") or ("error" if existing_stage == "error" else "ok"))
                     existing_ext = str(existing.get("extension") or Path(file_key).suffix or "").lower()
+                    if existing_status == "unreadable":
+                        skipped += 1
+                        continue
                     if existing_status == "reindexing":
                         reason = "reindexing_interrupted"
                     elif existing_status == "error":
@@ -1042,6 +1045,8 @@ class IndexStageRunner:
                         next_retry_at = float((failed_row or {}).get("next_retry_at") or 0.0)
                     except Exception:
                         next_retry_at = 0.0
+                if row.get("last_error") != "zero_bytes":
+                    failed_files += 1
                 row.update(
                     {
                         "stage": "error",
@@ -1053,7 +1058,6 @@ class IndexStageRunner:
                         "total_chunks": 0,
                     }
                 )
-                failed_files += 1
             stage_stats["error_files"] += failed_files
             consecutive_flush_failures[0] += 1
             self._logger.error(
@@ -1145,6 +1149,7 @@ class IndexStageRunner:
             existing_status = str((existing_entry or {}).get("status") or (existing_entry or {}).get("stage") or "")
             if (
                 existing_entry
+                and str(existing_entry.get("fingerprint") or "") == fingerprint
                 and (
                     existing_status == "error"
                     or (existing_status == "empty" and stage in ("small", "large"))
@@ -1218,6 +1223,17 @@ class IndexStageRunner:
             if indexer.current_stage == "metadata" or ext in indexer.metadata_only_extensions:
                 file_type = ext.lstrip(".") or "file"
                 _fn = None
+            elif (
+                item.get("size_bytes") == 0
+                and (not item.get("archive_path") or item.get("archive_type") in {"zip", "tar"})
+                and (ext in {".docx", ".doc", ".xls", ".xlsx", ".xlsm", ".pptx", ".pdf", ".rtf"}
+                     or ext in self._image_extensions)
+            ):
+                # These formats require a header. A new size/mtime re-enables indexing.
+                file_type = ext.lstrip(".")
+                _fn = None
+                failure_error = "zero_bytes"
+                unreadable_source = True
             elif ext == ".docx":
                 file_type = "docx"
                 _fn = None
@@ -1340,7 +1356,9 @@ class IndexStageRunner:
                     elapsed, size_mb, relative_path.name,
                 )
 
-            if document_ocr_error(extracted_doc):
+            if extracted_doc is not None and extracted_doc.read_error:
+                failure_error = extracted_doc.read_error
+            elif document_ocr_error(extracted_doc):
                 failure_error = f"embedded_ocr_failed: {document_ocr_error(extracted_doc)}"
             skip_ocr_active = stage in ("small", "large") and bool(getattr(indexer, "skip_ocr", False))
             deferred_ocr = (
@@ -1416,7 +1434,7 @@ class IndexStageRunner:
 
             stat = source_path.stat()
             logical_path_text = relative_path.as_posix()
-            if stage == "metadata" or (ext == ".pdf" and failure_error):
+            if stage == "metadata" or failure_error:
                 doc_meta = {}
             elif ext == ".pdf" and extracted_doc and "pdf_properties" in extracted_doc.metadata:
                 # The text pass already opened this PDF, possibly inside an archive.
@@ -1589,7 +1607,7 @@ class IndexStageRunner:
                 _maybe_heartbeat()
                 indexer._check_indexer_control(stage=stage, stage_stats=stage_stats)
 
-                if str(result.get("error") or "").startswith("embedded_ocr_failed:"):
+                if str(result.get("error") or "").startswith(("embedded_ocr_failed:", "read_failed:")):
                     stage_stats["error_files"] += 1
                     failed = indexer.state_db.record_failed_path(
                         str(result["file_key"]), fingerprint=str(result["fingerprint"]), error=result["error"],
@@ -1598,6 +1616,8 @@ class IndexStageRunner:
                         **(state_snapshot.get(str(result["file_key"])) or {}),
                         "full_path": result["file_key"], "fingerprint": result["fingerprint"],
                         "mtime": result["mtime"], "stage": "error", "status": "error",
+                        "indexed_stage": stage, "size_bytes": result["size_bytes"],
+                        "extension": result["meta_payload"]["extension"],
                         "last_error": result["error"], "next_retry_at": (failed or {}).get("next_retry_at", 0),
                     })
                     continue
@@ -1699,6 +1719,8 @@ class IndexStageRunner:
                 total_chunks = int(result.get("total_chunks") or 0)
                 if result.get("error"):
                     if result.get("unreadable_source"):
+                        if result["error"] == "zero_bytes":
+                            stage_stats["error_files"] += 1
                         file_stage = "empty"
                         status = "unreadable"
                         last_error = str(result.get("error") or "unreadable_source")
@@ -1781,7 +1803,12 @@ class IndexStageRunner:
                     and not result.get("source_has_content")
                     and not result.get("deferred_ocr")
                 ):
-                    if result.get("unreadable_source"):
+                    if result.get("error") == "zero_bytes":
+                        self._logger.warning(
+                            "Этап %s: файл %s, 0 байт. Повтор после изменения файла.",
+                            stage, Path(str(result["file_key"])).name,
+                        )
+                    elif result.get("unreadable_source"):
                         self._logger.warning(
                             "Этап %s: файл %s поврежден или нечитаем, сохраняю status=unreadable "
                             "без автоматического повтора",

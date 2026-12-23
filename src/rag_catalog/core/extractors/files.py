@@ -267,7 +267,7 @@ def extract_docx_document(
                 blocks.append(TextBlock(text=text, section=section))
     except Exception as exc:
         logger.warning("Ошибка чтения DOCX %s: %s", filepath, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
 
     blocks.extend(
         _embedded_media_blocks(
@@ -382,7 +382,7 @@ def extract_pptx_document(
                         done = True
     except Exception as exc:
         logger.warning("Ошибка чтения PPTX %s: %s", filepath, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
 
     blocks.extend(
         _embedded_media_blocks(
@@ -733,13 +733,13 @@ def extract_xlsx_document(
                 blocks = list(document_from_legacy_text(text).blocks)
             except Exception as fallback_exc:
                 logger.warning("Ошибка fallback-чтения XLSX %s: %s", filepath, fallback_exc)
-                return ExtractedDocument(blocks=())
+                return ExtractedDocument.failed_read(fallback_exc)
         else:
             logger.warning("Ошибка чтения XLSX %s: %s", filepath, exc)
-            return ExtractedDocument(blocks=())
+            return ExtractedDocument.failed_read(exc)
     except Exception as exc:
         logger.warning("Ошибка чтения XLSX %s: %s", filepath, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
     finally:
         if wb is not None:
             try:
@@ -799,9 +799,9 @@ def extract_xls_document(filepath: Path, *, max_chars: int = 0) -> ExtractedDocu
     """Extract XLS rows as structured sheet/row blocks."""
     try:
         import xlrd  # type: ignore
-    except ImportError:
+    except ImportError as exc:
         logger.warning("xlrd не установлен. Установите: pip install xlrd")
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
     try:
         wb = xlrd.open_workbook(str(filepath))
         blocks: list[TextBlock] = []
@@ -824,7 +824,7 @@ def extract_xls_document(filepath: Path, *, max_chars: int = 0) -> ExtractedDocu
         return ExtractedDocument(blocks=tuple(blocks))
     except Exception as exc:
         logger.warning("Ошибка чтения XLS %s: %s", filepath, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
 
 
 def extract_spreadsheet(filepath: Path, *, max_chars: int = 0) -> str:
@@ -990,13 +990,13 @@ def extract_pdf_document(
         logger.debug("pymupdf не установлен, использую pdfplumber")
     except Exception as exc:
         logger.warning("pymupdf: ошибка чтения %s: %s", filepath.name, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
 
     try:
         import pdfplumber  # type: ignore
-    except ImportError:
+    except ImportError as exc:
         logger.warning("Ни pymupdf, ни pdfplumber не установлены. pip install pymupdf")
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
     try:
         blocks = []
         with pdfplumber.open(filepath) as pdf:
@@ -1013,7 +1013,7 @@ def extract_pdf_document(
         return document_from_legacy_text(ocr(filepath) if ocr else "")
     except Exception as exc:
         logger.warning("pdfplumber: ошибка чтения %s: %s", filepath.name, exc)
-        return ExtractedDocument(blocks=())
+        return ExtractedDocument.failed_read(exc)
 
 
 def _windows_hidden_popen_kwargs() -> dict[str, Any]:

@@ -576,6 +576,60 @@ def test_read_error_is_marked_error_and_backed_off(tmp_path: Path) -> None:
     assert stats_retry_wait["skipped_files"] == 1
 
 
+@pytest.mark.parametrize("ext", [".docx", ".xls", ".xlsx", ".xlsm", ".pptx", ".pdf"])
+def test_zero_byte_binary_reported_once_and_retried_after_change(tmp_path: Path, ext: str) -> None:
+    path = tmp_path / ("missing" + ext)
+    path.touch()
+    idx = _make_indexer(tmp_path, extracted_text="now readable")
+    idx.skip_ocr = True
+    idx.index_directory(stage="metadata")
+    first = idx.index_directory(stage="small")
+    row = idx.state_db.get_entry(str(path))
+    assert first["error_files"] == 1
+    assert (row["status"], row["last_error"]) == ("unreadable", "zero_bytes")
+    assert not idx.state_db.failures
+    assert idx.index_directory(stage="large")["skipped_files"] == 1
+    path.write_bytes(b"replacement")
+    assert idx.index_directory(stage="small")["error_files"] == 0
+    assert idx.state_db.get_entry(str(path))["stage"] == "content"
+
+
+def test_malformed_office_is_not_empty_and_changed_file_bypasses_backoff(tmp_path: Path) -> None:
+    from rag_catalog.core.extractors.files import extract_xlsx_document
+
+    path = tmp_path / "report.xlsx"
+    path.write_bytes(b"broken")
+    idx = _make_indexer(tmp_path, extracted_text="replacement text")
+    idx.index_directory(stage="small")
+    reader = idx._extract_spreadsheet_document
+    idx._extract_spreadsheet_document = extract_xlsx_document
+    deleted = []
+    idx._delete_file_vectors = deleted.append
+    path.write_bytes(b"bad zip")
+    stats = idx.index_directory(stage="small")
+    assert stats["error_files"] == 1 and stats["points_added"] == 0
+    assert not deleted
+    row = idx.state_db.get_entry(str(path))
+    assert row["status"] == "error" and row["last_error"] == "read_failed: BadZipFile"
+    assert idx.index_directory(stage="small")["skipped_files"] == 1
+    path.write_bytes(b"fixed")
+    idx._extract_spreadsheet_document = reader
+    assert idx.index_directory(stage="small")["updated_files"] == 1
+    assert not idx.state_db.failures
+    assert idx.state_db.get_entry(str(path))["stage"] == "content"
+
+
+def test_single_file_read_error_does_not_replace_points(tmp_path: Path) -> None:
+    path = tmp_path / "report.docx"
+    path.write_bytes(b"broken")
+    idx = _make_indexer(tmp_path, extracted_text="")
+    idx._extract_docx_document = lambda _: ExtractedDocument.failed_read(PermissionError("private"))
+    with pytest.raises(RuntimeError, match="read_failed: PermissionError"):
+        idx.process_file(path)
+    assert idx.state_db.get_entry(str(path))["last_error"] == "read_failed: PermissionError"
+    assert idx.point_count == 0
+
+
 def test_unreadable_source_is_terminal_empty_without_retry(tmp_path: Path, caplog) -> None:
     p = tmp_path / "broken.jpg"
     p.write_bytes(b"not an image")

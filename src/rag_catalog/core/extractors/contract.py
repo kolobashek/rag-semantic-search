@@ -43,6 +43,12 @@ class ExtractedDocument:
 
     blocks: tuple[TextBlock, ...]
     metadata: dict[str, Any] = field(default_factory=dict)
+    read_error: str = ""
+
+    @classmethod
+    def failed_read(cls, exc: Exception) -> "ExtractedDocument":
+        # Exception messages can contain document data. Persist only the error class.
+        return cls(blocks=(), read_error=f"read_failed: {type(exc).__name__}")
 
     @property
     def text(self) -> str:
