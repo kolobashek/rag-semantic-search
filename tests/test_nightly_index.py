@@ -118,6 +118,19 @@ def test_busy_nightly_worker_never_runs_second_copy(tmp_path, monkeypatch):
         index_rag.main()
 
 
+def test_disk_o_session_slot_is_nightly_only():
+    from datetime import datetime
+
+    now = datetime(2026, 12, 24, 3, 0, 3)
+    due = [dict(stage=nightly_index.STAGE, time="03:00")]
+    assert system._session_owns_slot("O:/share", due, now)
+    assert not system._session_owns_slot("D:/share", due, now)
+    assert not system._session_owns_slot("O:/share", due, now.replace(minute=2))
+    assert not system._session_owns_slot("O:/share", due + [dict(stage="ocr")], now)
+    assert not system._session_owns_slot("O:/share", [], now)
+    assert nightly_index.TAIL_POINTS >= nightly_index.TAIL_PER_FILE * nightly_index.TAIL_FILES
+
+
 def test_fallback_os_failure_is_recorded_without_paths_and_retries(tmp_path, monkeypatch):
     db = TelemetryDB(str(tmp_path / "telemetry.db"))
     db.save_index_schedule(stage=nightly_index.STAGE)

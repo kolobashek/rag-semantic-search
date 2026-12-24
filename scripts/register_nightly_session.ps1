@@ -13,5 +13,6 @@ $action = New-ScheduledTaskAction -Execute $pythonw -Argument $argsText -Working
 $trigger = New-ScheduledTaskTrigger -Daily -At '00:02'
 $repeat = New-ScheduledTaskTrigger -Once -At '00:02' -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Minutes 357)
 $trigger.Repetition = $repeat.Repetition
+$slot = New-ScheduledTaskTrigger -Daily -At '03:00'
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings -Trigger $trigger -Force | Out-Null
+Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings -Trigger @($trigger, $slot) -Force | Out-Null

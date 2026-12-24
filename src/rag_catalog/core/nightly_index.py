@@ -15,8 +15,9 @@ SOURCE_UNAVAILABLE = "Исходный каталог недоступен"
 TAIL_FILES = 48
 TAIL_BYTES = 32 * 1024 * 1024
 TAIL_FILE_BYTES = 8 * 1024 * 1024
-TAIL_POINTS = 1024
 TAIL_PER_FILE = 64
+# Budget a full slice for each selected file. Memory, CPU, time and byte limits still apply.
+TAIL_POINTS = TAIL_FILES * TAIL_PER_FILE
 TAIL_SECONDS = 20 * 60
 TAIL_CPU_PERCENT = 80
 TAIL_EXTENSIONS = {".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".pptx", ".rtf", ".pdf", ".txt", ".csv"}

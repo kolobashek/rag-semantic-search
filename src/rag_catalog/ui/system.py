@@ -839,6 +839,14 @@ def _run_scheduler_tick(cfg: Dict[str, Any], *, interactive_fallback: bool = Fal
             _record_nightly_deferral(_telemetry_db_path(live_cfg), datetime.now().astimezone())
 
 
+def _session_owns_slot(catalog: str, due: list[dict], now: datetime) -> bool:
+    # O: is an interactive Disk-O mount, invisible to the service account.
+    # Only the exact night slot can start without a prior source failure.
+    return bool(due and now.hour < 6 and str(catalog).replace("/", "\\").lower().startswith("o:\\")
+                and all(s.get("stage") == nightly_index.STAGE and s.get("time") == now.strftime("%H:%M")
+                        for s in due))
+
+
 def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) -> None:
     # Read fresh schedules, but do not migrate the entire database on each tick.
     tdb = cached_database(TelemetryDB, str(_telemetry_db_path(live_cfg)))
@@ -846,7 +854,9 @@ def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) ->
         return
     schedules = tdb.list_index_schedules()
     due = _schedules_due(schedules)
-    if interactive_fallback and due:
+    session_slot = interactive_fallback and _session_owns_slot(
+        live_cfg.get("catalog_path", ""), due, datetime.now().astimezone())
+    if interactive_fallback and due and not session_slot:
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         recent = tdb.fetch_dicts(
             "SELECT details_json FROM app_events WHERE ts>=? AND feature='scheduler' "
@@ -861,7 +871,7 @@ def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) ->
         return
     _log_scheduler_event(
         tdb,
-        "session_fallback_due" if interactive_fallback else "due",
+        "session_due" if session_slot else "session_fallback_due" if interactive_fallback else "due",
         details={
             "schedule_ids": [str(item.get("id") or "") for item in due],
             "stages": [str(item.get("stage") or "all") for item in due],
@@ -941,7 +951,7 @@ def _dispatch_schedules(live_cfg: Dict[str, Any], interactive_fallback: bool) ->
             tdb,
             "launched",
             details={"id": sched_id, "stage": stage, "pid": int(pid or 0),
-                     "session_fallback": interactive_fallback},
+                     "session_fallback": interactive_fallback and not session_slot, "session_slot": session_slot},
         )
         if stage != "ocr":
             launched_index_stage = stage
