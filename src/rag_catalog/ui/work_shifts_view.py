@@ -299,7 +299,7 @@ def render_work_shifts(state: PageState) -> None:
         key = event.args
         if initializing or key not in column_labels or (key == "employee_name" and not admin):
             return
-        column_menu(key, column_labels[key], column_values, choices, (start.value, end.value), change_filter)
+        column_menu(key, column_labels[key], column_values, choices, (start.value, end.value), change_filter, admin=admin)
     async def choose_period(unit, previous):
         nonlocal period, previous_period, date_from, date_to
         first, last = _journal_period(date.today(), unit, previous=previous)

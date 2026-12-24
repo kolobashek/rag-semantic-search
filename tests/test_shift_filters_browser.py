@@ -132,3 +132,96 @@ def test_journal_filters_by_issuer_vehicle_partner_waybill_and_work_hours(office
     expect(page.get_by_role("button", name="Фильтр: Смена", exact=True)).to_have_attribute("aria-pressed", "true")
     reset.click()
     expect(reset).to_be_hidden()
+
+
+def test_review_and_waybill_filters_keep_status_and_other_columns(office, pages, tmp_path):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    today = date.today().isoformat()
+    issuer = "Филиал проверки"
+    journal.save_reference(token, "organization", issuer, organization_id="north")
+    employer = next(r["id"] for r in journal.references(token) if r["name"] == issuer)
+    for i, marker in enumerate(("Проверить", "Кадры", "", "Проверить")):
+        employee = journal.save_employee(token, organization_id="north", create=True, offline=True,
+                                         display_name=f"Работник проверки {i}", employer_id=employer, hire_date=today)
+        row = journal.save(token, dict(organization_id="north", organization=issuer, employee=employee,
+                           work_date=today, shift_number=1, equipment=f"Машина {i}", workplace="Площадка проверки",
+                           waybill_number=f"TEST-{i}" if i else "", hours=8, repair_hours=i, breaks=0.5,
+                           extra_minutes={"duty": 15}, trip_count=1,
+                           cargo=[dict(number="1", kg=35000, unloaded_kg=34000)]))
+        if marker:
+            with journal._connection() as conn:
+                conn.execute("""INSERT INTO shift_comments(organization_id,kind,target,author,author_name,created_at,body)
+                             VALUES ('north','shift',?,'import:test','Импорт',?,?)""",
+                             (str(row["id"]), today, marker + ": скрытая заметка"))
+        if i == 3:
+            journal.transition(token, row["id"], 1, "submitted")
+
+    sign_in(page, url, ADMIN, password)
+    popup = page.locator(".rag-column-filter:visible")
+    rows = page.locator(".rag-shift-journal tbody").get_by_role("row").filter(has_text=issuer)
+    apply = popup.get_by_role("button", name="Применить", exact=True)
+
+    def open_filter(field):
+        expect(popup).to_be_hidden()
+        page.get_by_role("button", name="Фильтр: " + field, exact=True).click()
+        expect(popup).to_be_visible()
+
+    def pick(option, count):
+        open_filter("Статус")
+        popup.get_by_role("option", name=option, exact=True).click()
+        expect(rows).to_have_count(count)
+
+    expect(rows).to_have_count(4)
+    pick("Черновик", 3)
+    pick("С замечаниями", 2)
+    page.reload()
+    expect(rows).to_have_count(2)
+    open_filter("Статус")
+    for value in ("Черновик", "С замечаниями"):
+        expect(popup.get_by_role("option", name=value, exact=True)).to_have_attribute("aria-selected", "true")
+    popup.screenshot(path=str(tmp_path / "reviews.png"))
+    overflow = popup.evaluate("el => [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]")
+    assert max(overflow) <= 1, overflow
+    popup.get_by_role("button", name="Закрыть фильтр").click()
+    page.set_viewport_size({"width": 390, "height": 844})
+    open_filter("Статус")
+    popup.screenshot(path=str(tmp_path / "reviews-mobile.png"))
+    assert popup.evaluate("el => el.scrollWidth <= el.clientWidth")
+    popup.get_by_role("option", name="Без замечаний", exact=True).click()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("TEST-2")
+    page.set_viewport_size({"width": 1280, "height": 720})
+    pick("Кадры", 1)
+    expect(rows).to_contain_text("TEST-1")
+    pick("Любые", 3)
+    pick("Проверить", 1)
+    pick("Все статусы", 2)
+    open_filter("Путевой лист")
+    popup.get_by_text("Без номера", exact=True).click()
+    apply.click()
+    expect(rows).to_have_count(1)
+    expect(rows).to_contain_text("Машина 0")
+    open_filter("Путевой лист")
+    popup.get_by_text("С номером", exact=True).click()
+    apply.click()
+    expect(rows).to_contain_text("TEST-3")
+    open_filter("Статус")
+    popup.get_by_role("button", name="Сбросить", exact=True).click()
+    expect(rows).to_have_count(3)
+    for field, value in (("Ремонт, ч", "2:00"), ("Другие виды, ч:мин", "0:15"), ("Рейсы", "1"),
+                         ("Груз, т", "35"), ("Выгрузка, т", "34"), ("Перерывы", "0:30")):
+        open_filter(field)
+        popup.get_by_label("От", exact=True).fill(value)
+        apply.click()
+        expect(page.get_by_role("button", name="Фильтр: " + field, exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(rows).to_have_count(2)
+    open_filter("Пересечения")
+    popup.get_by_role("option", name="Без пересечений", exact=True).click()
+    expect(rows).to_have_count(2)
+    page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
+    expect(rows).to_have_count(4)

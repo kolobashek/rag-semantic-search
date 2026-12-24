@@ -93,6 +93,10 @@ def test_journal_work_minutes_threshold_and_empty_selectors(journal, payload):
     journal.save("alice", dict(payload, entry_type="attendance", equipment="", workplace="", partner="", waybill_number=""))
     empty = listing(journal, equipment="", workplace="", partner="", breakdown=True)
     assert empty["count"] == 1 and empty["equipment_options"] == {"": ""}
+    journal.save("alice", dict(payload, waybill_number="", equipment="Truck B"))
+    assert listing(journal, has_waybill=True)["count"] == 3
+    missing = listing(journal, has_waybill=False, breakdown=True)
+    assert missing["count"] == 1 and missing["equipment_options"] == {"Truck B": "Truck B"}
     for invalid in [dict(work_hours="> 1"), dict(waybill_query=None), dict(equipment=["Truck A"]),
                     *(dict(norm_minutes=value) for value in (0, 1441, True, 60.5))]:
         with pytest.raises(ValueError):
@@ -164,6 +168,7 @@ def test_conflict_filter_finds_authorized_neighbours_outside_all_filters(journal
 
 def test_reject_invalid_journal_column_filters(journal):
     for bad in [{"shift_number": 0}, {"shift_number": 4}, {"shift_number": True}, {"has_conflict": 1},
+                {"review": "bogus"}, {"review": []}, {"has_waybill": 0}, {"has_waybill": False, "waybill_query": "12"},
                 {"has_conflict": "false"}, {"ranges": []}, {"ranges": {"hours DESC": [1, 2]}},
                 {"ranges": {"work_date": [1, 2]}}, {"ranges": {"hours": [0, 1441]}}]:
         with pytest.raises(ValueError):
@@ -229,6 +234,49 @@ def test_imported_cargo_and_review_visibility(journal, payload):
         journal.save("dispatcher", dict(data, trip_count=1), shift_id=row["id"], revision=1)
     edited = journal.save("dispatcher", dict(data, hours=6), shift_id=row["id"], revision=1)
     assert edited["cargo_lines"] == cargo
+
+
+def test_review_filter_matches_badges_before_pagination_totals_and_export(journal, payload):
+    rows = [journal.save("dispatcher", dict(payload, employee="alice", equipment=f"Truck {n}",
+                         waybill_number=f"WB-{n}", hours=n)) for n in range(1, 7)]
+    with journal._connection() as conn:
+        def note(n, body, author="import:test", org="default"):
+            conn.execute("""INSERT INTO shift_comments(organization_id,kind,target,author,author_name,created_at,body)
+                         VALUES (?,'shift',?,?,'Импорт','2026-10-10',?)""", (org, str(rows[n-1]["id"]), author, body))
+
+        note(1, "Проверить: первый")
+        note(1, "Проверить: второй")
+        note(1, "Кадры: тот же")
+        note(2, "Кадры: сотрудник")
+        note(3, "Проверить: старое")
+        note(4, "Проверить: просто комментарий", "dispatcher")
+        note(4, "Проверить: другая организация", org="other")
+        note(5, "Проверить: заявка")
+        conn.execute("UPDATE shifts SET status='approved' WHERE id=?", (rows[2]["id"],))
+        conn.execute("UPDATE shifts SET status='submitted' WHERE id=?", (rows[4]["id"],))
+        conn.execute("UPDATE shifts SET employee='unresolved:1' WHERE id=?", (rows[5]["id"],))
+
+    def bills(**filters):
+        return {r["waybill_number"] for r in listing(journal, "dispatcher", **filters)["rows"]}
+
+    assert bills(review="with") == {"WB-1", "WB-2", "WB-5", "WB-6"}
+    assert bills(review="without") == {"WB-3", "WB-4"}
+    assert bills(review="without", status="draft") == {"WB-4"}
+    assert bills(review="check") == {"WB-1", "WB-5", "WB-6"}
+    assert bills(review="hr") == {"WB-2"}
+    assert bills(review="unresolved") == {"WB-6"}
+    assert not bills(review="with", status="approved")
+    assert bills(review="with", has_conflict=False) == {"WB-6"}
+    filters = dict(review="with", status="draft", employee="alice", workplace="Site A", sort_by=("hours",))
+    result = listing(journal, "admin", breakdown=True, limit=1, offset=1, **filters)
+    assert result["count"] == 2 and result["work_minutes"] == 180
+    assert result["groups"][0]["work_minutes"] == 180 and len(result["equipment_options"]) == 2
+    assert result["rows"][0]["hr_review"] and result["rows"][0]["waybill_number"] == "WB-2"
+    csv = journal.export_csv("admin", date_from="2026-10-01", date_to="2026-10-31", **filters).decode("utf-8-sig")
+    assert len(csv.splitlines()) == 3 and "WB-1" in csv and "WB-2" in csv and "Кадры" not in csv
+    for mode in ("with", "without", "hr", "unresolved"):
+        with pytest.raises(PermissionError):
+            listing(journal, "alice", review=mode)
 
 
 def test_create_edit_persist_and_history(journal, payload):
@@ -508,6 +556,14 @@ def test_mixed_org_shift_acl_for_all_operations(company_journal, payload):
     assert "southie" not in journal.users(mixed)
     assert "northie" in journal.users(mixed, organization_id="north")
     assert {r["id"] for r in listing(journal, mixed)["rows"]} == {north_shift["id"], own_shift["id"]}
+    assert [r["id"] for r in listing(journal, mixed, review="without")["rows"]] == [north_shift["id"]]
+    with journal._connection() as conn:
+        conn.execute("""INSERT INTO shift_comments(organization_id,kind,target,author,author_name,created_at,body)
+                     VALUES ('south','shift',?,'import:test','Импорт','2026-10-10','Проверить: часы')""",
+                     (str(own_shift["id"]),))
+    assert listing(journal, south, review="with")["count"] == 1
+    assert not listing(journal, mixed, review="with")["count"]
+    assert all("review_required" not in r for r in listing(journal, mixed)["rows"])
     assert not listing(journal, mixed, employee="southie")["count"]
     south_view = listing(journal, mixed, organization="Юг", breakdown=True)
     assert south_view["organizations"] == ["Север", "Юг"]

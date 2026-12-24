@@ -22,6 +22,8 @@ from .roles import can_manage_shifts, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
 
 STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверке", "approved": "Подтверждено"}
+REVIEW_LABELS = {"with": "С замечаниями", "without": "Без замечаний", "check": "Проверить",
+                 "hr": "Кадры", "unresolved": "Не определён исполнитель"}
 TEXT_FIELDS = ("organization", "equipment", "workplace", "partner", "waybill_number", "comment")
 REFERENCE_LABELS = {"organization": "Организации", "equipment": "Техника", "workplace": "Объекты", "partner": "Контрагенты"}
 _WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
@@ -69,6 +71,22 @@ def _journal_ranges(ranges):
             yield f"{_SORT_SQL[key]} >= ?", (low,)
         else:
             yield f"{_SORT_SQL[key]} <= ?", (high,)
+
+
+def _journal_reviews(conn, where, params):
+    """One visible marker per shift, even when the import left several notes."""
+    rows = conn.execute(f"""
+        SELECT s.id, s.employee LIKE 'unresolved:%' AS unresolved,
+               max(c.body LIKE 'Проверить:%') AS needs_check
+        FROM (SELECT id, organization_id, employee FROM shifts
+              WHERE status <> 'approved' AND {where}) AS s
+        LEFT JOIN shift_comments AS c ON c.organization_id=s.organization_id
+            AND c.kind='shift' AND c.target=CAST(s.id AS TEXT) AND c.author LIKE 'import:%'
+            AND (c.body LIKE 'Проверить:%' OR c.body LIKE 'Кадры:%')
+        WHERE c.id IS NOT NULL OR s.employee LIKE 'unresolved:%'
+        GROUP BY s.id""", params)
+    return {row["id"]: "unresolved" if row["unresolved"] else "check" if row["needs_check"] else "hr"
+            for row in rows}
 
 
 def _journal_conflicts(conn, where, params, scope, scope_params, source="shifts"):
@@ -1527,6 +1545,7 @@ class WorkShiftJournal:
         return name
 
     def list(self, token: str, *, date_from: str, date_to: str, employee: str = "", status: str = "",
+             review: str = "", has_waybill: bool | None = None,
              workplace: str | None = None, organization: str | None = None, equipment: str | None = None,
              partner: str | None = None, waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
              shift_number: int | None = None, has_conflict: bool | None = None, ranges: dict | None = None,
@@ -1539,6 +1558,12 @@ class WorkShiftJournal:
         filters = dict(workplace=workplace, organization=organization, equipment=equipment, partner=partner)
         if not isinstance(waybill_query, str) or any(v is not None and not isinstance(v, str) for v in filters.values()):
             raise ValueError("Некорректные параметры фильтров журнала")
+        if review not in ("", *REVIEW_LABELS):
+            raise ValueError("Некорректный фильтр замечаний")
+        if review and not can_manage_shifts(user):
+            raise PermissionError("Замечания доступны диспетчеру")
+        if has_waybill is not None and (type(has_waybill) is not bool or (not has_waybill and waybill_query)):
+            raise ValueError("Некорректный фильтр номера путевого листа")
         if work_hours not in ("", *_WORK_HOURS_SQL) or type(norm_minutes) is not int or not 1 <= norm_minutes <= 1440:
             raise ValueError("Выберите условие и норму работы от 1 минуты до 24 часов")
         if shift_number is not None and (type(shift_number) is not int or not 1 <= shift_number <= 3):
@@ -1559,6 +1584,9 @@ class WorkShiftJournal:
         if status:
             conditions.append("status=?")
             params.append(status)
+        if has_waybill is not None:
+            conditions.append("entry_type='vehicle'")
+            conditions.append("waybill_number<>''" if has_waybill else "waybill_number=''")
         if work_hours:
             conditions.append(f"work_minutes{_WORK_HOURS_SQL[work_hours]}?")
             params.append(norm_minutes)
@@ -1571,6 +1599,18 @@ class WorkShiftJournal:
         with self._connection() as conn:
             conn.execute("BEGIN")
             conn.create_collation("journal_text", _journal_text)
+            if review:
+                # Even the negative filter must not reveal notes in a driver's own journal.
+                managed, managed_params = _scope_sql(user, management=True)
+                conditions.append(managed)
+                params.extend(managed_params)
+                reviews = _journal_reviews(conn, f"deleted=0 AND work_date BETWEEN ? AND ? AND {managed}",
+                                           [date_from, date_to, *managed_params])
+                ids = [sid for sid, marker in reviews.items()
+                       if review in ("with", "without", marker) or (review == "check" and marker == "unresolved")]
+                conditions.append("id NOT IN (SELECT value FROM json_each(?))" if review == "without"
+                                  else "id IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(ids))
             if waybill_query:
                 conn.create_function("journal_casefold", 1, str.casefold, deterministic=True)
                 conditions.append("instr(journal_casefold(waybill_number), ?) > 0")
@@ -1612,16 +1652,14 @@ class WorkShiftJournal:
             else:
                 for row in summary["rows"]:
                     row["conflict"] = warnings[row["id"]]
-            targets = {str(r["id"]): r for r in summary["rows"]
-                       if _manager(user, r["organization_id"]) and r["status"] != "approved"}
-            if targets:
-                for note in conn.execute("""SELECT target, organization_id, body LIKE 'Кадры:%' AS hr FROM shift_comments
-                        WHERE kind='shift' AND target IN (SELECT value FROM json_each(?))
-                        AND author LIKE 'import:%' AND (body LIKE 'Проверить:%' OR body LIKE 'Кадры:%')""",
-                        (json.dumps(list(targets)),)):
-                    row = targets[note["target"]]
-                    if row["organization_id"] == note["organization_id"]:
-                        row["hr_review" if note["hr"] else "review_required"] = True
+            if not review:
+                targets = [r["id"] for r in summary["rows"]
+                           if _manager(user, r["organization_id"]) and r["status"] != "approved"]
+                reviews = _journal_reviews(conn, "id IN (SELECT value FROM json_each(?))",
+                                           (json.dumps(targets),)) if targets else {}
+            for row in summary["rows"]:
+                if marker := reviews.get(row["id"]):
+                    row["hr_review" if marker == "hr" else "review_required"] = True
             return summary
 
     def month_sheet(self, token, month, *, attendance_only=False):

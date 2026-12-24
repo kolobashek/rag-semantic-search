@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 
 from nicegui import ui
 
-from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes
+from rag_catalog.core.work_shifts import REVIEW_LABELS, STATUS_LABELS, _minutes
 
 _EMPTY = {"workplace": "Без объекта", "organization": "Без организации",
           "equipment": "Без техники", "partner": "Без контрагента"}
@@ -16,8 +16,8 @@ _WEIGHT = {"tonnes", "unloaded_tonnes"}
 _NUMERIC = _TIME | _WEIGHT | {"trips"}
 _FIELDS = {"employee_name": "employee", "status_label": "status", "waybill_number": "waybill_query",
            "conflict": "has_conflict"}
-_DEFAULTS = dict.fromkeys(_EMPTY) | dict(employee="", status="", waybill_query="", work_hours="",
-                                        norm_minutes=660, shift_number=None, has_conflict=None)
+_DEFAULTS = dict.fromkeys(_EMPTY) | dict(employee="", status="", review="", waybill_query="", has_waybill=None,
+                                       work_hours="", norm_minutes=660, shift_number=None, has_conflict=None)
 
 
 def _valid_bounds(key, pair):
@@ -38,6 +38,10 @@ def restored_filters(saved, users, admin):
             values[key] = value
     if admin and isinstance(saved.get("employee"), str) and saved["employee"] in users:
         values["employee"] = saved["employee"]
+    if admin and isinstance(saved.get("review"), str) and saved["review"] in REVIEW_LABELS:
+        values["review"] = saved["review"]
+    if type(saved.get("has_waybill")) is bool and (saved["has_waybill"] or not values["waybill_query"]):
+        values["has_waybill"] = saved["has_waybill"]
     for key, choices in (("status", STATUS_LABELS), ("work_hours", _MODES)):
         if isinstance(saved.get(key), str) and saved[key] in choices:
             values[key] = saved[key]
@@ -49,6 +53,8 @@ def restored_filters(saved, users, admin):
     ranges = saved.get("ranges")
     if isinstance(ranges, dict):
         values["ranges"] = {k: list(v) for k, v in ranges.items() if k in _NUMERIC and _valid_bounds(k, v)}
+        if "hours" in values["ranges"]:
+            values["work_hours"] = ""
     return values
 
 
@@ -107,8 +113,12 @@ def active_filters(values, choices, labels):
         field = _FIELDS.get(key, key)
         if values[field] != _DEFAULTS[field]:
             active[key] = options.get(values[field], str(values[field]))
+    if values["review"]:
+        active["status_label"] = " · ".join(filter(None, (active.get("status_label"), REVIEW_LABELS[values["review"]])))
     if values["waybill_query"]:
         active["waybill_number"] = "Путевой лист № " + values["waybill_query"]
+    elif values["has_waybill"] is not None:
+        active["waybill_number"] = "Путевой лист: " + ("с номером" if values["has_waybill"] else "без номера")
     if values["work_hours"]:
         mode = values["work_hours"]
         op = {"full": "≥", "partial": "<", "over": ">", "exact": "="}[mode]
@@ -151,8 +161,13 @@ def _choice_list(key, label, options, current, select):
     if key in _EMPTY or key == "employee_name":
         search = ui.input(label, placeholder="Поиск", on_change=redraw).props(
             "outlined dense stack-label autofocus clearable").classes("w-full")
-    items = ui.column().classes("w-full gap-0 overflow-auto").style("max-height: min(300px, 42dvh)")
+    if key in ("status_label", "review"):
+        items = ui.grid(columns=2).classes("w-full gap-0")
+    else:
+        items = ui.column().classes("w-full gap-0 overflow-auto").style("max-height: min(300px, 42dvh)")
     items.props("role=listbox")
+    if search is None:
+        items.props["aria-label"] = label
     empty = ui.label().classes("text-sm p-2")
     next_page = ui.button("Показать ещё", on_click=more).props("flat dense no-caps")
     redraw()
@@ -167,9 +182,9 @@ def _range_inputs(key, values):
             "dense outlined").classes("w-full")
         norm = ui.number("Норма, ч", value=values["norm_minutes"] / 60, min=1 / 60, max=24, step=0.5).props(
             "dense outlined").classes("w-full")
-        norm.bind_visibility_from(mode, "value", backward=lambda v: v != "range")
+        norm.bind_visibility_from(mode, "value", backward=lambda v: v not in ("", "range"))
         ui.label("Полная смена — от нормы часов работы, без ремонта и перерывов.").classes(
-            "rag-meta").bind_visibility_from(mode, "value", backward=lambda v: v != "range")
+            "rag-meta").bind_visibility_from(mode, "value", backward=lambda v: v not in ("", "range"))
     with ui.column().classes("w-full gap-1") as limits:
         ui.label("Часы и минуты, например 8:30" if key in _TIME else
                  "Масса в тоннах" if key in _WEIGHT else "Число рейсов").classes("rag-meta")
@@ -183,7 +198,7 @@ def _range_inputs(key, values):
     def read():
         changes = {}
         if mode and mode.value != "range":
-            minutes = _minutes(norm.value)
+            minutes = _minutes(norm.value) if mode.value else values["norm_minutes"]
             if not minutes:
                 raise ValueError("Укажите норму работы от 1 минуты до 24 часов.")
             changes.update(work_hours=mode.value, norm_minutes=minutes)
@@ -203,7 +218,7 @@ def _range_inputs(key, values):
     return read
 
 
-def column_menu(key, title, values, choices, dates, change):
+def column_menu(key, title, values, choices, dates, change, *, admin):
     """Keep edits local until a choice or Apply. Escape and outside clicks discard them."""
     field = _FIELDS.get(key, key)
 
@@ -215,6 +230,10 @@ def column_menu(key, title, values, choices, dates, change):
     async def reset():
         if key == "work_date":
             return await commit({"dates": None})
+        if key == "status_label":
+            return await commit({"status": "", "review": ""})
+        if key == "waybill_number":
+            return await commit({"waybill_query": "", "has_waybill": None})
         if key in _NUMERIC:
             patch = {"ranges": {k: v for k, v in values["ranges"].items() if k != key}}
             if key == "hours":
@@ -234,13 +253,21 @@ def column_menu(key, title, values, choices, dates, change):
     with ui.menu(value=True).props(
             f'no-parent-event target="#shift-filter-{key}" anchor="bottom left" self="top left" :transition-duration=0').classes(
                 "rag-column-filter") as menu:
-        with ui.column().classes("w-full gap-2 p-3"):
+        with ui.column().classes("w-full gap-1 p-2" if key == "status_label" else "w-full gap-2 p-3"):
             with ui.row().classes("w-full items-center gap-1"):
                 ui.icon("filter_alt", color="primary", size="18px")
                 ui.label(title).classes("font-semibold mr-auto")
                 ui.button(icon="close", on_click=menu.close).props('flat round dense aria-label="Закрыть фильтр"')
             read = None
-            if key in choices:
+            if key == "status_label":
+                _choice_list(key, title, {"": "Все статусы", **choices[key]}, values["status"],
+                             lambda v: commit({"status": v}))
+                if admin:
+                    ui.separator()
+                    ui.label("Замечания").classes("font-semibold")
+                    _choice_list("review", "Замечания", {"": "Любые", **REVIEW_LABELS}, values["review"],
+                                 lambda v: commit({"review": v}))
+            elif key in choices:
                 _choice_list(key, title, choices[key], values[field], lambda v: commit({field: v}))
             elif key == "work_date":
                 with ui.row().classes("w-full gap-2 flex-nowrap"):
@@ -256,9 +283,16 @@ def column_menu(key, title, values, choices, dates, change):
                         raise ValueError("Укажите начальную и конечную даты по порядку.") from None
                     return {"dates": (a.isoformat(), b.isoformat())}
             elif key == "waybill_number":
+                presence = ui.toggle({"all": "Все", "yes": "С номером", "no": "Без номера"},
+                                     value={None: "all", True: "yes", False: "no"}[values["has_waybill"]]).props(
+                    "no-caps dense spread").classes("w-full")
                 number = ui.input("№ путевого листа", value=values[field], placeholder="Номер или его часть").props(
                     "dense outlined stack-label clearable autofocus maxlength=200").classes("w-full")
-                read = lambda: {field: (number.value or "").strip()}
+                number.bind_enabled_from(presence, "value", backward=lambda v: v != "no")
+
+                def read():
+                    query = "" if presence.value == "no" else (number.value or "").strip()
+                    return {field: query, "has_waybill": {"all": None, "yes": True, "no": False}[presence.value]}
             elif key in _NUMERIC:
                 read = _range_inputs(key, values)
             warning = ui.label().classes("text-negative text-sm")
