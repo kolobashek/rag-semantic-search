@@ -344,6 +344,66 @@ async def show_assignment_review(journal, call, scope, org_name, report, on_save
         await review()
 
 
+def _crew_fields(journal, call, scope, row, report):
+    existing = row.get("crew_rentals", [])
+    entries = []
+    loaded = False
+
+    async def open_fields():
+        nonlocal loaded
+        trigger.disable()
+        try:
+            companies = _employer_options(await call(journal.references), scope)
+            people = await call(journal.users, organization_id=scope)
+        except Exception as exc:
+            trigger.enable()
+            report(exc)
+            return
+
+        def add(company=None, employee=None):
+            with panel, ui.row().classes("w-full items-center gap-2 flex-nowrap") as line:
+                with ui.column().classes("grow min-w-0 gap-1"):
+                    issuer = ui.select(companies, label="Организация в путевом листе",
+                                       value=company).classes("w-full")
+                    person = ui.select(people, label="Исполнитель по аренде", value=employee,
+                                       with_input=True).classes("w-full")
+                pair = (issuer, person)
+                entries.append(pair)
+
+                def remove():
+                    entries.remove(pair)
+                    line.delete()
+
+                ui.button(icon="remove_circle_outline", on_click=remove).props("flat round").tooltip("Убрать привязку")
+
+        trigger.set_visibility(False)
+        for item in existing:
+            companies.setdefault(item["company_id"], item["company"] + " (архив)")
+            people.setdefault(item["employee"], "Сотрудник недоступен")
+        for item in existing:
+            add(item["company_id"], item["employee"])
+        if not existing:
+            add()
+        loaded = True
+        more.set_visibility(True)
+
+        def another():
+            add()
+        more.on_click(another)
+
+    trigger = ui.button(f"Аренда с экипажем · {len(existing)}", icon="handshake",
+                        on_click=open_fields).props("flat no-caps")
+    panel = ui.column().classes("w-full gap-2")
+    more = ui.button("Добавить привязку", icon="add").props("flat no-caps")
+    more.set_visibility(False)
+
+    def read():
+        if not loaded:
+            return None
+        return [(company.value, person.value) for company, person in entries if company.value or person.value]
+    return read
+
+
 def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
                           references=(), employer_id=None):
     row = row or {}
@@ -435,6 +495,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                 doc_kind.on_value_change(lambda:doc_mark.set_options(MARKS.get(doc_kind.value,[]),value=None))
             requirements.bind_visibility_from(kind_field,"value",value="equipment")
             numbers.bind_visibility_from(kind_field, "value", value="equipment")
+            read_crew = _crew_fields(journal, call, existing_org, row, report) if row and kind == "equipment" else None
         archived = ui.checkbox("В архиве", value=row.get("status") == "blocked" if employee else bool(row.get("archived")))
         archived.set_visibility(bool(row))
 
@@ -462,6 +523,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                                        registration_number=registration.value if kind_field.value == "equipment" else "",
                                        fleet_number=fleet.value if kind_field.value == "equipment" else "",
                                        equipment_category=(eq_category.value or "") if kind_field.value=="equipment" else "",
+                                       crew_rentals=read_crew() if read_crew and not archived.value else None,
                                        licence_kind=(doc_kind.value or "") if kind_field.value=="equipment" else "",
                                        licence_mark=(doc_mark.value or "") if kind_field.value=="equipment" else "")
                 editor.close()

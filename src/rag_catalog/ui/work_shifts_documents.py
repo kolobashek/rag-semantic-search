@@ -831,6 +831,7 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
             ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
         table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
             "flat bordered wrap-cells")
+        _rental_labels(table)
         table.add_slot("body-cell-actions", """
             <q-td :props="props"><div class="row no-wrap">
               <q-btn flat dense round color="primary" icon="description" aria-label="Открыть путевой лист"
@@ -850,9 +851,21 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
         report(exc)
 
 
+def _rental_labels(table):
+    for column in table.columns:
+        if column["name"] == "employee_name":
+            column["label"] = "Водитель / исполнитель"
+    table.add_slot("body-cell-employee_name", """
+        <q-td :props="props">{{ props.value }}
+          <div v-if="props.row.crew_rental" class="text-caption">Аренда с экипажем</div>
+        </q-td>""")
+
+
 def _register_table(rows, columns, on_select=None):
     table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single" if on_select else None,
                      pagination=15, on_select=on_select).classes("w-full").props("flat bordered wrap-cells")
+    if any(r.get("crew_rental") for r in rows):
+        _rental_labels(table)
     if any(r.get("other_time") for r in rows):
         table.columns.append(dict(name="other_time", field="other_time", label="Другие работы", align="left"))
         table.add_slot("body-cell-other_time", """
@@ -963,6 +976,9 @@ def _register_editor(store, call, args, document, report, refresh_options):
                     elif key in {"tonnes", "tonne_rate"}:
                         continue
                     value = selected.get(key)
+                    if key == "employee_name" and selected.get("crew_rental"):
+                        ui.label(f"Исполнитель по аренде: {value}").classes("break-words")
+                        continue
                     field = ui.input(label, value="" if value is None else str(value)).classes("w-full")
                     if key == "work_date":
                         field.props("type=date")

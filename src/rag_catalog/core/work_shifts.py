@@ -370,6 +370,16 @@ class WorkShiftJournal:
                 updated_by TEXT NOT NULL, updated_at TEXT NOT NULL)""")
             conn.execute("""CREATE INDEX IF NOT EXISTS shift_employment_lookup
                 ON shift_employment_periods(employer_id,employee,hired_on,dismissed_on)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS shift_crew_rentals (
+                id INTEGER PRIMARY KEY,
+                equipment_id INTEGER NOT NULL REFERENCES shift_references(id),
+                company_id INTEGER NOT NULL REFERENCES shift_references(id),
+                employee TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+                closed_by TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '')""")
+            conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS shift_crew_current
+                ON shift_crew_rentals(equipment_id,company_id,employee) WHERE closed_at=''""")
+            if "crew_rental_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
+                conn.execute("ALTER TABLE shifts ADD COLUMN crew_rental_id INTEGER REFERENCES shift_crew_rentals(id)")
             ops.migrate(conn)
             shift_time.migrate(conn)
             shift_payroll.migrate(conn)
@@ -476,6 +486,45 @@ class WorkShiftJournal:
         return {r[0] for r in conn.execute("""SELECT employee FROM shift_employment_periods
             WHERE employer_id=? AND hired_on<=? AND (dismissed_on='' OR dismissed_on>=?)""",
             (ref["id"], day, day))}
+
+    @staticmethod
+    def _crew(conn, org, company, equipment):
+        return {r["employee"]: r["id"] for r in conn.execute("""
+            SELECT l.id,l.employee FROM shift_crew_rentals l
+            JOIN shift_references e ON e.id=l.equipment_id
+            JOIN shift_references c ON c.id=l.company_id
+            WHERE e.kind='equipment' AND e.organization_id=? AND e.name_key=? AND e.archived=0
+              AND c.kind='organization' AND c.organization_id=? AND c.name_key=? AND c.archived=0
+              AND l.closed_at=''""", (org, equipment.strip().casefold(), org, company.strip().casefold()))}
+
+    def _replace_crew(self, conn, user, org, equipment_id, pairs):
+        if not _manager(user, org):
+            raise PermissionError("Аренду изменяет диспетчер")
+        if not conn.execute("""SELECT 1 FROM shift_references WHERE id=? AND organization_id=?
+                            AND kind='equipment' AND archived=0""", (equipment_id, org)).fetchone():
+            raise ValueError("Выберите действующую технику")
+        wanted = set()
+        for pair in pairs:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2 or type(pair[0]) is not int
+                    or not isinstance(pair[1], str) or not pair[1]):
+                raise ValueError("Укажите организацию и исполнителя по аренде")
+            if tuple(pair) in wanted:
+                raise ValueError("Такая привязка аренды уже существует")
+            wanted.add(tuple(pair))
+        existing = {(r[0], r[1]) for r in conn.execute("""SELECT company_id,employee FROM shift_crew_rentals
+                    WHERE equipment_id=? AND closed_at=''""", (equipment_id,))}
+        stamp = datetime.now(timezone.utc).isoformat()
+        for company, person in wanted - existing:
+            if not conn.execute("""SELECT 1 FROM shift_references WHERE id=? AND organization_id=?
+                                AND kind='organization' AND archived=0""", (company, org)).fetchone():
+                raise ValueError("Организация арендатора недоступна")
+            self._employee_name(conn, user, org, person)
+            conn.execute("""INSERT INTO shift_crew_rentals(equipment_id, company_id, employee, created_by, created_at)
+                            VALUES (?,?,?,?,?)""", (equipment_id, company, person, user["username"], stamp))
+        for company, person in existing - wanted:
+            conn.execute("""UPDATE shift_crew_rentals SET closed_by=?,closed_at=?
+                         WHERE equipment_id=? AND company_id=? AND employee=? AND closed_at=''""",
+                         (user["username"], stamp, equipment_id, company, person))
 
     def employment_periods(self, token, organization_id, employee):
         if organization_id not in self.organizations(token, manage=True):
@@ -608,6 +657,7 @@ class WorkShiftJournal:
         result = dict(people=[], more=len(matches) > 5, machine_issue="")
         with self._connection() as conn:
             roster = self._eligible_staff(conn, org, organization, day)
+            crew = self._crew(conn, org, organization, equipment) if equipment else {}
             ref = conn.execute("""SELECT equipment_category,licence_kind,licence_mark FROM shift_references
                 WHERE organization_id=? AND kind='equipment' AND name_key=? AND archived=0""",
                 (org, equipment.casefold())).fetchone() if equipment else None
@@ -622,7 +672,9 @@ class WorkShiftJournal:
                 reasons, notes = [], []
                 if person["status"] != "active":
                     reasons.append("Сотрудник в архиве или учётная запись неактивна.")
-                if roster is not None and key not in roster:
+                if key in crew:
+                    notes.append(f"Аренда с экипажем для «{organization}» на выбранной технике.")
+                elif roster is not None and key not in roster:
                     employers = sorted({p["employer"] for p in person["employment_periods"]
                                         if p["organization_id"] == org and p["hired_on"] <= day
                                         and (not p["dismissed_on"] or day <= p["dismissed_on"])})
@@ -757,16 +809,22 @@ class WorkShiftJournal:
         org, day = values["organization_id"], values["work_date"]
         manager = _manager(user, org)
         if not vehicle and manager and not values["assigned_employee"]:
-            return
+            return None
         eligible = self._eligible_staff(conn, org, values["organization"], day)
         key = "assigned_employee" if values["assigned_employee"] else "employee"
         checks = [(key, values["assigned_equipment"] or values["equipment"])]
+        rental_id = None
+        if (vehicle and manager and eligible is not None and values[key] not in eligible
+                and checks[0][1] == values["equipment"]):
+            rental_id = self._crew(conn, org, values["organization"], checks[0][1]).get(values[key])
+        if approving and values.get("crew_rental_id") != rental_id:
+            raise ValueError("Условия аренды с экипажем изменились. Проверьте назначение в карточке техники.")
         if not manager and (values["assigned_employee"] or values["assigned_equipment"]):
             # Self-service cannot use an existing substitution to bypass its own checks.
             checks.append(("employee", values["equipment"]))
         for field, equipment in checks:
             person = values[field]
-            if eligible is not None and person not in eligible:
+            if eligible is not None and person not in eligible and not rental_id:
                 if approving:
                     raise ValueError(f'{values[field + "_name"]}: нет периода работы в «{values["organization"]}» '
                                      f'на {day}. Откройте «Периоды работы» в карточке сотрудника.')
@@ -777,7 +835,8 @@ class WorkShiftJournal:
             if vehicle:
                 # Legacy journals without employer directories can contain free-text equipment.
                 self._check_assignment(conn, org, person, equipment.casefold(), day,
-                                       strict or (approving and eligible is not None))
+                                       strict or bool(rental_id) or (approving and eligible is not None))
+        return rental_id
 
     def _prepare_assignment(self, conn, user, values, old, *, strict):
         org = values["organization_id"]
@@ -786,8 +845,8 @@ class WorkShiftJournal:
         changed = any(values[k] != old.get(k) for k in (
             "organization", "work_date", "employee", "assigned_employee", "entry_type", "equipment", "assigned_equipment"
         ))
-        if changed:
-            self._validate_assignment(conn, user, values, strict=strict)
+        if changed or (old.get("crew_rental_id") and _manager(user, org)):
+            values["crew_rental_id"] = self._validate_assignment(conn, user, values, strict=strict)
         if assigned == old.get("assigned_employee"):
             values["assigned_employee_name"] = old["assigned_employee_name"]
         else:
@@ -1172,9 +1231,17 @@ class WorkShiftJournal:
         with self._connection() as conn:
             permitted = _manager if archived else _shift_access
             keys = [key for key in _org_roles(user) if permitted(user, key)]
-            return [dict(row) for row in conn.execute("""SELECT * FROM shift_references
+            rows = [dict(row) for row in conn.execute("""SELECT * FROM shift_references
                 WHERE (archived=0 OR ?) AND (? OR organization_id IN (SELECT value FROM json_each(?)))
                 ORDER BY kind,name""", (int(archived), bool(user.get("is_platform_admin")), json.dumps(keys)))]
+            equipment = {r["id"]: r for r in rows if r["kind"] == "equipment" and _manager(user, r["organization_id"])}
+            if equipment:
+                for item in conn.execute("""SELECT l.equipment_id,l.company_id,l.employee,c.name AS company,c.archived
+                        FROM shift_crew_rentals l JOIN shift_references c ON c.id=l.company_id
+                        WHERE l.closed_at='' AND l.equipment_id IN (SELECT value FROM json_each(?)) ORDER BY l.id""",
+                        (json.dumps(list(equipment)),)):
+                    equipment[item["equipment_id"]].setdefault("crew_rentals", []).append(dict(item))
+            return rows
 
     def employees(self, token: str) -> list[dict]:
         user = self._user(token)
@@ -1389,7 +1456,7 @@ class WorkShiftJournal:
     def save_reference(self, token: str, kind: str, name: str, *, record_id: int | None = None,
                        revision: int | None = None, archived: bool = False, organization_id: str = "default",
                        registration_number: str = "", fleet_number: str = "", equipment_category: str = "",
-                       licence_kind: str = "", licence_mark: str = "") -> str:
+                       licence_kind: str = "", licence_mark: str = "", crew_rentals=None) -> str:
         if organization_id not in self.organizations(token, manage=True):
             raise PermissionError("Справочники изменяет диспетчер")
         name = str(name).strip()
@@ -1413,10 +1480,11 @@ class WorkShiftJournal:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if record_id is None:
-                    conn.execute("""INSERT INTO shift_references(organization_id,kind,name,name_key,
+                    inserted = conn.execute("""INSERT INTO shift_references(organization_id,kind,name,name_key,
                         equipment_name,registration_number,fleet_number,equipment_category,licence_kind,licence_mark)
                         VALUES(?,?,?,?,?,?,?,?,?,?)""",(organization_id,kind,name,name.casefold(),equipment_name,
                                                         registration_number,fleet_number,equipment_category,licence_kind,licence_mark))
+                    record_id = inserted.lastrowid
                 else:
                     if kind == "organization":
                         old = conn.execute("""SELECT name_key,archived FROM shift_references
@@ -1437,6 +1505,8 @@ class WorkShiftJournal:
                          record_id, organization_id, kind, revision))
                     if not result.rowcount:
                         raise ValueError("Справочник изменён. Обновите список.")
+                if crew_rentals is not None:
+                    self._replace_crew(conn, self._user(token), organization_id, record_id, crew_rentals)
         except sqlite3.IntegrityError:
             raise ValueError("Такое название уже есть, в том числе в архиве") from None
         return name

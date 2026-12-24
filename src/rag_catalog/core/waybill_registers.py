@@ -121,7 +121,7 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
     from .waybill_documents import equipment_parts, register_details
 
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
-            assigned_equipment, assigned_registration_number,
+            assigned_equipment, assigned_registration_number, crew_rental_id,
             workplace, COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
             shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
             cargo_lines, partner
@@ -139,6 +139,8 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
         plate = shift["assigned_registration_number"] if shift["assigned_equipment"] else shift["registration_number"]
         model, fleet = equipment_parts(machine, plate)
         row = {key: shift[key] for key in ("work_date", "waybill_number", "workplace", "employee_name", "shift_number")}
+        if shift["crew_rental_id"]:
+            row["crew_rental"] = True
         row["registration_number"] = plate
         payable = {v["code"]: v for v in shift_time.lines(shift) if shift_time.billable(v)}
         cargo = json.loads(shift["cargo_lines"])
@@ -240,7 +242,7 @@ class WaybillRegisters:
                 SELECT id, revision, work_date, shift_number, waybill_number,
                        COALESCE(NULLIF(assigned_equipment,''), equipment) AS equipment,
                        COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
-                       work_minutes, time_lines, status, organization, cargo_lines
+                       work_minutes, time_lines, status, organization, cargo_lines, crew_rental_id
                 FROM shifts WHERE {_VEHICLES} AND partner=?
                 ORDER BY work_date, shift_number, id""",
                 (organization_id, *(day.isoformat() for day in _dates(month)), partner)):
@@ -249,6 +251,8 @@ class WaybillRegisters:
                 if not parts and not cargo:
                     continue
                 row = dict(record)
+                if row.pop("crew_rental_id"):
+                    row["crew_rental"] = True
                 del row["time_lines"]
                 del row["cargo_lines"]
                 if cargo:
@@ -407,6 +411,10 @@ class WaybillRegisters:
             cleaned = []
             for row in rows:
                 clean = dict(_clean(row, month), origin_revision=sources[row["shift_id"]])
+                if originals[row["shift_id"]].get("crew_rental"):
+                    if clean["employee_name"] != originals[row["shift_id"]]["employee_name"]:
+                        raise ValueError("Исполнителя по аренде изменяйте в смене, затем сверьте реестр.")
+                    clean["crew_rental"] = True
                 is_cargo = originals[row["shift_id"]].get("tonnes") is not None
                 if is_cargo and (not clean["tonnes"] or any(clean[k] is not None for k in
                         ("trips", "duty_hours", "rate_with_vat", "duty_rate_with_vat")) or clean["hours"]):
@@ -591,6 +599,9 @@ def _write_sheet(ws, doc):
         else:
             included.add("rate_with_vat")
     layout = [column for column in _LAYOUT if column[0] in included]
+    if any(row.get("crew_rental") for row in rows):
+        layout = [(key, "Водитель / исполнитель по аренде", 32) if key == "employee_name"
+                  else (key, title, size) for key, title, size in layout]
     letters = {key: get_column_letter(i) for i, (key, _, _) in enumerate(layout, 1)}
     width = len(layout)
     first, last = _dates(doc["month"])
@@ -640,6 +651,8 @@ def _write_sheet(ws, doc):
                 cell.number_format = "dd.mm.yyyy"
             else:
                 value = row.get(key)
+                if key == "employee_name" and row.get("crew_rental"):
+                    value = f"{value}\n(аренда с экипажем)"
                 _literal(cell, value)
                 if isinstance(value, str):
                     lines = sum(max(1, math.ceil(len(part) / max(1, size - 2))) for part in value.split("\n"))

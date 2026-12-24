@@ -567,6 +567,8 @@ def render_work_shifts(state: PageState) -> None:
                     other_person = ui.checkbox("Для заказчика другой водитель", value=bool(row.get("assigned_employee"))).props("dense")
                     category = ui.select(CATEGORIES, label="Категория для заказчика", clearable=True).classes("w-full")
                     picker("assigned_employee", "Отражён для заказчика", "Добавить сотрудника для заказчика").props("stack-label")
+                    rental_note = ui.label().classes("text-sm break-words")
+                    rental_note.set_visibility(False)
                 with ui.column().classes("w-full min-w-0 gap-1") as vehicle_fields:
                     picker("equipment", "Фактическая техника / госномер", "Добавить технику").props("stack-label")
                     other_machine = ui.checkbox("Для заказчика другая техника", value=bool(row.get("assigned_equipment"))).props("dense")
@@ -798,7 +800,6 @@ def render_work_shifts(state: PageState) -> None:
                     driver, machine = inputs["employee"],inputs["equipment"]
                     who,which = driver.value,machine.value
                     manager = org.value in managed_orgs
-                    opts = {k:v for k,v in roster.items() if not category.value or category.value in permits.get(k,())}
                     vehicle = inputs["entry_type"].value=="vehicle"
                     eqs = {r["name"]:r for r in references if r["kind"]=="equipment" and r["organization_id"]==org.value
                            and r["equipment_category"] and r["licence_kind"] and r["licence_mark"]}
@@ -816,6 +817,14 @@ def render_work_shifts(state: PageState) -> None:
                     possible_eqs = sorted(k for k in eqs if manager or not who or allowed(who,k))
                     assigned = inputs["assigned_employee"]
                     assigned_machine = (inputs["assigned_equipment"].value or which) if vehicle else None
+                    crew = {item["employee"] for item in eqs.get(assigned_machine, {}).get("crew_rentals", ())
+                            if manager and assigned_machine == which and not item["archived"]
+                            and item["company"] == inputs["organization"].value
+                            and item["employee"] in people_options and item["employee"] not in roster}
+                    options = dict(roster)
+                    for person in sorted(crew, key=people_options.get):
+                        options[person] = people_options[person].removesuffix(" (без входа)") + " · аренда с экипажем"
+                    opts = {k:v for k,v in options.items() if not category.value or category.value in permits.get(k,())}
                     machines = (assigned_machine,) if assigned_machine else eqs
                     candidates = {k: v for k, v in opts.items()
                                   if not vehicle or any(allowed(k, name) for name in machines)}
@@ -823,15 +832,20 @@ def render_work_shifts(state: PageState) -> None:
                         assigned.set_options(candidates, value=assigned.value if assigned.value in candidates else None)
                     if machine.options!=possible_eqs or machine.value!=which:
                         machine.set_options(possible_eqs,value=which)
+                    rental_note.set_visibility(bool(other_person.value and assigned.value in crew))
+                    if other_person.value and assigned.value in crew:
+                        rental_note.set_text("Исполнитель по аренде для реестра. У фактического машиниста "
+                                             "не подтверждён допуск на дату смены."
+                                             if who and not allowed(who, which) else "Исполнитель по аренде для реестра.")
                     msg = ""
                     if all(roster_context()) and (vehicle or other_person.value or not manager):
-                        if not roster:
+                        if not options:
                             msg = "На дату смены в организации нет доступных сотрудников для назначения."
                         elif other_person.value and not candidates:
                             msg = "Нет подходящих сотрудников для назначения. Проверьте категорию и допуски."
                         elif vehicle and who and not other_person.value and who not in candidates:
                             msg = ("Для заказчика: нет периода работы в этой организации на дату смены."
-                                   if who not in roster else "Для заказчика: проверьте допуск к технике на дату смены.")
+                                   if who not in options else "Для заказчика: проверьте допуск к технике на дату смены.")
                         elif vehicle and who and not possible_eqs:
                             msg = "Нет подходящей техники. Проверьте допуски и требования в карточке техники."
                     if same_assignment() and not who and "employee" in retained:
@@ -885,12 +899,15 @@ def render_work_shifts(state: PageState) -> None:
                 pairing = True
                 try:
                     driver.set_options(people, value=current if current in people else None)
-                    substitute.set_options(roster, value=assigned if assigned in roster else None)
+                    # The machine-specific roster, including rental contracts, is applied by pair() below.
+                    substitute.set_options({}, value=None)
                     driver.set_enabled(manager)
                     substitute.set_enabled(manager and ready)
                 finally:
                     pairing = False
                 pair()
+                if assigned in substitute.options:
+                    substitute.set_value(assigned)
                 if initial and not new:
                     # Preserve existing records for unrelated edits, never as selectable options.
                     for key in ("employee", "assigned_employee"):
@@ -904,7 +921,7 @@ def render_work_shifts(state: PageState) -> None:
 
             for key in ("employee", "assigned_employee"):
                 inputs[key].on_value_change(lambda k=key: None if pairing else retained.pop(k, None))
-            inputs["assigned_employee"].on_value_change(driver_labels)
+            inputs["assigned_employee"].on_value_change(pair)
             def change_driver_role():
                 show_replacements()
                 pair()

@@ -740,6 +740,39 @@ def test_actual_and_customer_rosters_are_independent_and_rechecked(company_journ
     assert j.get(dispatch, updated["id"])["status"] == "draft"
 
 
+def test_rental_scope_revision_and_revocation(company_journal, payload):
+    j, tokens = company_journal
+    t = tokens["mixed"]
+    j.save_reference(t, "organization", "База", organization_id="north")
+    issuer = next(r["id"] for r in j.references(t) if r["name"] == "База")
+    machine = dict(organization_id="north", equipment_category="truck", licence_kind="road", licence_mark="C")
+    def bind(token, pairs, **extra):
+        j.save_reference(token, "equipment", "Truck A", **machine, crew_rentals=pairs, **extra)
+    with pytest.raises(PermissionError):
+        bind(tokens["northie"], [(issuer, "northie")])
+    with pytest.raises(ValueError, match="недоступен"):
+        bind(t, [(issuer, "southie")])
+    with pytest.raises(ValueError, match="арендатора"):
+        bind(t, [(9999, "northie")])
+    j.set_categories(t, "north", "northie", ["truck"], licences={
+        "road": dict(marks=["C"], since="2020-01-01", until="2030-01-01")})
+    bind(t, [(issuer, "northie")])
+    ref = next(r for r in j.references(t) if r["kind"] == "equipment")
+    assert ref["crew_rentals"][0]["employee"] == "northie"
+    actual = j.save_employee(t, organization_id="north", create=True, offline=True, display_name="Машинист")
+    values = dict(payload, organization_id="north", organization="База", employee=actual, assigned_employee="northie")
+    with pytest.raises(ValueError, match="не оформлен"):
+        j.save(tokens["northie"], dict(values, employee="northie", assigned_employee=""))
+    row = j.save(t, values)
+    bind(t, [], record_id=ref["id"], revision=ref["revision"])
+    with pytest.raises(ValueError, match="Справочник изменён"):
+        bind(t, [(issuer, "northie")], record_id=ref["id"], revision=ref["revision"])
+    with pytest.raises(ValueError, match="аренды"):
+        j.transition(t, row["id"], row["revision"], "approved")
+    with pytest.raises(ValueError, match="не оформлен"):
+        j.save(t, values, shift_id=row["id"], revision=row["revision"])
+
+
 def test_copy_is_a_guarded_new_draft_and_never_mutates_source(company_journal, payload):
     j, tokens = company_journal
     dispatch, org = tokens["mixed"], "north"

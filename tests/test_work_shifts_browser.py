@@ -739,6 +739,64 @@ def test_copy_shift_prefills_number_and_date_and_keeps_original(office, pages):
         assert new[key] == original[key]
 
 
+def test_rental_editor_and_reopening_the_shift_with_an_empty_roster(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    org = "rental"
+    root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
+    assert auth.create_employee_organization(admin_username=root, organization_id=org, name="Аренда")["ok"]
+    assert auth.admin_create_user(username="rent-dispatch", password=password, roles=["dispatcher"],
+                                  organization_id=org, must_change_password=False)
+    t = auth.create_session(username="rent-dispatch")
+    j = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    j.save_reference(t, "organization", "Арендатор", organization_id=org)
+    j.save_reference(t, "equipment", "Бульдозер 25", organization_id=org,
+                     equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    person = j.save_employee(t, organization_id=org, offline=True, create=True, display_name="Исполнитель аренды",
+                             categories=["dozer"], licences={"tractor": dict(marks=["E"], since="2001-01-01", until="2090-01-01")})
+    actual = j.save_employee(t, organization_id=org, offline=True, create=True, display_name="Работник")
+    sign_in(page, url, "rent-dispatch", password)
+    page.get_by_role("button", name="Справочники", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    desk.get_by_label("Название или номер").fill("Бульдозер 25")
+    desk.get_by_text("Бульдозер 25", exact=True).dblclick()
+    card = page.get_by_role("dialog").last
+    card.get_by_role("button", name="Аренда с экипажем").click()
+    card.get_by_label("Организация в путевом листе", exact=True).click()
+    page.get_by_role("option", name="Арендатор", exact=True).click()
+    card.get_by_label("Исполнитель по аренде", exact=True).click()
+    page.get_by_role("option", name="Исполнитель аренды (без входа)").click()
+    card.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(desk.get_by_label("Название или номер")).to_be_visible()
+    expect(page.get_by_role("dialog")).to_have_count(1)
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Новая смена", exact=True).click()
+    form = page.get_by_role("dialog").first
+    for key, name in (("Фактическая техника / госномер", "Бульдозер 25"),
+                      ("Фактически отработал", "Работник (без входа)")):
+        form.get_by_label(key, exact=True).click()
+        page.get_by_role("option", name=name, exact=True).click()
+    form.get_by_text("Для заказчика другой водитель", exact=True).click()
+    assigned = form.get_by_label("Отражён для заказчика", exact=True)
+    assigned.fill("Испол")
+    page.get_by_role("option", name="Исполнитель аренды · аренда с экипажем").click()
+    expect(form.get_by_text("не подтверждён допуск", exact=False)).to_be_visible()
+    form.get_by_role("button", name="Отмена", exact=True).click()
+    row = j.save(t, dict(organization_id=org, organization="Арендатор", work_date=date.today().isoformat(),
+                         shift_number=1, workplace="Разрез", equipment="Бульдозер 25", employee=actual,
+                         assigned_employee=person, hours=11))
+    page.reload()
+    page.get_by_role("row").filter(has_text="Бульдозер 25").get_by_role("checkbox").click()
+    page.get_by_role("button", name="Изменить смену", exact=True).click()
+    expect(assigned).to_have_value("Исполнитель аренды · аренда с экипажем")
+    form.get_by_role("button", name="Сохранить", exact=True).click()
+    form.wait_for(state="hidden")
+    saved = j.get(t, row["id"])
+    assert saved["employee"] == actual and saved["assigned_employee"] == person and saved["crew_rental_id"]
+
+
 def test_machine_filters_customer_driver_only_in_either_selection_order(office,pages):
     _,url,auth,password=office
     page,_=pages

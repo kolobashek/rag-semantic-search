@@ -65,6 +65,54 @@ def test_actual_worker_has_no_permit_or_employer_but_gets_the_hours_and_pay(payr
     assert line["employee_name"] == row["assigned_employee_name"] != row["employee_name"]
 
 
+def test_crew_rental_is_machine_specific_keeps_customer_label_and_pays_actual_worker(payroll):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from rag_catalog.core.waybill_registers import WaybillRegisters
+
+    j, service, tokens = payroll
+    dispatch, boss = tokens["dispatch"], tokens["cloud"]
+    org = "default"
+    for name in ("Org", "Other"):
+        j.save_reference(dispatch, "organization", name)
+    issuer = next(r["id"] for r in j.references(dispatch) if r["name"] == "Org")
+    machine = dict(equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    contractor = j.save_employee(dispatch, create=True, offline=True, display_name="Исполнитель аренды",
+        categories=["dozer"], licences={"tractor": dict(marks=["E"], since="2025-01-01", until="2026-10-07")})
+    actual = j.save_employee(dispatch, create=True, offline=True, display_name="Фактический работник")
+    j.save_reference(dispatch, "equipment", "Truck", **machine, crew_rentals=[(issuer, contractor)])
+    j.save_reference(dispatch, "equipment", "Other truck", **machine)
+    assert not any("crew_rentals" in r for r in j.references(tokens["driver"]))
+    scope = dict(organization_id=org, organization="Org", work_date="2026-10-07")
+    assert not j.shift_people(dispatch, **scope)[1]
+    review = j.assignment_review(dispatch, **scope, query="аренды", equipment="Truck")["people"][0]
+    assert not review["reasons"] and "Аренда" in review["notes"][0]
+    service.set_pay_method(boss, org, "2026-10", actual, "hour", "270")
+    values = dict(data(), employee=actual, assigned_employee=contractor, partner="Заказчик", hours=11)
+    for change in (dict(equipment="Other truck"), dict(organization="Other"),
+                   dict(equipment="Other truck", assigned_equipment="Truck"),
+                   dict(assigned_equipment="Other truck"), dict(assigned_employee="")):
+        with pytest.raises(ValueError, match="не оформлен"):
+            j.save(dispatch, dict(values, **change, crew_rental_id=1))
+    with pytest.raises(ValueError, match="удостоверения"):
+        j.save(dispatch, dict(values, work_date="2026-10-08"))
+    row = j.save(dispatch, values, require_equipment_category=True)
+    assert row["crew_rental_id"] and row["employee"] == actual
+    store = WaybillRegisters(j)
+    args = dispatch, org, "2026-10", "Заказчик"
+    assert store.review(*args)[0]["crew_rental"]
+    j.transition(dispatch, row["id"], row["revision"], "approved")
+    people = service.sheet(boss, org, "2026-10")["people"]
+    assert people[actual]["estimate"] == 11 * 27000 and contractor not in people
+    source = store.open(*args)["rows"]
+    assert source[0]["employee_name"] == "Исполнитель аренды"
+    store.save(*args, 0, source)
+    sheet = load_workbook(BytesIO(store.xlsx(*args))).active
+    cells = {c.value for r in sheet for c in r}
+    assert "Исполнитель аренды\n(аренда с экипажем)" in cells
+    assert "Фактический работник" not in cells
+
+
 def test_employee_pay_modes_by_month_repair_overrides_and_legacy_settings(payroll):
     j, service, tokens = payroll
     boss, dispatch = tokens["cloud"], tokens["dispatch"]
