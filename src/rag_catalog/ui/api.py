@@ -448,7 +448,7 @@ def _store_ui_event(action: str, screen: str, details: dict) -> Dict[str, Any]:
     except Exception:
         username = ""
     try:
-        TelemetryDB(str(_telemetry_db_path(cfg))).log_app_event(
+        cached_database(TelemetryDB, str(_telemetry_db_path(cfg))).log_app_event(
             username=username,
             screen=screen,
             feature="browser",
@@ -504,7 +504,7 @@ async def api_client_logs(request: Request, authorization: AuthHeader = "") -> D
 
     def store_events():
         return ingest_client_events(
-            TelemetryDB(str(_telemetry_db_path(cfg))),
+            cached_database(TelemetryDB, str(_telemetry_db_path(cfg))),
             username=str(user.get("username") or ""),
             client=str(payload.get("client") or ""),
             device_id=str(payload.get("device_id") or ""),

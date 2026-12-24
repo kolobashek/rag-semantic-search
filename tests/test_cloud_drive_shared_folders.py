@@ -18,6 +18,32 @@ from rag_catalog.core.cloud_drive.service import CloudDriveService
 from rag_catalog.core.cloud_drive.storage import LocalStorageAdapter
 
 
+def test_share_schema_once_per_file_without_caching_mounts_or_connections(tmp_path, monkeypatch):
+    from rag_catalog.core.cloud_drive.shared_folders import SharedFolders
+
+    registry = SimpleNamespace(db_path=str(tmp_path / "drive.db"))
+    calls = []
+    initialize = SharedFolders._initialize_schema
+
+    def counted(path):
+        calls.append(path)
+        initialize(path)
+
+    monkeypatch.setattr(SharedFolders, "_initialize_schema", staticmethod(counted))
+
+    def mount(name):
+        return SharedFolders(registry, [{"path": name, "source_path": str(tmp_path / name)}])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        shares = list(pool.map(mount, ["Scans", "Other", "New", "Files"]))
+    assert len(calls) == 1
+    assert [s.shares[0].path for s in shares] == ["Scans", "Other", "New", "Files"]
+    Path(shares[0].db_path).rename(tmp_path / "old.db")
+    with mount("Replaced").connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
+    assert len(calls) == 2
+
+
 @pytest.fixture
 def shared(tmp_path):
     root = tmp_path / 'smb'

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
+from ..sqlite_runtime import ClosingConnection, cached_database
 from .storage import compute_file_checksum
 
 _LOCKS: dict[str, FileLock] = {}
@@ -119,7 +120,12 @@ class SharedFolders:
             self.lock = _LOCKS.setdefault(self.db_path, FileLock(self.db_path + '.lock', timeout=5))
             writers = self.db_path + '.publish.lock'
             self.publish_lock = _LOCKS.setdefault(writers, FileLock(writers, timeout=5))
-        with self.connect() as conn:
+        # Service instances are request-scoped; the schema belongs to the database file.
+        cached_database(self._initialize_schema, self.db_path)
+
+    @staticmethod
+    def _initialize_schema(db_path: str) -> None:
+        with sqlite3.connect(db_path, timeout=30, factory=ClosingConnection) as conn:
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS operations (
                     id TEXT PRIMARY KEY, mount TEXT NOT NULL, action TEXT NOT NULL,
