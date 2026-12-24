@@ -82,7 +82,18 @@ class ClientDiagnosticsDB:
             row = self.read_recovery(client_id)
         return row['request_id'] if row and not row['switched_at'] and row['requested_at'] >= time.time() - 86400 else ''
 
-    def heartbeat(self, client_id: str, *, app_version: str, phase: str, state: str, last_error: str) -> None:
+    @staticmethod
+    def _pending_request_id(db, client_id: str) -> str:
+        row = db.execute('''SELECT request_id FROM client_diagnostics WHERE client_id=?
+                            AND MAX(requested_at, uploaded_at)>=?''',
+                         (client_id, time.time() - RETENTION_SECONDS)).fetchone()
+        return row[0] if row else ''
+
+    def pending_request_id(self, client_id: str) -> str:
+        with self._connect() as db:
+            return self._pending_request_id(db, client_id)
+
+    def heartbeat(self, client_id: str, *, app_version: str, phase: str, state: str, last_error: str) -> str:
         with self._write() as db:
             db.execute('''INSERT INTO client_health VALUES (?,?,?,?,?,?)
                           ON CONFLICT(client_id) DO UPDATE SET
@@ -90,6 +101,7 @@ class ClientDiagnosticsDB:
                           phase=excluded.phase, state=excluded.state, last_error=excluded.last_error''',
                        (client_id, time.time(), app_version[:40], phase[:40], state[:40],
                         clean_log(last_error)[:1000]))
+            return self._pending_request_id(db, client_id)
 
     def read_health(self, client_id: str) -> dict:
         with self._connect() as db:

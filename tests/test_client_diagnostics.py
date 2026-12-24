@@ -13,6 +13,17 @@ from rag_catalog.core.user_auth_db import UserAuthDB
 from rag_catalog.ui import api
 
 
+def test_heartbeat_returns_pending_request_without_loading_log(tmp_path, monkeypatch):
+    store = ClientDiagnosticsDB.from_config({"cloud_drive_db_path": str(tmp_path / "cloud.db")})
+    fields = dict(app_version="1", phase="running", state="UpToDate", last_error="")
+    assert store.heartbeat("client", **fields) == ""
+    token = store.request("client", "admin")["request_id"]
+    monkeypatch.setattr(store, "read", lambda *a: pytest.fail("unexpected full log fetch"))
+    assert store.pending_request_id("client") == store.heartbeat("client", **fields) == token
+    store.submit("client", "done", request_id=token)
+    assert store.pending_request_id("client") == store.heartbeat("client", **fields) == ""
+
+
 def test_snapshot_bound_redacted_and_overwritten(tmp_path):
     db = ClientDiagnosticsDB(str(tmp_path / 'logs.db'))
     db.submit('pc', 'Bearer secret-123 password=secret-456 code ABCD-1234 https://s/?X-Amz-Signature=secret-789')

@@ -21,6 +21,26 @@ def _write_local_storage_file(root: Path, storage_key: str, text: str = "payload
     target.write_text(text, encoding="utf-8")
 
 
+def test_configured_storage_reuses_pool_only_for_same_explicit_credentials(monkeypatch):
+    from rag_catalog.core.cloud_drive import storage
+
+    monkeypatch.setattr(storage, "S3StorageAdapter", lambda **kwargs: object())
+    monkeypatch.delenv("RAG_CLOUD_DRIVE_S3_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("RAG_CLOUD_DRIVE_S3_SECRET_KEY", raising=False)
+    cfg = dict(cloud_drive_storage="s3", cloud_drive_bucket="example",
+               cloud_drive_s3_endpoint="http://example.invalid", cloud_drive_s3_access_key="test-key",
+               cloud_drive_s3_secret_key="test-secret")
+    try:
+        adapter = storage.resolve_storage_adapter(cfg)
+        assert adapter is storage.resolve_storage_adapter(cfg.copy())
+        for field in ("cloud_drive_bucket", "cloud_drive_s3_secret_key", "cloud_drive_s3_endpoint"):
+            assert adapter is not storage.resolve_storage_adapter({**cfg, field: "another"})
+        cfg.update(cloud_drive_s3_secret_key="", cloud_drive_s3_access_key="")
+        assert storage.resolve_storage_adapter(cfg) is not storage.resolve_storage_adapter(cfg)
+    finally:
+        storage._configured_s3.cache_clear()
+
+
 def test_local_storage_adapter_put_and_delete(tmp_path: Path) -> None:
     source = tmp_path / 'source.txt'
     source.write_text('payload', encoding='utf-8')

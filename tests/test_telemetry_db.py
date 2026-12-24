@@ -6,6 +6,24 @@ from concurrent.futures import ThreadPoolExecutor
 from rag_catalog.core.telemetry_db import TelemetryDB
 
 
+def test_shift_read_timings_share_poll_queue_but_mutations_and_errors_do_not(tmp_path, monkeypatch):
+    from rag_catalog.core import telemetry_db
+
+    db = TelemetryDB(str(tmp_path / "telemetry.db"))
+    pending = []
+    monkeypatch.setattr(telemetry_db._poll_writer, "submit", pending.append)
+    db.queue_sync_poll(username="User", action="changes", details={})
+    for action, ok in [("list", True), ("save", True), ("list", False)]:
+        db.log_app_event(username="Test", screen="shifts", feature="shifts",
+                         action=action, ok=ok, details={"duration_ms": 42})
+    assert len(pending) == 1
+    assert [(e["action"], bool(e["ok"])) for e in db.list_app_events()] == [("list", False), ("save", True)]
+    pending[0]()
+    event = db.list_app_events(feature="shifts", ok=True, action="list")[0]
+    assert (event["screen"], event["username"], event["details"]) == ("shifts", "test", {"duration_ms": 42})
+    assert db.list_app_events(feature="cloud_drive")[0]["screen"] == "api"
+
+
 def test_ocr_result_records_engine_fallback_and_duration(tmp_path) -> None:
     db = TelemetryDB(str(tmp_path / "telemetry.db"))
 

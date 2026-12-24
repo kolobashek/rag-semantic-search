@@ -186,6 +186,7 @@ def _require_cloud_drive_api_user(
     authorization: str = "",
     write: bool = False,
     admin_only: bool = False,
+    ensure_home: bool = True,
 ) -> Dict[str, Any]:
     header = str(authorization or "").strip()
     token = ""
@@ -211,7 +212,7 @@ def _require_cloud_drive_api_user(
     if admin_only and str(user.get("role") or "") != "admin":
         raise HTTPException(status_code=403, detail="Недостаточно прав.")
     try:
-        if bool(cfg.get("cloud_drive_enabled")) and str(cfg.get("cloud_drive_db_path") or "").strip():
+        if ensure_home and cfg.get("cloud_drive_enabled") and str(cfg.get("cloud_drive_db_path") or "").strip():
             CloudDriveService.from_config(cfg).ensure_user_home_folder(username=str(user.get("username") or ""))
     except Exception:
         pass
@@ -517,12 +518,14 @@ async def api_client_logs(request: Request, authorization: AuthHeader = "") -> D
 
 
 def _diagnostics_access(cfg, authorization: str, client_id: str, *, admin: bool):
-    user = _require_cloud_drive_api_user(cfg, authorization=authorization, admin_only=admin)
+    user = _require_cloud_drive_api_user(cfg, authorization=authorization, admin_only=admin, ensure_home=False)
     service = CloudDriveService.from_config(cfg)
-    if service.registry.get_sync_client(client_id) is None:
-        raise HTTPException(404, 'Client not found')
+    if not client_id or client_id != client_id.strip():
+        raise HTTPException(400, 'Invalid client id')
     if not admin:
         _require_sync_client_access(service, user, client_id, admin_ok=False)
+    elif service.registry.get_sync_client(client_id) is None:
+        raise HTTPException(404, 'Client not found')
     return user
 
 
@@ -530,8 +533,7 @@ def _diagnostics_access(cfg, authorization: str, client_id: str, *, admin: bool)
 def api_client_diagnostics_pending(client_id: str, authorization: AuthHeader = ''):
     cfg = load_config()
     _diagnostics_access(cfg, authorization, client_id, admin=False)
-    row = ClientDiagnosticsDB.from_config(cfg).read(client_id)
-    return {'request_id': row['request_id']}
+    return {'request_id': ClientDiagnosticsDB.from_config(cfg).pending_request_id(client_id)}
 
 
 @app.post('/api/cloud-drive/sync/diagnostics/heartbeat')
@@ -559,8 +561,8 @@ async def api_client_diagnostics_heartbeat(request: Request, client_id: str, aut
         raise HTTPException(400, 'Invalid root key')
     def record_heartbeat():
         store = ClientDiagnosticsDB.from_config(cfg)
-        store.heartbeat(client_id, **{k: payload[k] for k in fields})
-        return {'request_id': store.read(client_id)['request_id'],
+        request_id = store.heartbeat(client_id, **{k: payload[k] for k in fields})
+        return {'request_id': request_id,
                 'recovery_request_id': store.poll_recovery(client_id, root_key)}
 
     return await run_in_threadpool(record_heartbeat)
@@ -1947,7 +1949,7 @@ async def api_scan_wakeup(request: Request, since: int = 0, authorization: AuthH
 
     def identity():
         cfg = load_config()
-        return cfg, _require_cloud_drive_api_user(cfg, authorization=authorization)
+        return cfg, _require_cloud_drive_api_user(cfg, authorization=authorization, ensure_home=False)
 
     def visible(paths):
         cfg, user = identity()  # Recheck revocation at delivery, not just at subscription.
@@ -2194,7 +2196,7 @@ def api_cloud_drive_sync_heartbeat(
     authorization: AuthHeader = "",
 ) -> Dict[str, Any]:
     cfg = load_config()
-    user = _require_cloud_drive_api_user(cfg, authorization=authorization)
+    user = _require_cloud_drive_api_user(cfg, authorization=authorization, ensure_home=False)
     service = CloudDriveService.from_config(cfg)
     _require_sync_client_access(service, user, client_id)
     ok = service.registry.update_sync_client_status(client_id, status)

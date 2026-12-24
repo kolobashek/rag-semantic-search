@@ -829,11 +829,14 @@ class TelemetryDB:
         """Only successful read polls may use this bounded, best-effort buffer."""
         if action not in {"changes", "sync_heartbeat"}:
             raise ValueError("Not a sync poll")
-        row = (_utc_now(), username.strip().lower(), action,
+        self._queue_read_event(username, 'api', 'cloud_drive', action, details)
+
+    def _queue_read_event(self, username, screen, feature, action, details):
+        row = (_utc_now(), username.strip().lower(), screen, feature, action,
                json.dumps(details, ensure_ascii=False, sort_keys=True))
         with self._poll_lock:
             if len(self._pending_polls) >= _MAX_PENDING_POLLS:
-                logger.warning("Sync poll telemetry full; skipped one successful poll")
+                logger.warning("Read telemetry full; skipped one successful read")
                 return
             self._pending_polls.append(row)
             if not self._poll_draining:
@@ -851,9 +854,9 @@ class TelemetryDB:
                 with self._lock, self._connect() as conn:
                     conn.executemany(
                         """INSERT INTO app_events (ts,username,screen,feature,action,ok,details_json)
-                           VALUES (?,?,'api','cloud_drive',?,1,?)""", rows)
+                           VALUES (?,?,?,?,?,1,?)""", rows)
             except Exception as exc:
-                logger.warning("Sync poll telemetry unavailable: count=%d error=%s", len(rows), type(exc).__name__)
+                logger.warning("Read telemetry unavailable: count=%d error=%s", len(rows), type(exc).__name__)
 
     def log_app_event(
         self,
@@ -865,6 +868,13 @@ class TelemetryDB:
         ok: bool = True,
         details: Optional[Dict[str, Any]] = None,
     ) -> None:
+        # These timing events originate on the NiceGUI event loop. Never defer mutations or failures.
+        if ok and feature == "shifts" and action in {
+            "list", "get", "users", "organizations", "references", "history", "conflict_preview",
+            "shift_people", "qualifications", "time_types",
+        } and set(details or {}) == {"duration_ms"}:
+            self._queue_read_event(username or "", screen or "", feature, action, details)
+            return
         with self._lock:
             with self._connect() as conn:
                 conn.execute(

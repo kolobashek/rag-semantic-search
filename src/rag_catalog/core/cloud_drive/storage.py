@@ -5,6 +5,7 @@ import mimetypes
 import os
 import shutil
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -261,6 +262,12 @@ def resolve_s3_credential(config: dict, key: str, env_name: str) -> str:
     return normalize_s3_credential(str(config.get(key) or ''))
 
 
+@lru_cache(maxsize=4)
+def _configured_s3(bucket: str, endpoint: str, region: str, access: str, secret: str) -> S3StorageAdapter:
+    return S3StorageAdapter(bucket=bucket, endpoint_url=endpoint, region=region,
+                            access_key=access, secret_key=secret)
+
+
 def resolve_storage_adapter(config: dict) -> StorageAdapter:
     kind = str(config.get('cloud_drive_storage') or 'local').strip().lower()
     if kind == 'local':
@@ -272,17 +279,15 @@ def resolve_storage_adapter(config: dict) -> StorageAdapter:
         bucket = str(config.get('cloud_drive_bucket') or '').strip()
         if not bucket:
             raise RuntimeError('Не задан cloud_drive_bucket для S3 storage.')
-        return S3StorageAdapter(
-            bucket=bucket,
-            endpoint_url=str(config.get('cloud_drive_s3_endpoint') or '').strip(),
-            region=str(config.get('cloud_drive_s3_region') or '').strip(),
-            access_key=resolve_s3_credential(
-                config, 'cloud_drive_s3_access_key', 'RAG_CLOUD_DRIVE_S3_ACCESS_KEY'
-            ),
-            secret_key=resolve_s3_credential(
-                config, 'cloud_drive_s3_secret_key', 'RAG_CLOUD_DRIVE_S3_SECRET_KEY'
-            ),
-        )
+        endpoint = str(config.get('cloud_drive_s3_endpoint') or '').strip()
+        region = str(config.get('cloud_drive_s3_region') or '').strip()
+        access = resolve_s3_credential(config, 'cloud_drive_s3_access_key', 'RAG_CLOUD_DRIVE_S3_ACCESS_KEY')
+        secret = resolve_s3_credential(config, 'cloud_drive_s3_secret_key', 'RAG_CLOUD_DRIVE_S3_SECRET_KEY')
+        # Reuse the connection pools only for fully specified, process-local service credentials.
+        if endpoint and access and secret:
+            return _configured_s3(bucket, endpoint, region, access, secret)
+        return S3StorageAdapter(bucket=bucket, endpoint_url=endpoint, region=region,
+                                access_key=access, secret_key=secret)
     raise RuntimeError(f'Неизвестный cloud_drive_storage: {kind}')
 
 
