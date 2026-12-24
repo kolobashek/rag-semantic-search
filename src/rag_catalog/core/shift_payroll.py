@@ -395,7 +395,7 @@ class MonthlyPayroll:
             for r in conn.execute(
                 """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,
                           entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count,time_lines,cargo_lines FROM shifts
-                WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ?
+                WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ? AND employee NOT LIKE 'unresolved:%'
                 ORDER BY work_date,shift_number,id""",
                 (org, str(first), str(first.replace(day=days_count))),
             ):

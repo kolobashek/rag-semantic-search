@@ -63,8 +63,31 @@ def migrate(conn):
 
 
 def register_key(shift):
-    return json.dumps([shift[k] for k in ("organization", "partner", "work_date", "shift_number",
-        "equipment", "workplace", "waybill_number", "work_minutes", "cargo_lines")], ensure_ascii=False)
+    key = [shift[k] for k in ("organization", "partner", "work_date", "shift_number",
+        "equipment", "workplace", "waybill_number", "work_minutes", "cargo_lines")]
+    if "workplace_parts" in shift.keys() and shift["workplace_parts"] != "[]":
+        key.append(json.loads(shift["workplace_parts"]))
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _row_id(row):
+    return row["shift_id"], row.get("part", 0)
+
+
+def _site_rows(conn, org, shift, row, original):
+    parts = json.loads(shift["workplace_parts"])
+    if not parts or not row["hours"]:
+        yield row
+        return
+    for index, part in enumerate(parts, 1):
+        item = dict(row, part=index, workplace=part["workplace"], hours=part["minutes"] / 60)
+        if index > 1:
+            item.pop("other_time", None)
+            item.update(duty_hours=None, duty_rate_with_vat=None, trips=None, fuel_used=None, fuel_filled=None, work="")
+            if not original or not original["rate_kopecks"]:
+                rates = shift_time.rates(conn, org, "bill", shift["work_date"], shift["equipment"], part["workplace"])
+                item["rate_with_vat"] = shift_time.hour_price(rates["work"]) / 100 if "work" in rates else None
+        yield item
 
 
 def _dates(month):
@@ -123,7 +146,7 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
     for shift in conn.execute(f"""SELECT id, organization, work_date, waybill_number, equipment, registration_number,
             assigned_equipment, assigned_registration_number, crew_rental_id,
             workplace, COALESCE(NULLIF(assigned_employee_name,''), employee_name) AS employee_name,
-            shift_number, work_minutes, repair_minutes, time_lines, work_lines, trip_count,
+            shift_number, work_minutes, workplace_parts, repair_minutes, time_lines, work_lines, trip_count,
             cargo_lines, partner
             FROM shifts WHERE {_ELIGIBLE} AND partner<>'' AND (? IS NULL OR partner=?)
             ORDER BY equipment, registration_number, work_date, shift_number, id""",
@@ -185,9 +208,10 @@ def _source_rows(conn, org, month, *, partner=None, snapshots=()):
                     row[key] = _number(key, details[key])
                 except ValueError:
                     pass  # Free-text fields on a printed form may contain units or explanatory notes.
-        projection = json.dumps([shift["organization"], row], ensure_ascii=False, sort_keys=True)
-        row["origin_revision"] = hashlib.sha256(projection.encode()).hexdigest()
-        yield shift["partner"], shift["organization"], row
+        for item in _site_rows(conn, org, shift, row, original):
+            projection = json.dumps([shift["organization"], item], ensure_ascii=False, sort_keys=True)
+            item["origin_revision"] = hashlib.sha256(projection.encode()).hexdigest()
+            yield shift["partner"], shift["organization"], item
 
 
 def _source(conn, org, month, partner):
@@ -319,9 +343,9 @@ class WaybillRegisters:
         issuer, source = _source(conn, doc["organization_id"], doc["month"], doc["partner"])
         if not source or issuer.casefold() != doc["organization"].casefold():
             raise ValueError("Нет подтверждённых смен этого исполнителя. Проверьте смены реестра.")
-        previous = {r["shift_id"]: r for r in doc["rows"]}
+        previous = {_row_id(r): r for r in doc["rows"]}
         # Preserve manual edits on rows whose underlying customer data did not change.
-        return [previous[r["shift_id"]] if previous.get(r["shift_id"], {}).get("origin_revision") == r["origin_revision"]
+        return [previous[_row_id(r)] if previous.get(_row_id(r), {}).get("origin_revision") == r["origin_revision"]
                 else r for r in source]
 
     def reconcile(self, token, org, month, partner, revision):
@@ -351,7 +375,7 @@ class WaybillRegisters:
                     raise ValueError(f"Нельзя отметить сдачу: не подтверждена {_shift_link(pending)}. "
                                      "Проверьте смену и сверьте реестр повторно.")
                 current = self._reconciled(conn, doc)
-                if {r["shift_id"]: r for r in current} != {r["shift_id"]: r for r in doc["rows"]}:
+                if {_row_id(r): r for r in current} != {_row_id(r): r for r in doc["rows"]}:
                     raise ValueError("Путевые или состав смен изменились. Сверьте реестр со сменами перед сдачей.")
                 reason = ""
             elif action == "correction" and doc["delivery"] == "sent":
@@ -366,7 +390,7 @@ class WaybillRegisters:
                  reason.strip(), json.dumps(doc["rows"], ensure_ascii=False) if action == "sent" else "[]")).lastrowid
             if action == "sent":
                 conn.executemany("INSERT INTO shift_register_locks(shift_id,event_id) VALUES(?,?)",
-                                 [(r["shift_id"], event) for r in doc["rows"]])
+                                 [(sid, event) for sid in sorted({r["shift_id"] for r in doc["rows"]})])
             else:
                 conn.execute("""DELETE FROM shift_register_locks WHERE event_id IN
                     (SELECT id FROM shift_register_events WHERE organization_id=? AND month=? AND partner=?)""",
@@ -402,28 +426,33 @@ class WaybillRegisters:
                 raise ValueError(LOCKED)
             if not isinstance(rows, list) or any(not isinstance(r, dict) or type(r.get("shift_id")) is not int for r in rows):
                 raise ValueError("Некорректные строки реестра.")
-            if sorted(r["shift_id"] for r in rows) != sorted(r["shift_id"] for r in doc["rows"]):
+            originals = {_row_id(r): r for r in doc["rows"]}
+            if (any(type(r.get("part", 0)) is not int for r in rows)
+                    or sorted(map(_row_id, rows)) != sorted(originals)):
                 raise ValueError("Состав смен изменился. Откройте реестр заново.")
-            sources = {r["shift_id"]: r.get("origin_revision") for r in doc["rows"]}
-            if not revision and any(row.get("origin_revision") != sources[row["shift_id"]] for row in rows):
+            if not revision and any(row.get("origin_revision") != originals[_row_id(row)].get("origin_revision") for row in rows):
                 raise ValueError("Исходные путевые изменились. Откройте реестр заново.")
-            originals = {r["shift_id"]: r for r in doc["rows"]}
             cleaned = []
             for row in rows:
-                clean = dict(_clean(row, month), origin_revision=sources[row["shift_id"]])
-                if originals[row["shift_id"]].get("crew_rental"):
-                    if clean["employee_name"] != originals[row["shift_id"]]["employee_name"]:
+                original = originals[_row_id(row)]
+                clean = dict(_clean(row, month), origin_revision=original.get("origin_revision"))
+                if original.get("part"):
+                    clean["part"] = original["part"]
+                    if any(clean[k] != original[k] for k in ("hours", "workplace", "work_date", "shift_number", "waybill_number")):
+                        raise ValueError("Измените распределение часов и реквизиты путевого в карточке смены")
+                if original.get("crew_rental"):
+                    if clean["employee_name"] != original["employee_name"]:
                         raise ValueError("Исполнителя по аренде изменяйте в смене, затем сверьте реестр.")
                     clean["crew_rental"] = True
-                is_cargo = originals[row["shift_id"]].get("tonnes") is not None
+                is_cargo = original.get("tonnes") is not None
                 if is_cargo and (not clean["tonnes"] or any(clean[k] is not None for k in
                         ("trips", "duty_hours", "rate_with_vat", "duty_rate_with_vat")) or clean["hours"]):
                     raise ValueError("Для перевозки укажите тонны и тариф за тонну, без часов и рейсов")
                 if not is_cargo and (clean["tonnes"] is not None or clean["tonne_rate"] is not None):
                     raise ValueError("Для расчёта по тоннам добавьте накладные в смену")
-                if originals[row["shift_id"]].get("source_precision"):
+                if original.get("source_precision"):
                     clean["source_precision"] = True
-                extra = originals[row["shift_id"]].get("other_time")
+                extra = original.get("other_time")
                 if extra:
                     clean["other_time"] = extra
                 cleaned.append(clean)

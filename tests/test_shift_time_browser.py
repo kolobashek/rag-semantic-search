@@ -45,6 +45,13 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
     expect(row).to_contain_text("6.00")
     page.keyboard.press("Escape")
     page.get_by_role("button", name="Новая смена", exact=True).click()
+    form.get_by_label("Работа без ремонта и дежурства, ч", exact=True).fill("11")
+    form.get_by_role("button", name="Распределить по объектам").click()
+    expect(form.get_by_label("Дополнительный объект", exact=True)).to_be_visible()
+    form.get_by_label("Часы", exact=True).fill("6")
+    expect(form.get_by_text("Выберите дополнительный объект")).to_be_visible()
+    form.locator("button").filter(has_text="close").last.click()
+    expect(form.get_by_label("Дополнительный объект", exact=True)).to_have_count(0)
     form.get_by_label("Ожидание, ч", exact=True).fill("1")
     form.get_by_label("Техдежурство (ОФР), ч", exact=True).fill("2")
     form.get_by_label("Ремонт, ч", exact=True).fill("3")
@@ -52,3 +59,41 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
     expect(form.get_by_text("Ремонт: 3:00 · табель, зарплата")).to_be_visible()
     expect(form.get_by_text("Техдежурство (ОФР): 2:00 · табель, зарплата, заказчик")).to_be_visible()
     assert any(v["label"] == "Ожидание" and v["bill"] for v in journal.time_types(token, "north").values())
+
+
+def test_dispatcher_saves_site_split(office, pages):
+    import json
+    from datetime import date
+    from playwright.sync_api import expect
+    from test_employee_access_browser import ADMIN
+
+    _, url, auth, password = office
+    page, _ = pages
+    token = auth.create_session(username=ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for site in ("База", "ЦТК"):
+        journal.save_reference(token, "workplace", site, organization_id="north")
+    journal.save_reference(token, "equipment", "Машина", organization_id="north",
+                           equipment_category="truck", licence_kind="road", licence_mark="C")
+    assert auth.admin_create_user(username="split-driver", display_name="Водитель", password=password,
+                                  roles=["driver"], organization_id="north", must_change_password=False)
+    journal.set_categories(token, "north", "split-driver", ["truck"],
+                           licences={"road": dict(marks=["C"], since="2020-01-01", until="2090-01-01")})
+    sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Новая смена", exact=True).click()
+    form = page.get_by_role("dialog")
+    for field, name in (("Фактически отработал", "Водитель"), ("Фактическая техника / госномер", "Машина"),
+                        ("Объект", "База")):
+        form.get_by_label(field, exact=True).click()
+        page.get_by_role("option", name=name, exact=True).click()
+    form.get_by_label("Работа без ремонта и дежурства, ч", exact=True).fill("11")
+    form.get_by_role("button", name="Распределить по объектам").click()
+    form.get_by_label("Дополнительный объект", exact=True).click()
+    page.get_by_role("option", name="ЦТК", exact=True).click()
+    form.get_by_label("Часы", exact=True).fill("6")
+    expect(form.get_by_text("База: 5 ч 00 мин")).to_be_visible()
+    form.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(form).to_be_hidden()
+    today = date.today().isoformat()
+    row, = journal.list(token, date_from=today, date_to=today)["rows"]
+    assert json.loads(row["workplace_parts"]) == [dict(workplace="База", minutes=300), dict(workplace="ЦТК", minutes=360)]

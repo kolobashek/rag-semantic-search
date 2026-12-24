@@ -15,6 +15,93 @@ ORG = "default"
 MONTH = "2026-10"
 
 
+def test_site_split_single_timesheet_register_lock_and_reconciliation(payroll):
+    j, service, tokens = payroll
+    boss, dispatch = tokens["cloud"], tokens["dispatch"]
+    registers = WaybillRegisters(j)
+    args = dispatch, ORG, MONTH, "Partner"
+    j.save_reference(dispatch, "workplace", "Site B", organization_id=ORG)
+    for target, site, price in (("pay", "", 300), ("bill", "", 400), ("bill", "Site B", 500)):
+        service.save_time_rate(boss, ORG, code="work", target=target, unit="hour", price=price,
+                               workplace=site, since="2026-10-01")
+    parts = [dict(workplace="Site", minutes=300), dict(workplace="Site B", minutes=360)]
+    payload = dict(data(), employee="driver", partner="Partner", hours=11, workplace_parts=parts,
+                   waybill_number="687", trip_count=3, breaks=1)
+    row = j.save(dispatch, payload)
+    sid = row["id"]
+    j.transition(dispatch, sid, 1, "approved")
+    assert j.month_sheet(dispatch, MONTH)["driver"]["approved"] == 660
+    assert service.sheet(boss, ORG, MONTH)["people"]["driver"]["estimate"] == 660 * 500
+    filters = dict(date_from="2026-10-01", date_to="2026-10-31", breakdown=True)
+    result = j.list(dispatch, **filters)
+    assert result["count"] == 1 and result["work_minutes"] == 660
+    full = j.list(dispatch, **filters, work_hours="full")
+    assert sum(g["work_minutes"] for g in full["groups"]) == 660
+    assert [(g["workplace"], g["work_minutes"], g["break_minutes"]) for g in result["groups"]] == [
+        ("Site", 300, 60), ("Site B", 360, 0)]
+    site = j.list(dispatch, **filters, workplace="Site B", sort_by=("hours",), has_conflict=False)
+    assert site["work_minutes"] == 360 and site["break_minutes"] == 0 and site["rows"][0]["trips"] == 0
+    assert j.get(dispatch, sid)["work_minutes"] == 660
+    rows = registers.open(*args)["rows"]
+    assert [(r["workplace"], r["hours"], r["rate_with_vat"], r["trips"]) for r in rows] == [
+        ("Site", 5, 400, 3), ("Site B", 6, 500, None)]
+    with pytest.raises(ValueError):
+        registers.save(*args, 0, [rows[0], rows[0]])
+    with pytest.raises(ValueError):
+        registers.save(*args, 0, [dict(rows[0], hours=11), rows[1]])
+    rows[1]["rate_with_vat"] = 510
+    registers.save(*args, 0, rows)
+    assert len(registers.refresh(*args, 1)["rows"]) == 2
+    updated = registers.reconcile(*args, 1)
+    assert [r["rate_with_vat"] for r in updated["rows"]] == [400, 510]
+    registers.change_delivery(*args, 2, "sent")
+    with j._connection() as c:
+        assert c.execute("SELECT COUNT(*) FROM shift_register_locks WHERE shift_id=?", (sid,)).fetchone()[0] == 1
+    with pytest.raises(ValueError, match="сдан"):
+        j.transition(dispatch, sid, 2, "draft", "Проверка")
+    sheet = load_workbook(BytesIO(registers.xlsx(*args))).active
+    assert [c.value for row in sheet for c in row if c.value in ("Site", "Site B")] == ["Site", "Site B"]
+
+
+def test_site_split_integrity_and_disjoint_time(payroll):
+    j, _, tokens = payroll
+    dispatch = tokens["dispatch"]
+    j.save_reference(dispatch, "workplace", "Site B", organization_id=ORG)
+    parts = [dict(workplace="Site", minutes=180), dict(workplace="Site B", minutes=300)]
+    payload = dict(data(), employee="driver", partner="Partner", workplace_parts=parts,
+                   repair_hours=2, extra_minutes={"duty": 45})
+    for change in (dict(minutes=300.5), dict(minutes=0), dict(minutes=299),
+                   dict(workplace="Site"), dict(workplace="Missing")):
+        with pytest.raises(ValueError):
+            j.save(dispatch, dict(payload, workplace_parts=[parts[0], dict(parts[1], **change)]))
+    with pytest.raises(PermissionError):
+        j.save(tokens["driver"], payload)
+    row = j.save(dispatch, payload)
+    with pytest.raises(ValueError):
+        j.batch_edit(dispatch, [(row["id"], 1)], {"workplace": "Site B"})
+    j.transition(dispatch, row["id"], 1, "approved")
+    rows = WaybillRegisters(j).open(dispatch, ORG, MONTH, "Partner")["rows"]
+    assert [(r["hours"], r["duty_hours"]) for r in rows] == [(3, .75), (5, None)]
+    assert "repair" not in str(rows)
+
+
+def test_unresolved_import_must_be_assigned_before_payroll(payroll):
+    j, service, tokens = payroll
+    dispatch = tokens["dispatch"]
+    row = j.save(dispatch, data(employee="driver"))
+    sid = row["id"]
+    with j._connection() as c:
+        c.execute("UPDATE shifts SET employee='unresolved:1', employee_name='Уточнить' WHERE id=?", (sid,))
+    assert not j.month_sheet(dispatch, MONTH)
+    assert not service.sheet(tokens["cloud"], ORG, MONTH)["people"]
+    for status in ("submitted", "approved"):
+        with pytest.raises(ValueError, match="фактический исполнитель"):
+            j.transition(dispatch, sid, 1, status)
+    j.save(dispatch, data(employee="driver"), shift_id=sid, revision=1)
+    j.transition(dispatch, sid, 2, "approved")
+    assert j.month_sheet(dispatch, MONTH)["driver"]["approved"] == 480
+
+
 def test_time_routing_minute_rates_and_customer_book(payroll):
     j, service, tokens = payroll
     boss, dispatch = tokens["cloud"], tokens["dispatch"]

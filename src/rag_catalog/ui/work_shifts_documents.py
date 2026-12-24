@@ -861,8 +861,12 @@ def _rental_labels(table):
         </q-td>""")
 
 
+def _table_rows(rows):
+    return [dict(r, line_key=f'{r["shift_id"]}:{r.get("part", 0)}') for r in rows]
+
+
 def _register_table(rows, columns, on_select=None):
-    table = ui.table(columns=columns, rows=rows, row_key="shift_id", selection="single" if on_select else None,
+    table = ui.table(columns=columns, rows=_table_rows(rows), row_key="line_key", selection="single" if on_select else None,
                      pagination=15, on_select=on_select).classes("w-full").props("flat bordered wrap-cells")
     if any(r.get("crew_rental") for r in rows):
         _rental_labels(table)
@@ -952,14 +956,15 @@ def _register_editor(store, call, args, document, report, refresh_options):
     def edit_row():
         if not table.selected or busy or locked:
             return
-        selected = next(r for r in rows if r["shift_id"] == table.selected[0]["shift_id"])
+        pick = table.selected[0]
+        selected = next(r for r in rows if r["shift_id"] == pick["shift_id"] and r.get("part") == pick.get("part"))
 
         def apply_changes():
             for key, field in inputs.items():
                 previous = selected.get(key)
                 if field.value != ("" if previous is None else str(previous)):
                     selected[key] = field.value
-            table.rows = rows
+            table.rows = _table_rows(rows)
             table.selected = []
             table.update()
             change.disable()
@@ -976,6 +981,9 @@ def _register_editor(store, call, args, document, report, refresh_options):
                     elif key in {"tonnes", "tonne_rate"}:
                         continue
                     value = selected.get(key)
+                    if selected.get("part") and key in {"hours", "workplace", "work_date", "shift_number", "waybill_number"}:
+                        ui.label(f"{label}: {value}").classes("break-words")
+                        continue
                     if key == "employee_name" and selected.get("crew_rental"):
                         ui.label(f"Исполнитель по аренде: {value}").classes("break-words")
                         continue
@@ -1009,7 +1017,7 @@ def _register_editor(store, call, args, document, report, refresh_options):
                 document = await call(store.refresh, *args, document["revision"])
             if rows != document["rows"]:
                 rows[:] = [dict(r) for r in document["rows"]]
-                table.rows = rows
+                table.rows = _table_rows(rows)
                 table.selected = []
                 table.update()
                 change.disable()

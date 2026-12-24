@@ -163,7 +163,9 @@ def _document_state(conn, shift, template_id):
     if record is None and _retired(conn, shift["organization_id"], template_id):
         raise ValueError("Макет обновлён. Откройте список бланков заново.")
     manual = json.loads(record["fields"]) if record else {}
+    from .shift_workplaces import label
     snapshot = {key: shift.get(key, "") for key in WAYBILL_SHIFT_FIELDS}
+    snapshot["workplace"] = label(shift)
     snapshot["equipment"], _ = equipment_parts(shift["equipment"], shift["registration_number"])
     defaults = _suggestions(shift)
     snapshot.update(hours=f"{shift['work_minutes'] / 60:.4f}".rstrip("0").rstrip("."),

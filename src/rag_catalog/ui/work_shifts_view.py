@@ -16,6 +16,7 @@ from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_s
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
 from rag_catalog.core.shift_trash import RETENTION_DAYS
+from rag_catalog.core.shift_workplaces import label as workplace_label
 from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_issue
 
 from .shift_batch_dialog import show_batch_edit
@@ -118,6 +119,89 @@ def _cargo_editor(notes, trips):
     def read():
         return [dict(number=num.value, kg=kg.value, unloaded_kg=unloaded.value) for num, kg, unloaded in fields]
     return panel, read
+
+
+def _site_editor(row, org, references, primary, clock):
+    """Keep the original site as the remainder; only enter time spent elsewhere."""
+    saved = json.loads(row.get("workplace_parts", "[]"))
+    fields = []
+
+    def available():
+        return sorted({r["name"] for r in references
+                       if r["organization_id"] == org.value and r["kind"] == "workplace"})
+
+    def minutes(h, m):
+        value = m.value or 0
+        if not 0 <= value <= 59 or int(value) != value:
+            raise ValueError("Минуты по объекту: целое число от 0 до 59")
+        return _minutes(h.value or 0) + int(value)
+
+    def read():
+        if not fields:
+            return []
+        extra = []
+        for site, h, m in fields:
+            if not site.value:
+                raise ValueError("Выберите дополнительный объект")
+            value = minutes(h, m)
+            if not value:
+                raise ValueError("Укажите время на дополнительном объекте")
+            extra.append(dict(workplace=site.value, minutes=value))
+        rest = minutes(*clock) - sum(p["minutes"] for p in extra)
+        if rest <= 0:
+            raise ValueError("На основном объекте должна остаться хотя бы одна минута работы")
+        return [dict(workplace=primary.value, minutes=rest), *extra]
+
+    def update():
+        balance.set_visibility(bool(fields))
+        try:
+            parts = read()
+            if parts:
+                value = parts[0]["minutes"]
+                balance.set_text(f'{primary.value or "Основной объект"}: {value // 60} ч {value % 60:02} мин')
+        except ValueError as exc:
+            balance.set_text(str(exc))
+
+    def add(part=None):
+        def remove():
+            fields.remove((site, h, m))
+            line.delete()
+            update()
+
+        name = part["workplace"] if part else None
+        value = part["minutes"] if part else 0
+        choices = available()
+        if name and name not in choices:
+            choices.append(name)
+        with lines, ui.element("div").classes("grid w-full grid-cols-[1fr_1fr_auto] sm:grid-cols-[minmax(0,1fr)_5rem_5rem_auto] gap-2 items-center") as line:
+            site = ui.select(choices, label="Дополнительный объект", value=name, with_input=True).classes(
+                "col-span-full sm:col-span-1 w-full min-w-0")
+            h = ui.number("Часы", value=value // 60, min=0, max=24, step=.25).classes("w-full min-w-0")
+            m = ui.number("Мин", value=value % 60, min=0, max=59, step=1).classes("w-full min-w-0")
+            ui.button(icon="close", on_click=remove).props("flat dense round").tooltip("Убрать объект")
+            fields.append((site, h, m))
+            for field in (site, h, m):
+                field.on_value_change(update)
+        update()
+
+    def refresh():
+        for site, _, _ in fields:
+            choices = available()
+            if site.value and site.value not in choices:
+                choices.append(site.value)
+            site.set_options(choices, value=site.value)
+        update()
+
+    with ui.column().classes("col-span-full w-full gap-1") as panel:
+        balance = ui.label().classes("font-medium text-sm break-words")
+        lines = ui.column().classes("w-full gap-1")
+        ui.button("Распределить по объектам", icon="add_location_alt", on_click=lambda: add()).props("flat dense no-caps")
+        for part in saved[1:]:
+            add(part)
+        for field in (primary, *clock):
+            field.on_value_change(update)
+        update()
+    return panel, read, refresh
 
 
 def render_work_shifts(state: PageState) -> None:
@@ -626,6 +710,7 @@ def render_work_shifts(state: PageState) -> None:
                 repair_row = duration("repair", "Ремонт", row.get("repair_minutes", 0))
                 inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
                                                  min=0, max=9999999, step=1)
+                site_panel, read_sites, refresh_sites = _site_editor(row, org, references, inputs["workplace"], clock["work"])
                 cargo = json.loads(row.get("cargo_lines", "[]"))
                 cargo_panel, read_cargo = _cargo_editor(cargo, inputs["trip_count"])
                 extra_fields = ui.element("div").classes("col-span-full grid grid-cols-1 sm:grid-cols-2 w-full gap-3")
@@ -694,7 +779,7 @@ def render_work_shifts(state: PageState) -> None:
                         for key, previous in retained.items():
                             if not values[key]:
                                 values[key] = previous
-                    if not values["employee"]:
+                    if not values["employee"] or values["employee"].startswith("unresolved:"):
                         raise ValueError("Выберите фактического исполнителя")
                     if other_person.value and not values["assigned_employee"]:
                         raise ValueError("Выберите второго сотрудника или снимите флажок замены")
@@ -702,6 +787,7 @@ def render_work_shifts(state: PageState) -> None:
                         raise ValueError("Выберите технику для заказчика или снимите флажок замены")
                     if org.value in managed_orgs:
                         values["cargo"] = read_cargo()
+                        values["workplace_parts"] = read_sites() if values["entry_type"] == "vehicle" else []
                     times = read_time()
                     values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
                                   extra_minutes={k: v for k, v in times.items() if v})
@@ -768,6 +854,8 @@ def render_work_shifts(state: PageState) -> None:
                 repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
                 cargo_panel.set_visibility(vehicle and org.value in managed_orgs)
+                site_panel.set_visibility(vehicle and manager)
+                refresh_sites()
                 if not vehicle:
                     other_machine.set_value(False)
                     for field in clock["repair"]:
@@ -849,7 +937,10 @@ def render_work_shifts(state: PageState) -> None:
                         elif vehicle and who and not possible_eqs:
                             msg = "Нет подходящей техники. Проверьте допуски и требования в карточке техники."
                     if same_assignment() and not who and "employee" in retained:
-                        msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте карточку сотрудника."
+                        if retained["employee"].startswith("unresolved:"):
+                            msg = f"{row['employee_name']}. Проверьте комментарий и выберите фактического исполнителя."
+                        else:
+                            msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте карточку сотрудника."
                     if same_assignment() and not assigned.value and "assigned_employee" in retained:
                         msg += f" {assigned.label}: {row['assigned_employee_name']}. Проверьте допуск."
                     no_match.set_text(msg)
@@ -998,6 +1089,8 @@ def render_work_shifts(state: PageState) -> None:
                     ui.label(f"№{row['id']} · {row['work_date']} · {row['employee_name']} · {row['equipment']} · "
                              f"путевой лист {row['waybill_number'] or '—'} · "
                              f"{row['workplace']} · {row['hours']} ч").classes("break-words")
+                    if "full_work_minutes" in row and row["full_work_minutes"] != row["work_minutes"]:
+                        ui.label(f'Вся смена: {row["full_work_minutes"] / 60:g} ч по всем объектам').classes("font-medium")
                     if row.get("assigned_employee_name") and row["entry_type"] == "vehicle":
                         ui.label(f"Фактически отработал: {row['employee_name']} · "
                                  f"Отражён для заказчика: {row['assigned_employee_name']}").classes("text-sm break-words")
@@ -1123,6 +1216,7 @@ def render_work_shifts(state: PageState) -> None:
             return
         try:
             item = await call(journal.get, row["id"])
+            item["workplace"] = workplace_label(item)
             ui.download(printable_shift(item,STATUS_LABELS[item["status"]]), f'shift-{item["id"]}.html', media_type="text/html")
         except Exception as exc:
             error(exc)
@@ -1175,7 +1269,7 @@ def render_work_shifts(state: PageState) -> None:
                         if row.get(key):
                             with ui.column().classes("min-w-0 gap-0"):
                                 ui.label(label).classes("rag-meta")
-                                ui.label(str(row[key])).classes("break-words w-full")
+                                ui.label(workplace_label(row) if key == "workplace" else str(row[key])).classes("break-words w-full")
                 ui.separator()
                 ui.label(" · ".join(f"{label} {row[key] // 60}:{row[key] % 60:02}" for label, key in
                                     (("Работа", "work_minutes"), ("Ремонт", "repair_minutes"), ("Перерывы", "break_minutes"))))

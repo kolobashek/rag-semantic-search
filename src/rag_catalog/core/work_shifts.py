@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from . import shift_operations as ops
 from . import shift_time
+from . import shift_workplaces
 from . import shift_payroll
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
@@ -27,7 +28,7 @@ _WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
 _TIME_RANGES = {"hours", "repair", "extra_time", "breaks"}
 _RANGE_FIELDS = _TIME_RANGES | {"trips", "tonnes", "unloaded_tonnes"}
 AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
-                "work_minutes", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
+                "work_minutes", "workplace_parts", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 _SORT_SQL = {
     "work_date": "work_date", "shift_number": "shift_number",
@@ -70,11 +71,11 @@ def _journal_ranges(ranges):
             yield f"{_SORT_SQL[key]} <= ?", (high,)
 
 
-def _journal_conflicts(conn, where, params, scope, scope_params):
+def _journal_conflicts(conn, where, params, scope, scope_params, source="shifts"):
     # Filters restrict the candidate rows only. Neighbours are limited by access rights.
     matches = [dict(r) for r in conn.execute(
         f"""SELECT id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
-        equipment,assigned_equipment,registration_number,assigned_registration_number FROM shifts WHERE {where}""",
+        equipment,assigned_equipment,registration_number,assigned_registration_number FROM {source} WHERE {where}""",
         params)]
     ops.conflicts(conn, matches, scope, scope_params)
     warnings = {r["id"]: r["conflict"] for r in matches}
@@ -103,7 +104,7 @@ def _journal_text(left, right):
     return (a > b) - (a < b)
 
 
-def _journal_selection(conn, conditions, params, filters, breakdown):
+def _journal_selection(conn, conditions, params, filters, breakdown, source, sites):
     """Each selector offers all matching values before pagination, ignoring only itself."""
     def matching(exclude=None):
         active = {k: v for k, v in filters.items() if k != exclude and v is not None}
@@ -115,12 +116,12 @@ def _journal_selection(conn, conditions, params, filters, breakdown):
         for field in ("workplace", "organization", "partner"):
             where, values = matching(field)
             options[field + "s"] = [row[0] for row in conn.execute(
-                f"SELECT DISTINCT {field} FROM shifts WHERE {where} ORDER BY {field} COLLATE journal_text, {field}",
+                f"SELECT DISTINCT {field} FROM {sites if field == 'workplace' else source} WHERE {where} ORDER BY {field} COLLATE journal_text, {field}",
                 values)]
         where, values = matching("equipment")
         equipment = {}
         for name, plate in conn.execute(f"""
-                SELECT DISTINCT equipment, registration_number FROM shifts WHERE {where}
+                SELECT DISTINCT equipment, registration_number FROM {source} WHERE {where}
                 ORDER BY equipment COLLATE journal_text, equipment, registration_number""", values):
             label = equipment.setdefault(name, name)
             if plate and plate.casefold() not in label.casefold():
@@ -141,6 +142,10 @@ def _journal_row(row):
     if "work_minutes" in result:
         result.setdefault("repair_minutes", 0)
         parts = shift_time.lines(result)
+        if "full_work_minutes" in result:
+            for part in parts:
+                if part["code"] == "work":
+                    part["minutes"] = result["work_minutes"]
         result["time_lines"] = json.dumps(parts, ensure_ascii=False)
         result["extra_time"] = "; ".join(f"{p['label']}: {p['minutes'] // 60}:{p['minutes'] % 60:02}"
                                           for p in parts if p["code"] not in ops.HOURLY)
@@ -381,6 +386,7 @@ class WorkShiftJournal:
             if "crew_rental_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
                 conn.execute("ALTER TABLE shifts ADD COLUMN crew_rental_id INTEGER REFERENCES shift_crew_rentals(id)")
             ops.migrate(conn)
+            shift_workplaces.migrate(conn)
             shift_time.migrate(conn)
             shift_payroll.migrate(conn)
             migrate_waybill_documents(conn)
@@ -595,6 +601,8 @@ class WorkShiftJournal:
 
     def _employee_name(self, conn, user, org, employee, *, previous=""):
         manager = _manager(user, org)
+        if employee.startswith("unresolved:"):
+            raise ValueError("Уточните фактического исполнителя в комментариях и выберите сотрудника")
         if employee.startswith("staff:"):
             person = conn.execute("SELECT name,archived FROM shift_staff WHERE id=? AND organization_id=?",
                                   (employee, org)).fetchone()
@@ -984,6 +992,9 @@ class WorkShiftJournal:
                 if cargo and json.loads(values["work_lines"]):
                     raise ValueError("Для перевозки по ТН используется тариф за рейс, без дублирующих работ")
                 values["cargo_lines"] = json.dumps(cargo, ensure_ascii=False) if "cargo" in data else old.get("cargo_lines", "[]")
+                values["workplace_parts"] = shift_workplaces.prepare(
+                    conn, values, old, data.get("workplace_parts", json.loads(old.get("workplace_parts", "[]"))),
+                    manager=manager)
                 if manager:
                     self._save_references(conn, values, old)
                 if shift_id is not None:
@@ -1020,6 +1031,8 @@ class WorkShiftJournal:
                         raise PermissionError("Этот переход статуса недоступен")
                     if message := self.register_lock(conn, row, approving=status == "approved"):
                         raise ValueError(message)
+                    if status != "draft" and row["employee"].startswith("unresolved:"):
+                        raise ValueError("Не определён фактический исполнитель. Проверьте комментарий и выберите сотрудника.")
                     if status == "approved":
                         self._validate_assignment(conn, user, row, strict=False, approving=True)
                     has_cargo = row["trip_count"] > 0 and bool(json.loads(row["cargo_lines"]))
@@ -1072,6 +1085,8 @@ class WorkShiftJournal:
                     continue
                 values = {**old, **patch, "updated_at": datetime.now(timezone.utc).isoformat()}
                 try:
+                    if values["workplace"] != old["workplace"] and old["workplace_parts"] != "[]":
+                        raise ValueError("Измените распределение часов по объектам в карточке смены")
                     if values["employee"] != old["employee"]:
                         values["employee_name"] = self._employee_name(
                             conn, user, old["organization_id"], values["employee"])
@@ -1560,30 +1575,38 @@ class WorkShiftJournal:
                 conn.create_function("journal_casefold", 1, str.casefold, deterministic=True)
                 conditions.append("instr(journal_casefold(waybill_number), ?) > 0")
                 params.append(waybill_query.casefold())
+            sites = shift_workplaces.by_site(conn) if breakdown or workplace is not None else "shifts"
+            source = sites if workplace is not None else "shifts"
             warnings = None
             if has_conflict is not None:
-                warnings = _journal_conflicts(conn, " AND ".join(conditions), params, scope, scope_params)
+                warnings = _journal_conflicts(conn, " AND ".join(conditions), params, scope, scope_params, source)
                 conditions.append("journal_conflict(id) <> ''" if has_conflict else "journal_conflict(id) = ''")
-            where, params, options = _journal_selection(conn, conditions, params, filters, breakdown)
+            where, params, options = _journal_selection(conn, conditions, params, filters, breakdown, source, sites)
             if sort_conflicts and warnings is None:
-                warnings = _journal_conflicts(conn, where, params, scope, scope_params)
+                warnings = _journal_conflicts(conn, where, params, scope, scope_params, source)
             summary = dict(conn.execute(
                 f"SELECT count(*) AS count, coalesce(sum(work_minutes),0) AS work_minutes, "
                 f"coalesce(sum(repair_minutes),0) AS repair_minutes, "
-                f"coalesce(sum(break_minutes),0) AS break_minutes FROM shifts WHERE {where}", params,
+                f"coalesce(sum(break_minutes),0) AS break_minutes FROM {source} WHERE {where}", params,
             ).fetchone())
             if breakdown:
                 summary.update(options)
+                # Apply whole-shift filters before splitting, unless a specific site is requested.
+                group_source = sites if workplace is not None else shift_workplaces.by_site(conn, where)
+                group_filter = where if workplace is not None else "1"
                 summary["groups"] = [dict(row) for row in conn.execute(
                     f"""SELECT workplace, employee, max(employee_name) AS employee_name, count(*) AS count,
                         sum(work_minutes) AS work_minutes, sum(repair_minutes) AS repair_minutes,
-                        sum(break_minutes) AS break_minutes FROM shifts WHERE {where}
+                        sum(break_minutes) AS break_minutes FROM {group_source} WHERE {group_filter}
                         GROUP BY workplace, employee
                         ORDER BY workplace COLLATE journal_text, employee_name COLLATE journal_text, employee""", params)]
             summary["rows"] = [_journal_row(row) for row in conn.execute(
-                f"SELECT * FROM shifts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+                f"SELECT * FROM {source} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )]
+            for row in summary["rows"]:
+                if row["workplace_parts"] != "[]" and workplace is None:
+                    row["workplace"] = shift_workplaces.label(row)
             if warnings is None:
                 ops.conflicts(conn, summary["rows"], scope, scope_params)
             else:
@@ -1611,6 +1634,7 @@ class WorkShiftJournal:
         with self._connection() as conn:
             rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes,repair_minutes,time_lines
                 FROM shifts WHERE deleted=0 AND work_date BETWEEN ? AND ? AND {scope}
+                AND employee NOT LIKE 'unresolved:%'
                 AND (NOT ? OR entry_type='attendance') ORDER BY work_date,employee_name,id""",
                 (str(first),str(end),*params,int(attendance_only)))
             people = {}
