@@ -527,6 +527,25 @@ internal static class SelfTest
             status.ClearFileError("read-failed.txt");
             status.SetInventory(10, DateTimeOffset.Now);
             Equal(ClientRunState.UpToDate, status.Current.State);
+            for (int attempt = 0; attempt < 15; attempt++)
+            {
+                status.BeginTransfer("scan.pdf");
+                status.EndTransfer("scan.pdf", new MissingCloudEntryException());
+            }
+            status.ReconcileMissingDownloads(_ => false);
+            status.SetInventory(10, DateTimeOffset.Now);
+            Equal(ClientRunState.Error, status.Current.State);
+            Equal(0, status.Current.ActiveTransfers);
+            status.RecordFileError("scan.pdf", new IOException("local changes"));
+            status.SetIntegrityError("scan.pdf", "mismatch");
+            status.ReconcileMissingDownloads(path => path == "scan.pdf");
+            status.SetInventory(10, DateTimeOffset.Now);
+            Equal("mismatch", status.Current.LastError);
+            status.SetIntegrityError("scan.pdf", null);
+            Equal("local changes", status.Current.LastError);
+            status.ClearFileError("scan.pdf");
+            status.SetInventory(10, DateTimeOffset.Now);
+            Equal(ClientRunState.UpToDate, status.Current.State);
             Equal(@"\\?\C:\Cloud\long.txt", CloudFilePinning.NativePath(@"C:\Cloud\long.txt"));
             Equal(@"\\?\UNC\server\share\long.txt", CloudFilePinning.NativePath(@"\\server\share\long.txt"));
             Equal(@"\\?\C:\Cloud\long.txt", CloudFilePinning.NativePath(@"\\?\C:\Cloud\long.txt"));

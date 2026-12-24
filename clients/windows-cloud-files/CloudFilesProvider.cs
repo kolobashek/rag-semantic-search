@@ -420,8 +420,9 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
                     await RecoverLocalChangesAsync(cancellationToken);
                 }
                 ReportIncompleteNamespace();
-                _status.SetInventory(GetObjectCount(), DateTimeOffset.Now);
             }
+            _status.ReconcileMissingDownloads(IsRetiredDownload);
+            _status.SetInventory(GetObjectCount(), DateTimeOffset.Now);
             await _api.HeartbeatAsync(_config.ClientId, cancellationToken);
         }
         finally
@@ -1955,6 +1956,18 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
         }
     }
 
+    private bool IsRetiredDownload(string path)
+    {
+        if (!_hasSnapshot || _visiblePaths.Contains(path) || HasRemoteNode(path)
+            || _state.ManagedPaths.Contains(path) || _pendingLocalChanges.ContainsKey(path)) return false;
+        // File.Exists also returns false on access denied. Only accept proven absence.
+        try { File.GetAttributes(CloudPath.LocalPath(_root, path)); }
+        catch (FileNotFoundException) { return true; }
+        catch (DirectoryNotFoundException) { return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return false;
+    }
+
     private bool TryRetireAbsentEntry(string cloudPath, string localPath)
     {
         lock (_nodesSync)
@@ -2159,7 +2172,7 @@ internal sealed partial class CloudFilesProvider : IAsyncDisposable
             if (node is null && !_hasSnapshot)
                 throw new IOException("Список файлов ещё не получен; повторите открытие.");
             if (node is null)
-                throw new FileNotFoundException("Cloud entry was removed or is no longer visible; local data is preserved.");
+                throw new MissingCloudEntryException();
         }
         if (node.IsFolder || node.SizeBytes != request.FileSize)
             throw new InvalidDataException("download_integrity: размер файла изменился, требуется обновить список.");

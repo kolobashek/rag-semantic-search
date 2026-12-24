@@ -13,7 +13,7 @@ from .client_logs import redact_secrets
 from .sqlite_runtime import cached_database
 
 MAX_LOG_BYTES = 256 * 1024
-CLOUD_FILES_VERSION = "0.6.25"
+CLOUD_FILES_VERSION = "0.6.26"
 RETENTION_SECONDS = 14 * 86400
 HEALTH_FRESH_SECONDS = 90
 PRUNE_INTERVAL_SECONDS = 3600

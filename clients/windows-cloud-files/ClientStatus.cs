@@ -20,10 +20,17 @@ internal sealed record ClientStatusSnapshot(
     DateTimeOffset? LastSync,
     string LastError);
 
+internal sealed class MissingCloudEntryException : FileNotFoundException
+{
+    public const string Description = "Объект удалён или больше не виден. Локальные данные сохранены.";
+    public MissingCloudEntryException() : base(Description) { }
+}
+
 internal sealed class ClientStatusModel
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, string> _fileErrors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _missingDownloads = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _integrityErrors = new(StringComparer.OrdinalIgnoreCase);
     private int _syncIssues;
     private string _syncIssueMessage = "";
@@ -74,7 +81,8 @@ internal sealed class ClientStatusModel
                 ? $"Загружается файлов: {current.ActiveTransfers}"
                 : "Синхронизировано",
             ObjectCount = objectCount,
-            LastSync = _syncIssues == 0 && _fileErrors.Count == 0 && _integrityErrors.Count == 0 ? lastSync : current.LastSync,
+            LastSync = _syncIssues == 0 && _fileErrors.Count == 0 && _integrityErrors.Count == 0
+                && _missingDownloads.Count == 0 ? lastSync : current.LastSync,
             LastError = "",
         });
     }
@@ -96,6 +104,23 @@ internal sealed class ClientStatusModel
             _fileErrors.Remove(cloudPath);
             return current;
         });
+    }
+
+    // A delayed Windows fetch can arrive after the entry has already been retired.
+    // Never clear a write conflict or an integrity error for the same path here.
+    public void ReconcileMissingDownloads(Func<string, bool> retired)
+    {
+        string[] paths;
+        lock (_sync)
+        {
+            if (_missingDownloads.Count == 0) return;
+            paths = _missingDownloads.ToArray();
+        }
+        foreach (string path in paths)
+        {
+            if (!retired(path)) continue;
+            lock (_sync) _missingDownloads.Remove(path);
+        }
     }
 
     public void SetIntegrityError(string path, string? error)
@@ -142,7 +167,8 @@ internal sealed class ClientStatusModel
             int active = Math.Max(0, current.ActiveTransfers - 1);
             if (error is not null)
             {
-                _fileErrors[cloudPath] = error.Message;
+                if (error is MissingCloudEntryException) _missingDownloads.Add(cloudPath);
+                else _fileErrors[cloudPath] = error.Message;
                 return current with
                 {
                     State = ClientRunState.Error,
@@ -154,6 +180,7 @@ internal sealed class ClientStatusModel
             }
 
             _fileErrors.Remove(cloudPath);
+            _missingDownloads.Remove(cloudPath);
 
             return current with
             {
@@ -172,14 +199,15 @@ internal sealed class ClientStatusModel
         lock (_sync)
         {
             _current = updater(_current);
-            if ((_syncIssues > 0 || _fileErrors.Count > 0 || _integrityErrors.Count > 0)
+            if ((_syncIssues > 0 || _fileErrors.Count > 0 || _integrityErrors.Count > 0 || _missingDownloads.Count > 0)
                 && _current.State is ClientRunState.UpToDate or ClientRunState.Syncing or ClientRunState.Error)
             {
                 _current = _current with
                 {
                     State = ClientRunState.Error,
                     Message = "Есть несинхронизированные файлы",
-                    LastError = _integrityErrors.Values.FirstOrDefault() ?? _fileErrors.Values.FirstOrDefault() ?? _syncIssueMessage,
+                    LastError = _integrityErrors.Values.FirstOrDefault() ?? _fileErrors.Values.FirstOrDefault()
+                        ?? (_syncIssues > 0 ? _syncIssueMessage : MissingCloudEntryException.Description),
                 };
             }
             snapshot = _current;
