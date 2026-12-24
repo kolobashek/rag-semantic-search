@@ -927,6 +927,85 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     expect(page.get_by_role("button", name="Сбросить сортировку", exact=True)).to_be_hidden()
 
 
+def test_drag_sort_levels_preview_cancel_direction_and_persistence(office, pages, tmp_path):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    user = "sort-dispatcher"
+    assert auth.admin_create_user(username=user, password=password, roles=["dispatcher"],
+                                  organization_id="north", must_change_password=False)
+    token = auth.create_session(username=user)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    for i, site in enumerate(("База", "ЦТК", "База")):
+        journal.save(token, dict(organization_id="north", organization=ORG, work_date=date.today().isoformat(),
+                     employee=user, shift_number=1, equipment=f"Машина {i}", workplace=site,
+                     hours=i + 1, waybill_number=f"SORT-{i}"))
+    sign_in(page, url, user, password)
+    rows = page.locator(".rag-shift-journal tbody tr").filter(has_text="SORT-")
+    chips = page.locator(".rag-sort-chip[data-sort-field]")
+    for label in ("Объект", "Дата", "Работа, ч"):
+        page.get_by_role("button", name="Сортировать: " + label, exact=True).click()
+        expect(page.get_by_role("button", name="Убрать сортировку: " + label, exact=True)).to_be_visible()
+    chips.last.locator("button").first.click()
+    expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 0, 1)])
+    def center(item):
+        box = item.bounding_box()
+        return (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+    def settled():
+        chips.evaluate_all("nodes => Promise.all(nodes.flatMap(n => n.getAnimations().map(a => a.finished)))")
+
+    def drag_to_first():
+        settled()
+        start, end = center(chips.last.locator("button").first), center(chips.first)
+        page.mouse.move(*start)
+        page.mouse.down()
+        page.mouse.move(*end, steps=12)
+        expect(page.locator(".rag-sort-chip.dragging")).to_contain_text("1. Работа, ч")
+        expect(page.locator(".rag-sort-ghost")).to_be_visible()
+        expect(chips.nth(1)).to_contain_text("3. Дата")
+        settled()
+        assert chips.last.bounding_box()["x"] < chips.first.bounding_box()["x"]
+        expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 0, 1)])
+
+    drag_to_first()
+    page.keyboard.press("Escape")
+    page.mouse.up()
+    expect(page.locator(".rag-sort-ghost")).to_have_count(0)
+    expect(chips).to_contain_text(["1. Объект", "2. Дата", "3. Работа, ч"])
+    drag_to_first()
+    page.mouse.move(1, 1)
+    page.mouse.up()
+    expect(page.locator(".rag-sort-ghost")).to_have_count(0)
+    expect(chips).to_contain_text(["1. Объект", "2. Дата", "3. Работа, ч"])
+    page.locator(".rag-sort-levels").screenshot(path=str(tmp_path / "sort.png"))
+    drag_to_first()
+    page.locator(".rag-sort-levels").screenshot(path=str(tmp_path / "preview.png"))
+    page.mouse.up()
+    expect(chips).to_contain_text(["1. Работа, ч", "2. Объект", "3. Дата"])
+    expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 1, 0)])
+    expect(page.get_by_role("button", name="Сортировать: Работа, ч", exact=True)).to_contain_text("1")
+    page.reload()
+    expect(chips).to_contain_text(["1. Работа, ч", "2. Объект", "3. Дата"])
+    expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 1, 0)])
+    page.set_viewport_size({"width": 390, "height": 844})
+    session = page.context.new_cdp_session(page)
+    session.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+    for kind, (x, y) in (("touchStart", center(chips.first)), ("touchMove", center(chips.last))):
+        session.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [dict(x=x, y=y)]})
+    expect(page.locator(".rag-sort-chip.dragging")).to_contain_text("3. Работа, ч")
+    session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    session.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+    session.detach()
+    expect(chips).to_contain_text(["1. Объект", "2. Дата", "3. Работа, ч"])
+    expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 0, 1)])
+    chips.first.locator("button").first.press("Alt+ArrowRight")
+    expect(chips).to_contain_text(["1. Дата", "2. Объект", "3. Работа, ч"])
+    chips.first.locator(".rag-sort-remove").click()
+    expect(chips).to_contain_text(["1. Объект", "2. Работа, ч"])
+
+
 def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
     from playwright.sync_api import expect
     from rag_catalog.ui.work_shifts_view import _JOURNAL_PERIODS, _journal_period

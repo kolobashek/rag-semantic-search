@@ -34,6 +34,107 @@
     // Loading rows or changing the filters above them can move the grid without a scroll.
     new ResizeObserver(syncShiftHeader).observe(document.body);
 
+    window.ragShiftSortDrag = (down, send) => {
+      const bar = down.currentTarget;
+      const chip = down.target.closest('[data-sort-field]');
+      if (!down.isPrimary || down.button !== 0 || !chip || down.target.closest('.rag-sort-remove')) return;
+      const rect = chip.getBoundingClientRect();
+      const control = new AbortController();
+      const options = {capture: true, signal: control.signal};
+      const levels = [...bar.querySelectorAll('[data-sort-field]')];
+      const from = levels.indexOf(chip);
+      const others = levels.filter(item => item !== chip);
+      const animations = new Map();
+      const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let ghost, position = from, destination = from;
+
+      // Measure layout rather than animated coordinates: a moving neighbour must not
+      // shift the insertion point back underneath a stationary pointer.
+      const insertion = e => {
+        const bounds = bar.getBoundingClientRect();
+        const x = e.clientX - bounds.left, y = e.clientY - bounds.top;
+        if (x < -6 || x > bounds.width + 6 || y < -6 || y > bounds.height + 6) return -1;
+        if (x >= chip.offsetLeft && x <= chip.offsetLeft + chip.offsetWidth &&
+            y >= chip.offsetTop && y <= chip.offsetTop + chip.offsetHeight) return position;
+        for (const [i, node] of others.entries()) {
+          if (y < node.offsetTop - 4) return i;
+          if (y > node.offsetTop + node.offsetHeight + 4) continue;
+          const threshold = node.offsetLeft + node.offsetWidth * (i < position ? .55 : .45);
+          if (x < threshold) return i;
+        }
+        return others.length;
+      };
+      const number = (node, rank) => {
+        const label = node.querySelector('.q-btn .block');
+        if (label) label.textContent = label.textContent.replace(/^\d+\./, rank + '.');
+      };
+      const preview = index => {
+        if (index === position) return;
+        const previous = others.map(node => node.getBoundingClientRect());
+        animations.forEach(animation => animation.cancel());
+        animations.clear();
+        position = index;
+        const order = others.slice();
+        order.splice(index, 0, chip);
+        order.forEach((node, i) => {
+          node.style.order = i + 1;
+          number(node, i + 1);
+        });
+        number(ghost, index + 1);
+        if (reducedMotion) return;
+        others.forEach((node, i) => {
+          const now = node.getBoundingClientRect();
+          const dx = previous[i].left - now.left, dy = previous[i].top - now.top;
+          if (dx || dy) animations.set(node, node.animate([
+            {transform: 'translate(' + dx + 'px,' + dy + 'px)'}, {transform: 'none'},
+          ], {duration: 160, easing: 'ease-out'}));
+        });
+      };
+      const finish = e => {
+        if (e.pointerId != null && e.pointerId !== down.pointerId) return;
+        control.abort();
+        if (!ghost) return;
+        // Commit the visible preview, without hit-testing a second time after the row reflows.
+        const next = e.type === 'pointerup' && chip.isConnected && destination >= 0 ? destination : from;
+        preview(next);
+        ghost.remove();
+        chip.classList.remove('dragging', 'outside');
+        if (next !== from) send([chip.dataset.sortField, levels[next].dataset.sortField]);
+        else levels.forEach(node => node.style.removeProperty('order'));
+      };
+      const move = e => {
+        if (e.pointerId !== down.pointerId) return;
+        const dx = e.clientX - down.clientX, dy = e.clientY - down.clientY;
+        if (!ghost) {
+          if (Math.hypot(dx, dy) < 6) return;
+          if (!chip.isConnected) return finish(e);
+          // Capture on the wrapper, not the direction button, so dropping cannot also toggle it.
+          chip.setPointerCapture(e.pointerId);
+          ghost = chip.cloneNode(true);
+          ghost.removeAttribute('id');
+          ghost.removeAttribute('data-sort-field');
+          ghost.querySelectorAll('[id]').forEach(node => node.removeAttribute('id'));
+          ghost.inert = true;
+          ghost.classList.add('rag-sort-ghost');
+          ghost.style.width = rect.width + 'px';
+          document.body.append(ghost);
+          chip.classList.add('dragging');
+        }
+        const left = Math.max(0, Math.min(rect.left + dx, innerWidth - rect.width));
+        const top = e.clientY > rect.height + 30 ? e.clientY - rect.height - 20 : e.clientY + 20;
+        ghost.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+        destination = insertion(e);
+        chip.classList.toggle('outside', destination < 0);
+        preview(destination < 0 ? from : destination);
+      };
+      document.addEventListener('pointermove', move, options);
+      document.addEventListener('pointerup', finish, options);
+      document.addEventListener('pointercancel', finish, options);
+      window.addEventListener('resize', finish, {signal: control.signal});
+      document.addEventListener('keydown', e => { if (e.key === 'Escape') finish(e); }, options);
+      window.addEventListener('blur', finish, {signal: control.signal});
+    };
+
     window.ragHideBusy = (screen) => {
       if (screen && pending && pending.screen !== screen) return;
       clearTimeout(busyTimer);

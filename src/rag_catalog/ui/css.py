@@ -3130,6 +3130,28 @@ def _install_css(initial_theme: str = "light") -> None:
           background: var(--rag-hover); color: var(--rag-accent); opacity: 1;
         }
         .rag-shift-heading .filtered { box-shadow: inset 0 -2px var(--rag-accent); }
+        .rag-sort-levels { position: relative; }
+        .rag-sort-levels > .rag-sort-reset { order: 99; }
+        .rag-sort-chip {
+          max-width: 100%; flex-wrap: nowrap; border: 1px solid var(--rag-border-strong);
+          border-radius: 6px; background: var(--rag-surface-strong); font-variant-numeric: tabular-nums;
+        }
+        .rag-sort-chip[data-sort-field] {
+          touch-action: none; user-select: none; cursor: grab; padding-inline-start: 4px;
+        }
+        .rag-sort-chip[data-sort-field] .q-btn:not(.rag-sort-remove) { cursor: grab; }
+        .rag-sort-chip.dragging {
+          border: 1px dashed var(--rag-accent); outline: 2px solid var(--rag-accent);
+          background: var(--rag-hover); cursor: grabbing;
+        }
+        .rag-sort-chip.dragging .rag-sort-remove { visibility: hidden; }
+        .rag-sort-chip.dragging.outside { opacity: .45; outline: none; }
+        .rag-sort-chip.rag-sort-ghost {
+          position: fixed; top: 0; left: 0; z-index: 5900; padding-inline-start: 4px;
+          pointer-events: none; border-color: var(--rag-accent);
+          box-shadow: 0 3px 12px rgba(0,0,0,.2); opacity: .95;
+        }
+        .rag-sort-ghost * { pointer-events: none !important; }
         .q-menu.rag-column-filter {
           width: min(348px, calc(100vw - 20px)); max-height: 85dvh;
           background: var(--rag-surface-strong); color: var(--rag-text);

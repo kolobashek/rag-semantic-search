@@ -351,21 +351,47 @@ def render_work_shifts(state: PageState) -> None:
         sort_controls.refresh()
         await refresh(True)
 
+    async def move_sort(event):
+        pair = event.args
+        if not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]:
+            return
+        keys = [field.removeprefix("-") for field in sort_by]
+        if any(key not in keys for key in pair):
+            return
+        a, b = map(keys.index, pair)
+        sort_by.insert(b, sort_by.pop(a))
+        sort_controls.refresh()
+        await refresh(True)
+
     @ui.refreshable
     def sort_controls():
         if not sort_by:
             return
-        with ui.row().classes("w-full items-center gap-1"):
+        movable = len(sort_by) > 1
+        with ui.row().classes("rag-sort-levels w-full items-center gap-2").props("data-rag-local") as bar:
+            if movable:
+                bar.on("pointerdown", move_sort, js_handler="e => window.ragShiftSortDrag(e, emit)")
+                bar.on("keydown", move_sort, js_handler="""e => {
+                    if (!e.altKey || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+                    const chip = e.target.closest('[data-sort-field]');
+                    if (!chip) return;
+                    e.preventDefault();
+                    const other = e.key === 'ArrowLeft' ? chip.previousElementSibling : chip.nextElementSibling;
+                    if (other?.dataset.sortField) emit([chip.dataset.sortField, other.dataset.sortField]);
+                }""")
             ui.label("Сортировка").classes("text-sm")
             for index, field in enumerate(sort_by, 1):
                 key = field.removeprefix("-")
                 title = column_labels[key]
-                with ui.row().classes("items-center gap-0 border rounded"):
+                with ui.row().classes("rag-sort-chip items-center gap-0") as chip:
+                    if movable:
+                        chip.props(f'data-sort-field="{key}"')
+                        ui.icon("drag_indicator", size="18px").tooltip("Изменить приоритет сортировки")
                     ui.button(f"{index}. {title}", icon="arrow_downward" if field.startswith("-") else "arrow_upward",
                               on_click=lambda k=key: sort_column(k)).props("flat dense no-caps").tooltip("Изменить направление")
-                    ui.button(icon="close", on_click=lambda k=key: sort_column(k, remove=True)).props(
+                    ui.button(icon="close", on_click=lambda k=key: sort_column(k, remove=True)).classes("rag-sort-remove").props(
                         f'flat dense round size=sm aria-label="Убрать сортировку: {title}"').tooltip("Убрать из сортировки")
-            ui.button(icon="restart_alt", on_click=lambda: sort_column(None)).props(
+            ui.button(icon="restart_alt", on_click=lambda: sort_column(None)).classes("rag-sort-reset").props(
                 'flat dense round aria-label="Сбросить сортировку"').tooltip("Сбросить сортировку")
 
     async def refresh(reset=False):
