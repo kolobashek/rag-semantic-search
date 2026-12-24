@@ -57,7 +57,7 @@ def _expired_markers(snapshot, manifest):
         return set(db.execute("SELECT id,deleted_at FROM expired WHERE kind='file'"))
 
 
-def collect(snapshot: Path, *, older=(), local=None, max_bytes=128 * 1024**2, revision=1):
+def collect(snapshot: Path, *, older=(), local=None, digest_dir=None, max_bytes=128 * 1024**2, revision=1):
     snapshot = snapshot.resolve(strict=True)
     if not isinstance(revision, int) or revision < 1:
         raise ValueError('Revision must be positive')
@@ -105,6 +105,11 @@ def collect(snapshot: Path, *, older=(), local=None, max_bytes=128 * 1024**2, re
 
     def candidates():
         yield from _legacy_candidates(older, manifest, needed)
+        if digest_dir:
+            root = digest_dir.resolve(strict=True)
+            for pair in needed:
+                if pair not in recovered and re.fullmatch('[a-f0-9]{64}', pair[0] or ''):
+                    yield pair, _within(root, pair[0])
         if local:
             root = local.resolve(strict=True)
             for pair, keys in needed.items():
@@ -149,6 +154,8 @@ if __name__ == '__main__':
     parser.add_argument('snapshot', type=Path)
     parser.add_argument('--older', action='append', type=Path, default=[])
     parser.add_argument('--local', type=Path)
+    parser.add_argument('--digest-dir', type=Path, help='Previously rescued objects named by SHA-256')
     parser.add_argument('--revision', type=int, default=1)
     args = parser.parse_args()
-    print(json.dumps(collect(args.snapshot, older=args.older, local=args.local, revision=args.revision)))
+    print(json.dumps(collect(args.snapshot, older=args.older, local=args.local,
+                             digest_dir=args.digest_dir, revision=args.revision)))

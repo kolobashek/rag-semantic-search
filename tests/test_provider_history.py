@@ -50,3 +50,7 @@ def test_history_collect_keeps_separate_versions_of_same_key_and_skips_mismatch(
     assert {(sidecar / r['supplement']).read_bytes() for r in rows if 'supplement' in r} == {b'old', b'del'}
     with pytest.raises(FileExistsError):
         collect(root)
+    # A previous supplement can restore legacy keys, but a digest filename alone is not proof.
+    (sidecar / hashlib.sha256(b'bad').hexdigest()).write_bytes(b'xxx')
+    assert collect(root, digest_dir=sidecar, revision=2) == stats
+    assert not (root / 'history-recovery-2' / hashlib.sha256(b'bad').hexdigest()).exists()
