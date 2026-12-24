@@ -168,6 +168,36 @@ def test_read_only_xlsx_uses_rows_beyond_incorrect_dimensions(tmp_path: Path) ->
     assert len(extract_xlsx_document(exported, max_chars=5, skip_ocr=True).blocks) == 1
 
 
+def test_xls_with_ooxml_contents_and_damaged_styles(tmp_path: Path) -> None:
+    from rag_catalog.core.extractors.files import extract_spreadsheet
+
+    original = tmp_path / "export.xls"
+    book = Workbook()
+    book.active["B4"] = "Example"
+    book.save(original)
+    assert "Example" in extract_spreadsheet(original)
+    assert extract_spreadsheet_document(original, skip_ocr=True).blocks[0].row_start == 4
+    broken = tmp_path / "styles.xlsm"
+    with ZipFile(original) as src, ZipFile(broken, "w") as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "xl/styles.xml":
+                data = data.replace(b'numFmtId="0"', b'numFmtId="invalid"')
+            dst.writestr(name, data)
+    assert "Example" in extract_spreadsheet(broken)
+    assert "Example" in extract_spreadsheet_document(broken, skip_ocr=True).text
+
+
+def test_moxcel_as_xlsx_reads_strings_not_formatting(tmp_path: Path) -> None:
+    path = tmp_path / "from1c.xlsx"
+    header = b"MOXCEL\x00\x08\x00\x01\x00\x0c\x00\xef\xbb\xbf"
+    path.write_bytes(header + b'{0,1,"ignore"}\r\n{"#","A ""B"""}\r\n{"#","Next"}')
+    assert extract_spreadsheet_document(path).text == 'A "B"\nNext'
+    assert extract_spreadsheet_document(path, max_chars=1).text == "A"
+    path.write_bytes(header + b"not a cell")
+    assert extract_spreadsheet_document(path).read_error
+
+
 def test_extract_xlsx_tolerates_shared_strings_case(tmp_path: Path) -> None:
     path = tmp_path / "case-broken.xlsx"
     _write_case_broken_shared_strings_xlsx(path)

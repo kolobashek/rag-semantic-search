@@ -379,13 +379,21 @@ def _direct_inventory_paths(catalog: Path, requested: set[str]) -> list[Path] | 
     try:
         # Validate the entire selection before any filesystem access.
         for raw in requested:
+            # Validate only the physical ZIP path. The member stays a logical
+            # key and is still matched against the enumerated entries below.
+            raw, separator, member = raw.partition("::")
+            if separator and (
+                not raw.lower().endswith(".zip") or "\\" in member or ":" in member
+                or any(part in {"", ".", ".."} for part in member.split("/"))
+            ):
+                return None
             path = Path(raw)
             rel = path.relative_to(catalog)
             if (
                 not rel.parts or ".." in path.parts or ":" in str(rel)
                 or str(path) != str(raw).replace("/", os.sep)
                 or str(catalog / rel) != str(path)
-                or any(_archive_type_for_path(part) for part in rel.parts)
+                or any(_archive_type_for_path(part) for part in (rel.parts[:-1] if separator else rel.parts))
                 or (os.name == "nt" and any(_unsafe_windows_part(part) for part in path.parts[1:]))
                 or paths.setdefault(path, str(path)) != str(path)
             ):
@@ -1380,9 +1388,11 @@ class IndexStageRunner:
             elif document_ocr_error(extracted_doc):
                 failure_error = f"embedded_ocr_failed: {document_ocr_error(extracted_doc)}"
             skip_ocr_active = stage in ("small", "large") and bool(getattr(indexer, "skip_ocr", False))
+            if extracted_doc is not None and extracted_doc.metadata.get("detected_format") == "pdf":
+                file_type = "pdf"
             deferred_ocr = (
                 skip_ocr_active
-                and (ext == ".pdf" or ext in self._image_extensions)
+                and (file_type == "pdf" or ext in self._image_extensions)
                 and not failure_error
                 and not full_text.strip()
             )

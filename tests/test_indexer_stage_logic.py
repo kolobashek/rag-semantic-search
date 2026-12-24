@@ -1500,7 +1500,9 @@ def test_direct_inventory_falls_back_for_ambiguous_or_large_selections(tmp_path,
     assert direct(tmp_path, set()) is None
     assert direct(tmp_path, {str(kept), str(tmp_path / "missing.txt")}) is None
     assert direct(tmp_path, {str(archive)}) is None
-    assert direct(tmp_path, {f"{archive}::member.txt"}) is None
+    assert direct(tmp_path, {f"{archive}::docs/member.txt", f"{archive}::other.txt"}) == [archive]
+    for member in ("", "../outside", "/absolute", "sub//file", "other.zip::file"):
+        assert direct(tmp_path, {f"{archive}::{member}"}) is None
     assert direct(tmp_path, {"kept.txt"}) is None
     assert direct(tmp_path, {str(tmp_path.parent / "other.txt")}) is None
     assert direct(tmp_path, {str(tmp_path / ".." / tmp_path.name / kept.name)}) is None

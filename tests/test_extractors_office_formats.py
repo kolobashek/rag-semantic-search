@@ -169,3 +169,35 @@ def test_extract_doc_binary_fallback_reads_text_runs(tmp_path: Path, monkeypatch
     text = extract_doc(path)
 
     assert "Договор аренды спецтехники 8905" in text
+def test_word_recovers_body_without_missing_header(tmp_path):
+    from zipfile import ZipFile
+    from docx import Document
+    from rag_catalog.core.extractors.files import extract_docx_document
+
+    source, broken = tmp_path / "source.docx", tmp_path / "broken.docx"
+    doc = Document()
+    doc.sections[0].header.paragraphs[0].text = "Header"
+    doc.add_paragraph("Paragraph")
+    doc.add_table(rows=1, cols=1).cell(0, 0).text = "Table"
+    doc.save(source)
+    with ZipFile(source) as src, ZipFile(broken, "w") as dst:
+        for name in src.namelist():
+            if name != "word/header1.xml":
+                dst.writestr(name, src.read(name))
+    result = extract_docx_document(broken, skip_ocr=True)
+    assert result.metadata["fallback"] == "docx_body"
+    assert "Paragraph" in result.text and "Table" in result.text
+    assert extract_docx_document(broken, max_chars=3, skip_ocr=True).text == "Par"
+
+
+def test_pdf_misnamed_as_word_without_ocr(tmp_path, monkeypatch):
+    from rag_catalog.core.extractors import files
+
+    source = tmp_path / "misnamed.docx"
+    source.write_bytes(b"%PDF-1.6\n")
+    monkeypatch.setattr(files.pdf_reader, "text_pages", lambda path: ([(1, "Text")], {}))
+    result = files.extract_docx_document(source, skip_ocr=True)
+    assert result.text == "Text" and result.metadata["detected_format"] == "pdf"
+    monkeypatch.setattr(files.pdf_reader, "text_pages", lambda path: ([], {}))
+    scan = files.extract_docx_document(source, skip_ocr=True)
+    assert not scan.text and not scan.read_error and scan.metadata["detected_format"] == "pdf"

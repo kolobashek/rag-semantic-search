@@ -19,7 +19,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 from docx import Document
 from openpyxl import load_workbook
@@ -44,9 +44,24 @@ _DEFAULT_PDF_OCR_BATCH_PAGES = 8
 _OCR_LONG_EDGE = 7015  # A4 at 600 dpi, under 50 MP even for square pages
 
 
+def _starts_with(path: Path, magic: bytes) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(len(magic)) == magic
+    except OSError:
+        return False  # Let the regular reader report the actual error.
+
+
 def _load_xlsx_workbook(filepath: Path, *, read_only: bool = True, data_only: bool = True) -> Any:
     """Load XLSX, tolerating archives with incorrectly cased sharedStrings path."""
     try:
+        if filepath.suffix.lower() == ".xls":
+            # openpyxl rejects the suffix before inspecting the OOXML package.
+            with filepath.open("rb") as stream:
+                data = stream.read((32 << 20) + 1)
+            if len(data) > 32 << 20:
+                raise ValueError("Oversized mislabelled workbook")
+            return load_workbook(BytesIO(data), read_only=read_only, data_only=data_only)
         return load_workbook(filepath, read_only=read_only, data_only=data_only)
     except KeyError as exc:
         message = str(exc)
@@ -111,13 +126,20 @@ def _extract_xlsx_zip_fallback(filepath: Path, *, max_chars: int = 0) -> str:
         for idx, name in enumerate(worksheet_names, start=1):
             if done:
                 break
-            parts.append(f"Лист: sheet{idx}")
+            has_rows = False
             with zf.open(name) as fh:
-                root = ElementTree.parse(fh).getroot()
-            for row in root.iter(f"{_XLSX_MAIN_NS}row"):
-                values = [_xlsx_cell_text(cell, shared_strings) for cell in row.findall(f"{_XLSX_MAIN_NS}c")]
-                row_text = " | ".join(values)
-                if row_text.strip():
+                for _, row in ElementTree.iterparse(fh, events=("end",)):
+                    if row.tag != f"{_XLSX_MAIN_NS}row":
+                        continue
+                    row_text = _spreadsheet_row_text(
+                        _xlsx_cell_text(cell, shared_strings) for cell in row.findall(f"{_XLSX_MAIN_NS}c")
+                    )
+                    row.clear()
+                    if not row_text:
+                        continue
+                    if not has_rows:
+                        parts.append(f"Лист: sheet{idx}")
+                        has_rows = True
                     parts.append(row_text)
                     total_chars += len(row_text)
                     if max_chars and total_chars >= max_chars:
@@ -229,6 +251,25 @@ def _docx_notes_text(filepath: Path, member: str) -> str:
     return "\n".join(lines)
 
 
+def _docx_body_fallback(path: Path, max_chars: int) -> str:
+    """Read body paragraphs and table cells even when a header relationship is broken."""
+    namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    parts = []
+    length = 0
+    with ZipFile(path) as archive, archive.open("word/document.xml") as body:
+        for _, paragraph in ElementTree.iterparse(body, events=("end",)):
+            if paragraph.tag != namespace + "p":
+                continue
+            text = "".join(t.text or "" for t in paragraph.iter(namespace + "t")).strip()
+            paragraph.clear()
+            if text:
+                parts.append(text)
+                length += len(text) + 1
+                if max_chars and length >= max_chars:
+                    break
+    return "\n".join(parts)[:max_chars or None]
+
+
 def extract_docx_document(
     filepath: Path,
     *,
@@ -266,8 +307,20 @@ def extract_docx_document(
             if text:
                 blocks.append(TextBlock(text=text, section=section))
     except Exception as exc:
-        logger.warning("Ошибка чтения DOCX %s: %s", filepath, exc)
-        return ExtractedDocument.failed_read(exc)
+        if isinstance(exc, BadZipFile) and _starts_with(filepath, b"%PDF-"):
+            result = extract_pdf_document(filepath, skip_ocr=True)
+            return ExtractedDocument(result.blocks, {**result.metadata, "detected_format": "pdf"}, result.read_error)
+        if not isinstance(exc, KeyError) or not re.search(r"word/(?:header|footer)\d+\.xml", str(exc)):
+            logger.warning("Ошибка чтения DOCX %s: %s", filepath, exc)
+            return ExtractedDocument.failed_read(exc)
+        try:
+            body = _docx_body_fallback(filepath, max_chars)
+        except Exception as fallback_exc:
+            return ExtractedDocument.failed_read(fallback_exc)
+        if not body:
+            return ExtractedDocument.failed_read(exc)
+        blocks = [TextBlock(text=body)]
+        metadata["fallback"] = "docx_body"
 
     blocks.extend(
         _embedded_media_blocks(
@@ -643,6 +696,11 @@ def _spreadsheet_row_text(row: Any) -> str:
     return text
 
 
+def _can_read_sheet_xml(exc: Exception) -> bool:
+    return ("xl/sharedStrings.xml" in str(exc) or "stylesheet" in str(exc).lower()
+            or (isinstance(exc, TypeError) and str(exc) == "expected <class 'int'>"))
+
+
 def _xlsx_rows(sheet: Any) -> Iterator[Any]:
     # Exporters can declare A1 even when sheetData contains hundreds of rows.
     # In read-only mode use the streamed XML, not the advertised rectangle.
@@ -672,11 +730,11 @@ def extract_xlsx(filepath: Path, *, max_chars: int = 0) -> str:
                         done = True
                         break
         return "\n".join(parts)
-    except KeyError as exc:
-        if "xl/sharedStrings.xml" in str(exc):
+    except (KeyError, ValueError, TypeError) as exc:
+        if _can_read_sheet_xml(exc):
             try:
                 text = _extract_xlsx_zip_fallback(filepath, max_chars=max_chars)
-                logger.warning("XLSX %s прочитан через fallback без sharedStrings.xml", filepath)
+                logger.info("XLSX %s прочитан из XML листов", filepath)
                 return text
             except Exception as fallback_exc:
                 logger.warning("Ошибка fallback-чтения XLSX %s: %s", filepath, fallback_exc)
@@ -725,11 +783,13 @@ def extract_xlsx_document(
                 if max_chars and total_chars >= max_chars:
                     done = True
                     break
-    except KeyError as exc:
-        if "xl/sharedStrings.xml" in str(exc):
+    except (KeyError, ValueError, TypeError) as exc:
+        if _can_read_sheet_xml(exc):
             try:
                 text = _extract_xlsx_zip_fallback(filepath, max_chars=max_chars)
-                logger.warning("XLSX %s прочитан через fallback без sharedStrings.xml", filepath)
+                if not text:
+                    return ExtractedDocument.failed_read(exc)
+                logger.info("XLSX %s прочитан из XML листов", filepath)
                 blocks = list(document_from_legacy_text(text).blocks)
             except Exception as fallback_exc:
                 logger.warning("Ошибка fallback-чтения XLSX %s: %s", filepath, fallback_exc)
@@ -827,9 +887,34 @@ def extract_xls_document(filepath: Path, *, max_chars: int = 0) -> ExtractedDocu
         return ExtractedDocument.failed_read(exc)
 
 
+def _moxcel_text(filepath: Path, max_chars: int) -> str:
+    # 1C serializes cell labels as {"#","..."}. Do not index formatting records or macros.
+    parts = []
+    length = 0
+    with filepath.open("rb") as stream:
+        if not stream.read(16).endswith(b"\xef\xbb\xbf"):
+            raise ValueError("Unsupported MOXCEL header")
+        for line in stream:
+            match = re.fullmatch(rb'\{"#","((?:[^"]|"")*)"\},?', line.strip())
+            if match:
+                value = match[1].decode("utf-8").replace('""', '"').strip()
+                if value:
+                    parts.append(value)
+                    length += len(value) + 1
+                    if max_chars and length >= max_chars:
+                        break
+    if not parts:
+        raise ValueError("No readable MOXCEL cells")
+    return "\n".join(parts)[:max_chars or None]
+
+
 def extract_spreadsheet(filepath: Path, *, max_chars: int = 0) -> str:
     """Route spreadsheet extraction by extension."""
     ext = filepath.suffix.lower()
+    if ext == ".xls" and _starts_with(filepath, b"PK\x03\x04"):
+        return extract_xlsx(filepath, max_chars=max_chars)
+    if ext in {".xls", ".xlsx", ".xlsm"} and _starts_with(filepath, b"MOXCEL"):
+        return extract_spreadsheet_document(filepath, max_chars=max_chars, skip_ocr=True).text
     if ext == ".xls":
         logger.debug("Формат XLS — использую xlrd: %s", filepath.name)
         return extract_xls(filepath, max_chars=max_chars)
@@ -848,6 +933,14 @@ def extract_spreadsheet_document(filepath: Path, *, max_chars: int = 0, **embedd
     :func:`extract_xlsx_document`; legacy XLS has no embedded media support.
     """
     ext = filepath.suffix.lower()
+    if ext == ".xls" and _starts_with(filepath, b"PK\x03\x04"):
+        return extract_xlsx_document(filepath, max_chars=max_chars, **embedded_kwargs)
+    if ext in {".xls", ".xlsx", ".xlsm"} and _starts_with(filepath, b"MOXCEL"):
+        try:
+            text = _moxcel_text(filepath, max_chars)
+            return ExtractedDocument((TextBlock(text=text),), {"detected_format": "moxcel"})
+        except (OSError, ValueError) as exc:
+            return ExtractedDocument.failed_read(exc)
     if ext == ".xls":
         logger.debug("Формат XLS — использую xlrd: %s", filepath.name)
         return extract_xls_document(filepath, max_chars=max_chars)
