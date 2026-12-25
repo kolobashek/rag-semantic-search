@@ -1,4 +1,32 @@
 (() => {
+  if (!window.ragSessionActivity) {
+    let active = false;
+    let due = Date.now() + 3600000;
+    const renew = async () => {
+      due = Date.now() + 3600000;
+      try {
+        const response = await fetch('/api/auth/session/refresh', {
+          method: 'POST', credentials: 'same-origin', mode: 'same-origin', cache: 'no-store',
+        });
+        if (response.status === 401) active = false;
+        if (!response.ok) due = Date.now() + 60000;
+      } catch {
+        due = Date.now() + 60000;
+      }
+    };
+    window.ragSessionActivity = mode => {
+      active = mode !== 'stop';
+      // Socket logins have no HTTP response to carry the renewed cookie.
+      if (mode === 'login') void renew();
+    };
+    const onActivity = event => {
+      if (active && event.isTrusted && Date.now() >= due) void renew();
+    };
+    for (const type of ['pointerdown', 'keydown', 'wheel']) {
+      document.addEventListener(type, onActivity, {capture: true, passive: true});
+    }
+  }
+
   // This script can be installed from the document head and again on NiceGUI connect.
   if (!window.ragPushScreen) {
     const route = () => location.pathname + location.search + location.hash;

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Callable, Dict
 from weakref import WeakValueDictionary
 
 from nicegui import app
-from nicegui.storage import USER_PREFIX, Storage
+from nicegui.storage import USER_PREFIX, Storage, request_contextvar
 
 from rag_catalog.core.cloud_drive import CloudDriveService
 
 from .state import PageState, _get_auth_db, _username
 from .telegram_login import WAITS as TELEGRAM_LOGIN_WAITS
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 
 class BrowserSessionStorage(Storage):
@@ -49,15 +53,45 @@ def ensure_cloud_drive_user_home(state: PageState, user: Dict[str, Any] | None =
         pass
 
 
+def renew_browser_cookie() -> None:
+    """Re-sign the same NiceGUI browser ID, never the server-side auth token."""
+    # Recent Starlette only sends Set-Cookie on a modified session. Older
+    # versions use a plain dict and already refresh it with every response.
+    browser = app.storage.browser
+    if "id" in browser and hasattr(browser, "mark_modified"):
+        browser.mark_modified()
+
+
+def _log_session_result(result: str) -> None:
+    request = request_contextvar.get()
+    if request is None:
+        return
+    agent = request.headers.get("user-agent", "")
+    browser = next((name for marker, name in (
+        ("YaBrowser/", "yandex"), ("Edg/", "edge"), ("Chrome/", "chrome"),
+        ("Firefox/", "firefox"), ("Safari/", "safari"),
+    ) if marker in agent), "other")
+    if result == "no_login":
+        if "session" not in request.cookies:
+            result = "no_cookie"
+        elif getattr(request.session, "modified", False):
+            # NiceGUI had to assign a fresh ID despite receiving a cookie.
+            result = "new_binding"
+    logger.info("browser_session browser=%s result=%s", browser, result)
+
+
 def restore_session(state: PageState, *, on_restored: Callable[[PageState], None] | None = None) -> None:
     """Restore the current user from browser session storage if possible."""
     try:
         stored_token = str(app.storage.user.get("auth_token") or "")
         if not stored_token:
+            _log_session_result("no_login")
             return
         state.auth_token = stored_token
         state.current_user = _get_auth_db(state).get_user_by_session(stored_token)
         if state.current_user:
+            renew_browser_cookie()
+            _log_session_result("restored")
             ensure_cloud_drive_user_home(state)
             if on_restored is not None:
                 on_restored(state)
@@ -66,18 +100,9 @@ def restore_session(state: PageState, *, on_restored: Callable[[PageState], None
         state.session_expired = True
         state.auth_token = ""
         app.storage.user.pop("auth_token", None)
-    except Exception:
-        pass
-
-
-def touch_session(state: PageState, *, min_interval_minutes: int = 60) -> None:
-    """Refresh session activity with throttling in the auth DB."""
-    if not state.auth_token or not state.current_user:
-        return
-    try:
-        _get_auth_db(state).touch_session(state.auth_token, min_interval_minutes=min_interval_minutes)
-    except Exception:
-        pass
+        _log_session_result("invalid_session")
+    except Exception as exc:
+        logger.warning("session_restore failed error=%s", type(exc).__name__)
 
 
 def complete_login_session(state: PageState, user: Dict[str, Any], *, event_type: str) -> None:
@@ -104,8 +129,8 @@ def apply_login_session(state: PageState, user: Dict[str, Any], token: str) -> N
     try:
         app.storage.user["auth_token"] = state.auth_token
         app.storage.user.pop(TELEGRAM_LOGIN_WAITS, None)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("session_persist failed error=%s", type(exc).__name__)
 
 
 def logout_session(state: PageState) -> None:

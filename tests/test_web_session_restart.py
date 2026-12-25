@@ -4,13 +4,34 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from nicegui.storage import Storage
+from nicegui.storage import Storage, request_contextvar
 
-from rag_catalog.ui.auth_session import BrowserSessionStorage
+from rag_catalog.ui.auth_session import BrowserSessionStorage, _log_session_result
 from scripts.pilot_ui_smoke import SRC, _browser_executable, _free_port, _prepare_contour, _wait_http
+
+
+@pytest.mark.parametrize("present,modified,result", [
+    (False, True, "no_cookie"),
+    (True, True, "new_binding"),
+    (True, False, "no_login"),
+])
+def test_browser_session_log_omits_cookie_and_raw_agent(caplog, present, modified, result):
+    request = SimpleNamespace(
+        headers={"user-agent": "Chrome/123 YaBrowser/123 private-agent"},
+        cookies={"session": "private-cookie"} if present else {},
+        session=SimpleNamespace(modified=modified),
+    )
+    context = request_contextvar.set(request)
+    try:
+        _log_session_result("no_login")
+    finally:
+        request_contextvar.reset(context)
+    assert caplog.messages[-1] == f"browser_session browser=yandex result={result}"
 
 
 def test_concurrent_first_requests_wait_for_the_same_loaded_session(monkeypatch):
@@ -77,14 +98,26 @@ def test_cookie_restores_login_after_simulation_and_restart(tmp_path):
         try:
             page = browser.new_page()
             logout = page.get_by_role("button", name="Выйти из аккаунта", exact=True)
+            refresh = url + "/api/auth/session/refresh"
+
+            def assert_renewed(response):
+                cookie = (response.header_value("set-cookie") or "").lower()
+                assert cookie.startswith("session=")
+                assert "httponly" in cookie and "max-age=" in cookie
+                assert "auth_token" not in cookie
+
             with running():
                 page.goto(url + "/shifts")
                 page.get_by_label("Логин или email", exact=True).fill("pilot-driver")
                 page.get_by_label("Пароль", exact=True).fill(contour["password"])
-                page.get_by_role("button", name="Войти", exact=True).click()
+                with page.expect_response(refresh, timeout=8000) as refreshed:
+                    page.get_by_role("button", name="Войти", exact=True).click()
+                assert refreshed.value.status == 204
+                assert_renewed(refreshed.value)
                 logout.wait_for()
-                page.reload()
+                response = page.reload()
                 logout.wait_for()
+                assert_renewed(response)
 
             assert Storage.path == Path(os.environ["NICEGUI_STORAGE_PATH"])
             assert Storage.path.parent.name.startswith("rag-pytest-nicegui-")
@@ -101,8 +134,33 @@ def test_cookie_restores_login_after_simulation_and_restart(tmp_path):
             assert all(p.is_file() for p in persisted)
 
             with running():
-                page.goto(url + "/shifts")
+                response = page.goto(url + "/shifts")
                 logout.wait_for()
+                assert_renewed(response)
                 assert not page.get_by_label("Пароль", exact=True).count()
+                # The logout button arrives in HTML before the new NiceGUI socket is ready.
+                page.wait_for_function("window.did_handshake && typeof window.ragSessionActivity === 'function'")
+                page.get_by_role("button", name="Применить фильтры", exact=True).wait_for(timeout=8000)
+                activity = []
+                page.on("request", lambda req: activity.append(req.method) if req.url == refresh else None)
+                page.clock.set_fixed_time(datetime.now(timezone.utc) + timedelta(minutes=61))
+                with page.expect_response(refresh, timeout=8000) as heartbeat:
+                    page.keyboard.press("Tab")
+                assert heartbeat.value.status == 204
+                assert_renewed(heartbeat.value)
+                page.keyboard.press("Tab")
+                request = page.context.request
+                assert request.post(refresh, headers={"Origin": "https://other.invalid"}).status == 403
+                assert activity == ["POST"]
+                renewed = request.post(refresh, headers={"Origin": url})
+                assert renewed.status == 204
+                assert "set-cookie" in renewed.headers
+                logout.click()
+                page.get_by_label("Пароль", exact=True).wait_for()
+                rejected = request.post(refresh, headers={"Origin": url})
+                assert rejected.status == 401
+                assert "set-cookie" not in rejected.headers
+                page.reload()
+                page.get_by_label("Пароль", exact=True).wait_for()
         finally:
             browser.close()

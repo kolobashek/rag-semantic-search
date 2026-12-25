@@ -46,6 +46,7 @@ from rag_catalog.integrations.max_webhook import register_max_webhook
 
 from . import helpers as _helpers
 from .account_activation import register_activation_routes
+from .auth_session import renew_browser_cookie
 from .cloud_download import storage_download_response
 from .helpers import (
     _cd_registry_acl_allows,
@@ -382,6 +383,24 @@ def api_device_code(request: Request) -> Dict[str, Any]:
 
     base = str(request.base_url).rstrip("/")
     return _da.create_code(base)
+
+
+@app.post("/api/auth/session/refresh", include_in_schema=False)
+async def refresh_browser_session(request: Request) -> Response:
+    """A socket event cannot update a browser cookie. Verify the browser over HTTP."""
+    headers = {"Cache-Control": "no-store"}
+    if (request.headers.get("origin") != f"{request.url.scheme}://{request.headers.get('host')}"
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        return Response(status_code=403, headers=headers)
+    storage = app.storage.user
+    token = storage.get("auth_token")
+    if not token:
+        return Response(status_code=401, headers=headers)
+    user = await run_in_threadpool(lambda: _get_api_auth_db(load_config()).get_user_by_session(token))
+    if not user or storage.get("auth_token") != token:
+        return Response(status_code=401, headers=headers)
+    renew_browser_cookie()
+    return Response(status_code=204, headers=headers)
 
 
 @app.get("/api/ping")

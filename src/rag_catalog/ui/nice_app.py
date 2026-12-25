@@ -43,7 +43,6 @@ from .auth_session import (
     logout_session,
     prepare_login_session,
     restore_session,
-    touch_session,
 )
 from .css import INTERACTION_JS_PATH, USAGE_JS_PATH, _install_css, _install_interaction_javascript
 from .employee_access import open_employee_desk, open_telegram_account
@@ -632,14 +631,6 @@ def _build_page(
         has_search_activity = bool(state.searched_query or state.search_error or state.search_lazy_loading or state.results)
         page_root.classes(add="search-active" if has_search_activity else "search-empty")
 
-    def touch_activity() -> None:
-        touch_session(state, min_interval_minutes=60)
-
-    _stop_managed_timer(state.activity_timer)
-    state.activity_timer = None
-    if state.auth_token and state.current_user:
-        state.activity_timer = ui.timer(3600.0, touch_activity)
-
     _stop_managed_timer(state.scheduler_timer)
     state.scheduler_timer = None
 
@@ -673,7 +664,6 @@ def _build_page(
         ui.run_javascript(
             f"window.ragShowBusy?.('Открываю экран…', {{navigation: {json.dumps(screen)}}});"
         )
-        touch_activity()
         prev_screen = state.screen
         capture_screen_state(state, prev_screen)
         if close_drawer:
@@ -923,7 +913,6 @@ def _build_page(
             pass
 
     async def run_search(explicit_query: Optional[str] = None) -> None:
-        touch_activity()
         raw = explicit_query if explicit_query is not None else state.query
         query = re.sub(r"\s+", " ", str(raw or "")).strip()
         if not query:
@@ -2910,6 +2899,7 @@ def _build_page(
             started = _time.perf_counter()
             token = await run.io_bound(prepare_login_session, state, user, event_type=event_type)
             apply_login_session(state, user, token)
+            ui.run_javascript("window.ragSessionActivity?.('login')")
             await run.io_bound(_load_user_state, state)
             logger.info(
                 "auth_login action=complete username=%s duration_ms=%.1f",
@@ -3247,6 +3237,8 @@ def _build_page(
             ui.run_javascript("window.ragUsage?.ready('', false)")
         identity = ((state.current_user or {}).get("username"), tuple(sorted(user_roles(state.current_user))))
         if rendered_identity[0] != identity:
+            ui.run_javascript("window.ragSessionActivity?.('active')" if state.current_user
+                              else "window.ragSessionActivity?.('stop')")
             dirty_screens.update(initialized_screens)
             rendered_identity[0] = identity
         if state.current_user and not can_open_screen(state.current_user, state.screen):
@@ -3271,9 +3263,6 @@ def _build_page(
                 state.jobs_refresh_timer = None  # type: ignore[attr-defined]
             except Exception:
                 pass
-        if not (state.auth_token and state.current_user):
-            _stop_managed_timer(state.activity_timer)
-            state.activity_timer = None
         if not _is_admin(state):
             _stop_managed_timer(state.scheduler_timer)
             state.scheduler_timer = None
@@ -3355,7 +3344,6 @@ def _build_page(
         except Exception:
             pass
         dark_mode.set_value(state.theme == "dark")
-        touch_activity()
 
         # Login/password screens are outside the per-screen cache. Remove their
         # fixed overlay before creating the first authenticated screen.

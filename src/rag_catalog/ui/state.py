@@ -96,7 +96,6 @@ class PageState:
     telemetry: Optional[TelemetryDB] = None
     index_progress_timer: Optional[Any] = None
     stage_status_timer: Optional[Any] = None
-    activity_timer: Optional[Any] = None
     scheduler_timer: Optional[Any] = None
     cloud_drive_timer: Optional[Any] = None
     # Header activity is refreshed in a worker so navigation never blocks the UI loop.
