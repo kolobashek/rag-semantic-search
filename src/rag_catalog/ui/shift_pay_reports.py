@@ -1,0 +1,151 @@
+"""Printable payroll views. Values come from one authorized monthly snapshot, in kopecks."""
+
+from datetime import date
+from decimal import Decimal
+from html import escape
+
+from rag_catalog.core.shift_operations import UNITS
+from rag_catalog.core.shift_payroll import GROUPS, PAY_METHODS
+
+PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО"}
+
+
+def rub(cents):
+    return "—" if cents is None else f"{Decimal(cents) / 100:.2f}"
+
+
+def short_date(iso):
+    return date.fromisoformat(iso).strftime("%d.%m.%Y")
+
+
+def _table(headers, rows):
+    def row(values, tag="td"):
+        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+
+    return (f'<table><thead>{row(headers, "th")}</thead><tbody>'
+            + "".join(row(line) for line in rows) + "</tbody></table>")
+
+
+def _paydate(p):
+    if p["pay_date"]:
+        return short_date(p["pay_date"])
+    return "Проверить даты" if p["day_conflict"] else "Уточнить"
+
+
+def _statement(group):
+    fields = {
+        "gross": "Начислено", "advance": "Аванс наличными¹", "card_advance": "Аванс на карту",
+        "card_salary": "Зарплата на карту", "alimony": "Алименты", "other_debit": "Прочие удержания",
+        "voluntary": "Взносы", "due": "К выдаче", "debt": "Долг",
+    }
+    rows = [[p["name"], _paydate(p), *(rub(p[key]) for key in fields), ""] for p in group]
+    ready = [p for p in group if p["due"] is not None]
+    rows.append(["Итого по рассчитанным", len(ready), *(rub(sum(p[k] for p in ready)) for k in fields), ""])
+    result = _table(["Сотрудник", "Выплата", *fields.values(), "Подпись"], rows)
+    if len(ready) != len(group):
+        result += f"<p>Не вошли в итог: {len(group)-len(ready)}. Проверьте норму, тарифы и рейсы.</p>"
+    if any(p["day_conflict"] for p in group):
+        result += "<p>Дни выплаты в авансах и карточке расходятся. Требуется сверка.</p>"
+    pending = sum(bool(p["pending"] or p["pending_trips"] or any(t["pending"] for t in p["other_time"].values()))
+                  for p in group)
+    if pending:
+        result += f"<p>Сотрудников с неподтверждённым временем или рейсами: {pending}. Они не включены в начисления.</p>"
+    return (result + "<p>¹ Включая ранее записанные авансы без способа выдачи.</p>"
+            "<p class='sign'>Составил _____________________ &nbsp; Утверждаю _____________________ &nbsp; Дата ____________</p>")
+
+
+def _slip(sheet, employee):
+    p = sheet["people"].get(employee)
+    if not p:
+        raise ValueError("Обновите расчёт и выберите сотрудника")
+    parts = [f'<h3>{escape(p["name"])} · выплата: {_paydate(p)}</h3>']
+    time = [f'Работа: {p["minutes"]/60:g} ч', f'Рейсы: {p["trips"]}']
+    time.extend(f'{v["label"]}: {v["minutes"]/60:g} ч' for v in p["other_time"].values() if v["minutes"])
+    if p["salary"] and sheet["norm_id"]:
+        time.extend([f'Норма: {sum(sheet["days"])/60:g} ч', f'Сверх нормы: {p["extra_minutes"]/60:g} ч'])
+    parts.append("<p>" + escape(" · ".join(time)) + "</p>")
+    method = PAY_METHODS[p["method"]] + (f' · {rub(p["rate"])} ₽' if p["rate"] else "")
+    rows = [["Основная оплата", method, rub(p["base"])]]
+    for r in sheet["items"]:
+        if r["employee"] != employee or r["stopped"] or r["kind"] == "memo":
+            continue
+        desc = r["label"]
+        if r["issued_on"]:
+            desc += " · " + short_date(r["issued_on"])
+        if r["basis_points"]:
+            desc += f' · {r["basis_points"]/100:g}%'
+        rows.append([GROUPS[r["kind"]], desc, rub(r["calculated"])])
+    rows += [["Итого начислено", "", rub(p["gross"])],
+             ["Всего вычтено", "Включая взносы и выплаты", rub(p["debit"] + p["voluntary"]) if p["gross"] is not None else "—"],
+             ["К выдаче", "", rub(p["due"])], ["Долг сотрудника", "", rub(p["debt"])]]
+    parts.append(_table(["Расчёт", "Вид", "Сумма, ₽"], rows))
+    if p["due"] is None:
+        parts.append("<p>Расчёт неполный. Проверьте норму, тарифы и рейсы.</p>")
+    if p["pending"] or p["pending_trips"] or any(t["pending"] for t in p["other_time"].values()):
+        parts.append("<p>Есть неподтверждённые смены. Их время и рейсы не вошли в расчёт.</p>")
+    detail = []
+    for kind in ("hourly", "by_trip", "piecework"):
+        for r in sheet[kind]:
+            if r["employee"] != employee or r.get("status", "approved") != "approved":
+                continue
+            if kind == "piecework":
+                line = r["line"]
+                label, qty = line["work"], f'{line["quantity"]} {UNITS[line["unit"]]}'
+                price, amount = line["kopecks"], line["amount"]
+            else:
+                label = r.get("label", "Рейсы")
+                qty = f'{r["minutes"]/60:g} ч' if kind == "hourly" else f'{r["trips"]} рейс.'
+                price, amount = r["price"], r["amount"]
+            detail.append([r["day"], r["bill"], r["workplace"], label, qty, rub(price), rub(amount)])
+    if detail:
+        parts.append("<h3>В составе основной оплаты</h3>")
+        parts.append(_table(["Дата", "Путевой", "Объект", "Работа", "Объём", "Ставка, ₽", "Сумма, ₽"],
+                            sorted(detail, key=lambda row: row[0])))
+    return "".join(parts)
+
+
+def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", order="name", preview=False):
+    def sort_key(key):
+        p = sheet["people"][key]
+        group = {"day": p["pay_day"] or 99, "method": PAY_METHODS[p["method"]], "name": ""}[order]
+        return group, p["name"].casefold().replace("ё", "е"), key
+
+    keys = [employee] if employee is not None else sorted(
+        (k for k, p in sheet["people"].items() if day == -1 or (p["pay_day"] or 0) == day), key=sort_key)
+    if not keys:
+        raise ValueError("Нет сотрудников для печати")
+    title = "Расчётный квиток" if employee is not None else {
+        "statement": "Сводная ведомость", "slips": "Расчётные квитки", "bundle": "Комплект на утверждение",
+    }[mode]
+    version = f' · Ведомость №{sheet["print_id"]}' if sheet.get("print_id") else ""
+    caption = f'{escape(org_name)} · {escape(month)} · Предварительный расчёт · рубли{version}'
+    pages = []
+    if employee is None and mode != "slips":
+        scope = {-1: "Все сотрудники", 0: "День выплаты не определён"}.get(day, f"Выплата {day}-го")
+        summary = _statement([sheet["people"][k] for k in keys])
+        pages.append(f'<section class="summary"><h2>Сводная ведомость · {scope}</h2><p>{caption}</p>{summary}</section>')
+    if employee is not None or mode in ("slips", "bundle"):
+        for key in keys:
+            pages.append(f'<section class="slip"><h2>Расчётный квиток</h2><p>{caption}</p>{_slip(sheet, key)}</section>')
+    body = "".join(pages)
+    button = "" if preview else '<button onclick="window.print()">Печать</button>'
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title} · {escape(month)}</title>
+<style>
+@page {{size: A4; margin: 10mm}}
+@page summary {{size: A4 landscape; margin: 10mm}}
+@page slip {{size: A4 portrait; margin: 12mm}}
+.summary {{page:summary}} .slip {{page:slip}}
+section+section {{break-before:page; border-top:1px solid #bacac4; margin-top:3rem}}
+body {{font: 14px/1.45 Arial,sans-serif; color:#152620; padding: 1rem}}
+button {{padding:8px 18px;font:inherit;background:#126048;color:white;border:0;cursor:pointer}}
+table {{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}}
+th,td {{padding:6px;border-bottom:1px solid #bacac4;text-align:right}}
+th {{background:#edf5f2}} th:first-child,td:first-child {{text-align:left}}
+tr,.sign {{break-inside:avoid}} h3,h2 {{break-after:avoid}}
+.summary td:last-child {{min-width:16mm}} .summary tr:last-child {{font-weight:bold}}
+@media print {{
+    body {{padding:0;font-size:9pt}} td,th {{padding:3px;overflow-wrap:anywhere}}
+    .summary table {{font-size:8pt}} .summary td:not(:first-child) {{white-space:nowrap}}
+    section+section {{margin:0;border:0}} button {{display:none}}
+}}
+</style><body>{button}{body}</body></html>"""

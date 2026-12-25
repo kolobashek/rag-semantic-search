@@ -18,6 +18,9 @@ CATEGORIES = {
     "builder": "Строители",
     "engineer": "ИТР",
     "office": "Офис",
+    "mechanic": "Слесари",
+    "cleaner": "Уборщики",
+    "manager": "Менеджеры",
 }
 VEHICLE_CATEGORIES = {k: CATEGORIES[k] for k in ("truck", "loader", "grader", "dozer", "excavator", "car")}
 LICENCES = {"road": "Водительское удостоверение", "tractor": "Удостоверение тракториста-машиниста"}

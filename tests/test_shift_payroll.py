@@ -1,10 +1,11 @@
 import json
 
 import pytest
+from test_shift_roles import accounts as accounts
+from test_shift_roles import data
 
-from rag_catalog.core.shift_payroll import MonthlyPayroll
+from rag_catalog.core.shift_payroll import DuplicateAdvance, MonthlyPayroll, advance_period, payday, suggested_day
 from rag_catalog.core.work_shifts import WorkShiftJournal
-from test_shift_roles import accounts, data
 
 
 def test_personal_union_percent_of_gross_before_deductions(payroll):
@@ -40,6 +41,91 @@ def payroll(accounts, tmp_path):
     return journal, MonthlyPayroll(journal), tokens
 
 
+@pytest.mark.parametrize("when,day,period,payment", [
+    ("2025-01-14", 15, "2024-12", "2025-01-15"),
+    ("2025-01-15", 15, "2025-01", "2025-02-15"),
+    ("2025-01-16", 15, "2025-01", "2025-02-15"),
+    ("2024-12-24", 25, "2024-11", "2024-12-25"),
+    ("2024-12-25", 25, "2024-12", "2025-01-25"),
+    ("2024-02-29", 25, "2024-02", "2024-03-25"),
+])
+def test_strictly_next_payday(when, day, period, payment):
+    assert advance_period(when, day) == period
+    assert payday(period, day) == payment
+
+
+def test_day_choices_authorization_and_stale_card(payroll):
+    j, service, tokens = payroll
+    org, admin, dispatch = "default", tokens["admin"], tokens["dispatch"]
+    j.auth.set_payroll_admin("admin")
+    assert suggested_day([]) is None and suggested_day(["truck", "office"]) is None
+    for cat in ("engineer", "builder", "office", "mechanic", "cleaner", "manager"):
+        assert suggested_day([cat]) == 15
+    assert suggested_day(["truck", "grader"]) == 25
+    key = j.save_employee(dispatch, offline=True, create=True, display_name="Test", categories=["mechanic"])
+    assert service.advance_options(admin, org)[key][1] == 15
+    assert service.card_days(dispatch, key) == {}
+    card = dict(offline=True, username=key, display_name="Test", pay_day=25)
+    with pytest.raises(PermissionError):
+        j.save_employee(dispatch, **card)
+    j.save_employee(admin, **card)
+    assert service.card_days(admin, key)[org] == 25
+    with pytest.raises(ValueError, match="уже изменён"):
+        j.save_employee(admin, **dict(card, pay_day=15))
+    args = (org, key, "2024-10-19", 100)
+    with pytest.raises(PermissionError):
+        service.record_advance(tokens["driver"], *args, day=25, channel="advance", receipt_key="123")
+    with pytest.raises(ValueError, match="не совпадает"):
+        service.record_advance(admin, *args, day=15, channel="advance", receipt_key="123")
+    service.record_advance(admin, *args, day=25, channel="advance", receipt_key="123")
+    j.save_employee(admin, **dict(card, pay_day=0, previous_day=25))
+    p = service.sheet(admin, org, "2024-09")["people"][key]
+    assert p["day_conflict"] and p["advance"] == 10000 and p["pay_day"] is None
+    assert service.sheet(admin, org, "2024-10")["advances"][0]["pay_day"] == 25
+    assert service.advance_options(admin, org)[key][1] == 15
+
+
+def test_dated_receipts_and_statement_use_same_once_only_deductions(payroll):
+    from rag_catalog.ui.shift_pay_reports import render
+
+    j, service, tokens = payroll
+    a, org, period = tokens["cloud"], "default", "2024-12"
+    key = j.save_employee(tokens["dispatch"], offline=True, create=True, display_name="<Test>")
+    args = (a, org, key, "2025-01-13", "200,25")
+    kw = dict(channel="advance", receipt_key="rcpt")
+    with pytest.raises(ValueError, match="день зарплаты"):
+        service.record_advance(*args, day=None, **kw)
+    for _ in range(2):
+        assert service.record_advance(*args, day=15, **kw) == period
+    with pytest.raises(ValueError, match="уже записана"):
+        service.record_advance(*args, day=15, **kw, basis="another")
+    with pytest.raises(DuplicateAdvance):
+        service.record_advance(*args, day=15, channel="advance", receipt_key="second")
+    service.record_advance(*args, day=15, channel="advance", receipt_key="second", allow_duplicate=True)
+    service.record_advance(*args, day=15, channel="card_advance", receipt_key="third")
+    service.record_advance(a, org, "both", "2025-01-13", 99, day=25, channel="advance", receipt_key="fourth")
+    for kind, amount in (("bonus", 2000), ("card_salary", 500), ("alimony", 300), ("deduction", 100)):
+        service.add_item(a, org, period, key, kind, amount, "internal basis")
+    for kind in ("card_salary", "alimony", "advance", "card_advance"):
+        with pytest.raises(ValueError):
+            service.add_item(a, org, period, key, kind, 100, "test", monthly=True)
+    service.add_item(a, org, period, key, "union", None, "test", percent=1, consent=True)
+    s = service.sheet(a, org, period)
+    p = s["people"][key]
+    assert p["advance"] == 40050 and p["card_advance"] == 20025 and p["card_salary"] == 50000
+    assert p["alimony"] == 30000 and p["other_debit"] == 10000 and p["voluntary"] == 2000
+    assert p["due"] == 47925 and not p["debt"] and not s["advances"]
+    assert s["people"]["both"]["due"] == 0 and s["people"]["both"]["debt"] == 9900
+    assert "99.00" in render(s, "org", period)
+    for doc in (render(s, "org", period, day=15), render(s, "org", period, employee=key)):
+        assert "479.25" in doc and "&lt;Test&gt;" in doc and "internal basis" not in doc and "99.00" not in doc
+    issued = service.sheet(a, org, "2025-01")
+    assert len(issued["advances"]) == 4 and not issued["people"]
+    service.stop_item(a, org, period, s["items"][0]["id"])
+    assert service.sheet(a, org, period)["people"][key]["due"] == 67950
+    assert sum(x["stopped"] for x in service.sheet(a, org, "2025-01")["advances"]) == 1
+
+
 def test_actual_worker_has_no_permit_or_employer_but_gets_the_hours_and_pay(payroll):
     from rag_catalog.core.waybill_registers import WaybillRegisters
 
@@ -67,7 +153,9 @@ def test_actual_worker_has_no_permit_or_employer_but_gets_the_hours_and_pay(payr
 
 def test_crew_rental_is_machine_specific_keeps_customer_label_and_pays_actual_worker(payroll):
     from io import BytesIO
+
     from openpyxl import load_workbook
+
     from rag_catalog.core.waybill_registers import WaybillRegisters
 
     j, service, tokens = payroll

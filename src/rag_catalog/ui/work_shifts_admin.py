@@ -6,8 +6,9 @@ from pathlib import Path
 
 from nicegui import run, ui
 
+from rag_catalog.core.shift_operations import CATEGORIES, LICENCES, MARKS, UTM_LIMITS, VEHICLE_CATEGORIES
+from rag_catalog.core.shift_payroll import PAY_DAYS, MonthlyPayroll, suggested_day
 from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
-from rag_catalog.core.shift_operations import CATEGORIES, VEHICLE_CATEGORIES, LICENCES, MARKS, UTM_LIMITS
 
 from .shift_comments import comment_button, show_comments
 from .state import _get_auth_db
@@ -292,7 +293,7 @@ async def show_assignment_review(journal, call, scope, org_name, report, on_save
                         await review()
 
                 with dialog:
-                    open_directory_editor(journal, call, {scope: org_name}, kind, saved, report,
+                    await open_directory_editor(journal, call, {scope: org_name}, kind, saved, report,
                                           references=refs, row=row)
             except Exception as exc:
                 report(exc)
@@ -404,7 +405,7 @@ def _crew_fields(journal, call, scope, row, report):
     return read
 
 
-def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
+async def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
                           references=(), employer_id=None):
     row = row or {}
     employee = kind == "employee"
@@ -413,6 +414,7 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
         return
     default_org = next(iter(organizations)) if len(organizations) == 1 else None
     existing_org = row["organization_ids"][0] if employee and row else row.get("organization_id")
+    card_days = await call(MonthlyPayroll(journal).card_days, row.get("username", "")) if employee else {}
     with ui.dialog() as editor, ui.card().classes("w-full max-w-lg").style("background: var(--rag-surface-strong)"):
         titles = {"employee": "Сотрудник", "organization": "Организация в путевом листе", "equipment": "Техника",
                   "partner": "Контрагент", "workplace": "Объект"}
@@ -472,6 +474,23 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                 show_periods(row["employment_periods"])
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
+            if card_days:
+                pay_day = ui.select({0: "По категории", **PAY_DAYS}, value=card_days.get(org.value, 0),
+                                    label="День выплаты зарплаты").classes("w-full")
+
+                def update_schedule():
+                    day = suggested_day(categories.value or [])
+                    hint = "По категории: " + PAY_DAYS[day] if day else "Не определён, выберите день"
+                    pay_day.set_options({0: hint, **PAY_DAYS}, value=pay_day.value)
+                    pay_day.set_visibility(org.value in card_days)
+
+                def switch_scope():
+                    pay_day.set_value(card_days.get(org.value, 0))
+                    update_schedule()
+
+                categories.on_value_change(update_schedule)
+                org.on_value_change(switch_scope)
+                update_schedule()
             read_docs,load_docs = licence_fields()
             load_docs(row.get("licences",{}))
             password = ui.input("Временный пароль", password=True, password_toggle_button=True).props(
@@ -508,7 +527,10 @@ def open_directory_editor(journal, call, organizations, kind, on_saved, report, 
                     value = (username.value or "").strip().lower()
                     if not row and name.value and not await _confirm_new_employee(journal, call, org.value, name.value):
                         return
+                    previous_day = card_days.get(org.value)
+                    changed = previous_day is not None and pay_day.value != previous_day
                     value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
+                                       pay_day=pay_day.value if changed else None, previous_day=previous_day,
                                        licences=read_docs(), username=value, display_name=name.value or "",
                                        employer_id=employer.value,
                                        hire_date=hire_date.value or "", password=password.value or "", create=not row,
@@ -615,8 +637,8 @@ async def show_shift_administration(state, journal):
         ui.notify(str(exc) if isinstance(exc, (ValueError, PermissionError)) else "Не удалось выполнить операцию",
                   type="negative", timeout=10000, close_button=True)
 
-    def reference_editor(row=None):
-        open_directory_editor(journal, call, organizations, (row or {}).get("kind", "organization"),
+    async def reference_editor(row=None):
+        await open_directory_editor(journal, call, organizations, (row or {}).get("kind", "organization"),
                               lambda org, value: refresh_references(), report, row=row, choose_kind=True)
 
     def selection_changed():
@@ -625,11 +647,11 @@ async def show_shift_administration(state, journal):
         edit_refs.set_enabled(count > 0)
         edit_refs.set_text(f"Изменить выбранные ({count})" if count > 1 else "Изменить")
 
-    def edit_selected():
+    async def edit_selected():
         selected = {r["id"] for r in refs.selected}
         rows = [r for r in refs.rows if r["id"] in selected]
         if len(rows) == 1:
-            reference_editor(rows[0])
+            await reference_editor(rows[0])
         elif not rows or len(rows) > 50 or any(r["kind"] != "equipment" or r["archived"] for r in rows):
             report(ValueError("Для группового изменения выберите до 50 действующих единиц техники"))
         elif len({r["organization_id"] for r in rows}) != 1:
@@ -677,7 +699,7 @@ async def show_shift_administration(state, journal):
             if not scope:
                 return
             row = await _employee_card(journal, call, scope, row)
-        open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
+        await open_directory_editor(journal, call, organizations, "employee", lambda org, value: refresh_employees(),
                               report, row=row, references=all_refs)
 
     async def edit_categories():
@@ -819,7 +841,7 @@ async def show_shift_administration(state, journal):
                 double_click(refs, "id", reference_editor)
                 selection_changed()
             with ui.tab_panel(employees_tab):
-                find_staff = ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props("clearable debounce=150").classes("w-full")
+                ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props("clearable debounce=150").classes("w-full")
                 with ui.row():
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
                     ui.button(icon="forum", on_click=lambda: directory_comments(True)).props(

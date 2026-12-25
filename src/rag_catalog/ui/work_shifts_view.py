@@ -20,14 +20,23 @@ from rag_catalog.core.shift_workplaces import label as workplace_label
 from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_issue
 
 from .shift_batch_dialog import show_batch_edit
-from .shift_comments import comment_button, show_comments
 from .shift_column_filters import active_filters, column_menu, journal_choices, restored_filters
-from .shift_trash_view import show_shift_trash
+from .shift_comments import comment_button, show_comments
 from .shift_payroll_view import open_payroll
+from .shift_trash_view import show_shift_trash
 from .state import PageState, _get_auth_db, _log_app_event, _username
-from .work_shifts_admin import (directory_card, edit_employment, event_signature, shift_signatures, load_shift_journal, open_directory_editor,
-                                show_assignment_review,
-                                show_month_sheet, show_shift_administration, show_shift_history)
+from .work_shifts_admin import (
+    directory_card,
+    edit_employment,
+    event_signature,
+    load_shift_journal,
+    open_directory_editor,
+    shift_signatures,
+    show_assignment_review,
+    show_month_sheet,
+    show_shift_administration,
+    show_shift_history,
+)
 from .work_shifts_documents import show_shift_waybill, show_waybill_library, show_waybill_registers
 from .work_shifts_pay import shift_work_editor
 
@@ -617,7 +626,7 @@ def render_work_shifts(state: PageState) -> None:
                             if org.value != scope or selected != current() or dialog.is_deleted:
                                 return
                             with editor_card:
-                                open_directory_editor(journal, call, {scope: organizations[scope]}, kind, saved, error,
+                                await open_directory_editor(journal, call, {scope: organizations[scope]}, kind, saved, error,
                                                       references=refs, row=record, employer_id=employer_id())
                         except Exception as exc:
                             error(exc)

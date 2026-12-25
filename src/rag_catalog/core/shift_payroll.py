@@ -1,22 +1,45 @@
 """Organization-scoped monthly management estimates; no transfers or payroll posting."""
 
 import calendar
+import hashlib
 import json
-from datetime import date
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
+from . import shift_pay_import, shift_time
 from .roles import can_use_payroll
-from . import shift_time
-from .shift_operations import HOURLY, TRIP_WORK, applicable_rates, automatic_hourly, number, trips_in_lines
+from .shift_operations import (
+    HOURLY,
+    TRIP_WORK,
+    VEHICLE_CATEGORIES,
+    applicable_rates,
+    automatic_hourly,
+    number,
+    trips_in_lines,
+)
 
 PAY_METHODS = {"tariff": "По тарифам", "salary": "Оклад", "hour": "За час", "trip": "За рейс"}
+PAY_DAYS = {15: "15-го", 25: "25-го"}
+ADVANCE_TYPES = {"advance": "Наличными", "card_advance": "На карту"}
 
 GROUPS = {"credit": "Начисление", "debit": "Удержание", "voluntary": "Добровольный взнос", "memo": "Справочно"}
 DEFAULT_TYPES = {
     "bonus": ("Премия", "credit"),
     "extra": ("Доплата", "credit"),
     "advance": ("Ранее выплаченный аванс", "debit"),
+    "card_advance": ("Аванс на карту", "debit"),
+    "card_salary": ("Зарплата на карту", "debit"),
+    "alimony": ("Алименты / исполнительный лист", "debit"),
+    "sick_pay": ("Больничный", "credit"),
+    "vacation_pay": ("Отпускные", "credit"),
+    "holiday_pay": ("Доплата за праздничный день", "credit"),
+    "compensation": ("Компенсация расходов", "credit"),
+    "termination": ("Расчёт при увольнении", "credit"),
+    "prior_credit": ("Долг организации за прошлый месяц", "credit"),
+    "prior_debt": ("Долг сотрудника за прошлый месяц", "debit"),
+    "loan": ("Погашение займа", "debit"),
+    "paid_other": ("Межрасчётная выплата", "debit"),
     "deduction": ("Удержание по документу", "debit"),
     "contribution": ("Взнос по заявлению", "voluntary"),
     "union": ("Профсоюзный взнос", "voluntary"),
@@ -45,6 +68,13 @@ def migrate(conn):
            since TEXT NOT NULL, until_month TEXT NOT NULL, basis TEXT NOT NULL, consent INTEGER NOT NULL,
            actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP)""",
         """CREATE INDEX IF NOT EXISTS shift_pay_period ON shift_pay_items(org,since)""",
+        """CREATE TABLE IF NOT EXISTS shift_pay_days (
+           org TEXT NOT NULL, employee TEXT NOT NULL, day INTEGER NOT NULL CHECK(day IN (15,25)),
+           actor TEXT NOT NULL, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(org,employee))""",
+        """CREATE TABLE IF NOT EXISTS shift_pay_prints (
+           id INTEGER PRIMARY KEY, org TEXT NOT NULL, month TEXT NOT NULL, pay_day INTEGER NOT NULL,
+           snapshot TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+        """CREATE INDEX IF NOT EXISTS shift_pay_print_period ON shift_pay_prints(org,month,pay_day,id)""",
         """CREATE TABLE IF NOT EXISTS shift_pay_stops (item INTEGER NOT NULL REFERENCES shift_pay_items(id),
            since TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(item,since))""",
         """CREATE TABLE IF NOT EXISTS shift_hour_prices (
@@ -57,8 +87,13 @@ def migrate(conn):
         conn.execute("INSERT INTO shift_hour_prices SELECT * FROM shift_hour_prices_limited")
         conn.execute("DROP TABLE shift_hour_prices_limited")
     conn.execute("CREATE INDEX IF NOT EXISTS shift_hour_latest ON shift_hour_prices(shift_id,component,id)")
-    if "basis_points" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_pay_items)")}:
-        conn.execute("ALTER TABLE shift_pay_items ADD COLUMN basis_points INTEGER NOT NULL DEFAULT 0")
+    fields = {r["name"] for r in conn.execute("PRAGMA table_info(shift_pay_items)")}
+    for column, definition in (("basis_points", "INTEGER NOT NULL DEFAULT 0"), ("issued_on", "TEXT"),
+                               ("pay_day", "INTEGER"), ("receipt_key", "TEXT"), ("import_row", "INTEGER")):
+        if column not in fields:
+            conn.execute(f"ALTER TABLE shift_pay_items ADD COLUMN {column} {definition}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS shift_receipt_key ON shift_pay_items(org,receipt_key)")
+    conn.execute("CREATE INDEX IF NOT EXISTS shift_advance_date ON shift_pay_items(org,issued_on)")
     if "method" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_salaries)")}:
         conn.execute("""ALTER TABLE shift_salaries ADD COLUMN method TEXT NOT NULL DEFAULT 'salary'
                         CHECK(method IN ('salary','hour','trip','tariff'))""")
@@ -76,6 +111,56 @@ def period(value):
 
 def _cents(value):
     return int(100 * number(value, 2, 999999999, "Укажите положительную сумму в рублях с точностью до копейки"))
+
+
+def suggested_day(categories):
+    driving = bool(VEHICLE_CATEGORIES.keys() & set(categories))
+    office = bool({"office", "engineer", "builder", "mechanic", "cleaner", "manager"} & set(categories))
+    return None if driving == office else 25 if driving else 15
+
+
+def advance_period(issued_on, day):
+    """The first payday strictly after issue pays the preceding calendar month."""
+    if type(day) is not int or day not in PAY_DAYS:
+        raise ValueError("Укажите день зарплаты: 15-е или 25-е")
+    try:
+        issued = date.fromisoformat(issued_on)
+        if issued.isoformat() != issued_on or not 1 < issued.year < 9999:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("Укажите дату выдачи аванса") from None
+    earned = issued if issued.day >= day else issued.replace(day=1) - timedelta(days=1)
+    return earned.isoformat()[:7]
+
+
+def payday(month, day):
+    first = period(month)
+    return (first.replace(day=28) + timedelta(days=4)).replace(day=day).isoformat()
+
+
+def payment_days(conn, org):
+    categories = {}
+    for key, category in conn.execute("SELECT employee,category FROM shift_staff_categories WHERE organization_id=?", (org,)):
+        categories.setdefault(key, set()).add(category)
+    days = {key: suggested_day(cats) for key, cats in categories.items()}
+    days.update(conn.execute("SELECT employee,day FROM shift_pay_days WHERE org=?", (org,)))
+    return days
+
+
+def save_day(conn, user, org, employee, day, previous):
+    if not can_use_payroll(user, org):
+        raise PermissionError("Изменить день выплаты можно только с доступом к зарплате")
+    if type(day) is not int or day not in (0, *PAY_DAYS):
+        raise ValueError("Выберите день выплаты")
+    row = conn.execute("SELECT day FROM shift_pay_days WHERE org=? AND employee=?", (org, employee)).fetchone()
+    if (row[0] if row else 0) != previous:
+        raise ValueError("День выплаты уже изменён. Откройте карточку заново.")
+    if day:
+        conn.execute("""INSERT INTO shift_pay_days(org,employee,day,actor) VALUES (?,?,?,?)
+            ON CONFLICT(org,employee) DO UPDATE SET day=excluded.day,actor=excluded.actor,stamp=CURRENT_TIMESTAMP""",
+            (org, employee, day, user["username"]))
+    else:
+        conn.execute("DELETE FROM shift_pay_days WHERE org=? AND employee=?", (org, employee))
 
 
 def _method(setting):
@@ -115,6 +200,47 @@ def reset_changed_prices(conn, old, updated, actor):
                              (old["id"], component, actor))
 
 
+def _print_snapshot(people, items, hourly, trips, piecework):
+    """Track changes to each employee's slip even when two corrections cancel out."""
+    parts = {k: [] for k in people}
+    for row in items:
+        if not row["stopped"] and row["kind"] != "memo":
+            parts[row["employee"]].append([row["id"], row["calculated"]])
+    for row in hourly + trips + piecework:
+        if row.get("status", "approved") == "approved":
+            parts[row["employee"]].append(row)
+    result = {}
+    for key, p in people.items():
+        payload = json.dumps([p, parts[key]], sort_keys=True, ensure_ascii=False).encode()
+        result[key] = dict(name=p["name"], day=p["pay_day"] or 0, due=p["due"], debt=p["debt"],
+                           digest=hashlib.sha256(payload).hexdigest())
+    return result
+
+
+def print_group(sheet, day, employee=None):
+    if employee is not None:
+        return {employee: sheet["snapshot"].get(employee)}
+    return {k: v for k, v in sheet["snapshot"].items() if day == -1 or v["day"] == day}
+
+
+def statement_changes(sheet, day):
+    previous = sheet["prints"].get(day)
+    if not previous:
+        return []
+    old = previous["snapshot"]
+    new = print_group(sheet, day)
+    changes = []
+    for key in old.keys() | new.keys():
+        if old.get(key) != new.get(key):
+            change = "Добавлен" if key not in old else "Исключён" if key not in new else "Изменён"
+            changes.append(((new.get(key) or old[key])["name"], change))
+    return sorted(changes)
+
+
+class DuplicateAdvance(ValueError):
+    """A second identical payment requires separate confirmation."""
+
+
 class MonthlyPayroll:
     def __init__(self, journal):
         self.journal = journal
@@ -144,6 +270,90 @@ class MonthlyPayroll:
         with self.journal._connection() as conn:
             people.update(conn.execute("SELECT id,name FROM shift_staff WHERE organization_id=? AND archived=0", (org,)))
         return people
+
+    def card_days(self, token, employee):
+        user = self.journal.auth.get_user_by_session(token)
+        if not can_use_payroll(user):
+            return {}
+        scopes = dict.fromkeys(self._organizations(user), 0)
+        with self.journal._connection() as conn:
+            for org, day in conn.execute("SELECT org,day FROM shift_pay_days WHERE employee=?", (employee,)):
+                if org in scopes:
+                    scopes[org] = day
+        return scopes
+
+    def advance_options(self, token, org):
+        people = self.employees(token, org)
+        with self.journal._connection() as conn:
+            days = payment_days(conn, org)
+        return {key: (name, days.get(key)) for key, name in sorted(people.items(), key=lambda p: p[1].casefold())}
+
+    def record_advance(self, token, org, employee, issued_on, amount, *, day, channel, receipt_key,
+                       basis="", allow_duplicate=False):
+        actor = self._manager(token, org)["username"]
+        month = advance_period(issued_on, day)
+        if issued_on > date.today().isoformat():
+            raise ValueError("Дата выдачи аванса ещё не наступила")
+        if not employee or channel not in ADVANCE_TYPES:
+            raise ValueError("Выберите сотрудника и способ выдачи")
+        if not isinstance(receipt_key, str) or not 1 <= len(receipt_key) <= 64:
+            raise ValueError("Откройте форму аванса заново")
+        cents = _cents(amount)
+        basis = str(basis or "").strip()
+        if len(basis) > 300:
+            raise ValueError("Укажите основание до 300 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute("""SELECT employee,issued_on,cents,pay_day,type_id,basis FROM shift_pay_items
+                                       WHERE org=? AND receipt_key=?""", (org, receipt_key)).fetchone()
+            if previous:
+                if tuple(previous) != (employee, issued_on, cents, day, channel, basis):
+                    raise ValueError("Выдача уже записана. Обновите журнал.")
+                return month
+            name = self._name(conn, org, employee)
+            expected = payment_days(conn, org).get(employee)
+            if expected and day != expected:
+                raise ValueError("День выплаты не совпадает с карточкой. Откройте форму заново.")
+            if channel == "card_advance" and conn.execute("""
+                    SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND since=? AND type_id=?
+                    AND import_row IS NOT NULL AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
+                    """, (org, employee, month, channel)).fetchone():
+                raise ValueError("Аванс на карту уже учтён за месяц из 1С. Сверьте его перед изменением.")
+            if allow_duplicate is not True and conn.execute("""
+                    SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND issued_on=? AND cents=?
+                    AND type_id=? AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
+                    """, (org, employee, issued_on, cents, channel)).fetchone():
+                raise DuplicateAdvance("Аванс на ту же дату и сумму уже записан. Проверьте повторную выдачу.")
+            conn.execute("""INSERT INTO shift_pay_items (org,employee,name,type_id,label,kind,cents,since,until_month,
+                         basis,consent,actor,issued_on,pay_day,receipt_key) VALUES (?,?,?,?,?,'debit',?,?,?,?,0,?,?,?,?)""",
+                         (org, employee, name, channel, "Аванс наличными" if channel == "advance" else "Аванс на карту",
+                          cents, month, month, basis, actor, issued_on, day, receipt_key))
+        return month
+
+    def import_payments(self, token, org, month, content, *, include_writs=False, expected=None, selected=None):
+        user = self._manager(token, org)
+        period(month)
+        report = shift_pay_import.parse(content)
+        if report["month"] != month:
+            raise ValueError(f'В файле зарплата за {report["month"]}. Выберите этот расчётный месяц.')
+        employees = self.employees(token, org)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN" if expected is None else "BEGIN IMMEDIATE")
+            result = shift_pay_import.reconcile(conn, org, report, employees, include_writs is True)
+            if expected is None:
+                return result
+            if result != expected:
+                raise ValueError("Данные изменились. Проверьте выгрузку повторно.")
+            chosen = set(selected or ())
+            rows = [r for r in result["rows"] if not r["reason"] and (r["row"], r["kind"]) in chosen]
+            if not rows or len(chosen) != len(rows):
+                raise ValueError("Выберите проверенные выплаты")
+            conn.executemany("""INSERT INTO shift_pay_items
+                    (org,employee,name,type_id,label,kind,cents,since,until_month,basis,consent,actor,import_row)
+                    VALUES(?,?,?,?,?,'debit',?,?,?,?,0,?,?)""", [
+                (org, r["employee"], employees[r["employee"]], r["kind"], DEFAULT_TYPES[r["kind"]][0],
+                 r["cents"], month, month, r["basis"], user["username"], r["row"]) for r in rows])
+            return len(rows)
 
     def save_time_type(self, token, org, **fields):
         actor = self._manager(token, org)["username"]
@@ -270,6 +480,10 @@ class MonthlyPayroll:
     ):
         user = self._manager(token, org)
         period(month)
+        if type_id in (*ADVANCE_TYPES, "card_salary", "alimony") and (monthly or percent is not None):
+            raise ValueError("Укажите фактическую сумму за один месяц без повторения")
+        if type_id == "card_advance":
+            raise ValueError("Запишите аванс по дате выдачи")
         end = until if monthly else month
         if end and period(end) < period(month):
             raise ValueError("Конец периода раньше начала")
@@ -284,6 +498,11 @@ class MonthlyPayroll:
             options = self.types(conn, org)
             if type_id not in options:
                 raise ValueError("Вид операции не найден")
+            if type_id in ("card_salary", "alimony") and conn.execute("""
+                    SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND since=? AND type_id=?
+                    AND import_row IS NOT NULL AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
+                    """, (org, employee, month, type_id)).fetchone():
+                raise ValueError("Сумма уже учтена из 1С. Сверьте запись в начислениях и удержаниях.")
             label, kind = options[type_id]
             if bps and kind not in ("debit", "voluntary"):
                 raise ValueError("Процент от начисленного заработка применяется только к удержанию или взносу")
@@ -361,6 +580,7 @@ class MonthlyPayroll:
         people = {}
         hourly = []
         by_trip = []
+        piecework = []
         rate_cache = {}
 
         def person(key, name):
@@ -371,11 +591,22 @@ class MonthlyPayroll:
                     repair_minutes=0, pending_repair=0, unpriced=0, other_time={},
                     method="tariff", rate=None, since="", pay_revision=None,
                     trips=0, pending_trips=0, missing_trips=0, unpriced_trips=0,
+                    advance=0, card_advance=0, card_salary=0, alimony=0, receipt_days=set(),
                 ),
             )
 
         with self.journal._connection() as conn:
             conn.execute("BEGIN")
+            schedule = payment_days(conn, org)
+            prints = {r["pay_day"]: dict(id=r["id"], snapshot=json.loads(r["snapshot"]))
+                      for r in conn.execute("""SELECT * FROM shift_pay_prints WHERE id IN (
+                          SELECT max(id) FROM shift_pay_prints WHERE org=? AND month=? GROUP BY pay_day)""",
+                          (org, month))}
+            advances = [dict(r) for r in conn.execute("""
+                SELECT i.id,i.name,i.issued_on,i.pay_day,i.cents,i.label,i.since,i.actor,i.basis,
+                       EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since) AS stopped
+                FROM shift_pay_items i WHERE org=? AND issued_on BETWEEN ? AND ? ORDER BY issued_on DESC,id DESC
+                """, (org, str(first), str(first.replace(day=days_count))))]
             norm = conn.execute(
                 "SELECT id,days FROM shift_pay_norms WHERE org=? AND month=? ORDER BY id DESC LIMIT 1",
                 (org, month),
@@ -414,6 +645,8 @@ class MonthlyPayroll:
                 # The personal method replaces ordinary work, not additional time types.
                 if p["method"] == "tariff" and approved:
                     p["piece"] += sum(line["amount"] for line in lines)
+                    piecework.extend(dict(employee=r["employee"], day=r["work_date"], bill=r["waybill_number"],
+                                          workplace=r["workplace"], line=line) for line in lines)
                 key = (r["work_date"], r["equipment"], r["workplace"])
                 if key not in rate_cache:
                     legacy = {(v["work_key"], v["unit"]): v for v in applicable_rates(conn, org, *key)
@@ -451,7 +684,7 @@ class MonthlyPayroll:
                             p["missing_trips"] += 1
                         else:
                             p["piece"] += amount
-                    by_trip.append(dict(shift_id=r["id"], name=p["name"], day=r["work_date"],
+                    by_trip.append(dict(shift_id=r["id"], employee=r["employee"], name=p["name"], day=r["work_date"],
                                         bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
                                         trips=trips, status=r["status"], price=trip_price, amount=amount,
                                         since=since, personal=p["method"] == "trip"))
@@ -469,7 +702,7 @@ class MonthlyPayroll:
                             p["unpriced"] += minutes
                         else:
                             p["piece"] += amount
-                    hourly.append(dict(shift_id=r["id"], revision=r["revision"], component=component,
+                    hourly.append(dict(shift_id=r["id"], employee=r["employee"], revision=r["revision"], component=component,
                                        label=payable[component]["label"],
                                        per_minute=bool(rate and rate["unit"] == "minute" and not manual and not personal),
                                        name=p["name"], day=r["work_date"], shift_number=r["shift_number"],
@@ -487,8 +720,12 @@ class MonthlyPayroll:
                 )
             ]
             for r in items:
+                r.pop("receipt_key")
                 if not r["stopped"]:
-                    person(r["employee"], r["name"])[r["kind"]] += r["cents"]
+                    p = person(r["employee"], r["name"])
+                    p[r["kind"]] += r["cents"]
+                    if r["pay_day"]:
+                        p["receipt_days"].add(r["pay_day"])
             types = self.types(conn, org)
             time_types = shift_time.kinds(conn, org)
             time_rates = [dict(r) for r in conn.execute("""SELECT * FROM shift_time_rates WHERE id IN (
@@ -523,8 +760,47 @@ class MonthlyPayroll:
                     r["earnings"] = p["base"] + p["credit"]
                     r["calculated"] = (r["earnings"] * r["basis_points"] + 5000) // 10000
                     p[r["kind"]] += r["calculated"]
-        for p in people.values():
-            p["estimate"] = None if p["base"] is None else p["base"] + p["credit"] - p["debit"] - p["voluntary"]
-        return dict(people=people, items=items, days=days, norm_id=norm["id"] if norm else None,
+            if not r["stopped"] and r["type_id"] in (*ADVANCE_TYPES, "card_salary", "alimony"):
+                people[r["employee"]][r["type_id"]] += r["calculated"] or 0
+        for key, p in people.items():
+            saved = p.pop("receipt_days")
+            day = schedule.get(key)
+            p["day_conflict"] = len(saved) > 1 or bool(day and saved and day not in saved)
+            p["pay_day"] = None if p["day_conflict"] else day or next(iter(saved), None)
+            p["pay_date"] = payday(month, p["pay_day"]) if p["pay_day"] else None
+            p["other_debit"] = p["debit"] - sum(p[k] for k in (*ADVANCE_TYPES, "card_salary", "alimony"))
+            p["gross"] = None if p["base"] is None else p["base"] + p["credit"]
+            net = None if p["gross"] is None else p["gross"] - p["debit"] - p["voluntary"]
+            p["estimate"] = net
+            p["due"] = None if net is None else max(0, net)
+            p["debt"] = None if net is None else max(0, -net)
+        return dict(people=people, items=items, advances=advances, piecework=piecework, prints=prints,
+                    snapshot=_print_snapshot(people, items, hourly, by_trip, piecework),
+                    days=days, norm_id=norm["id"] if norm else None,
                     types=types, rates=rates, hourly=hourly, by_trip=by_trip,
                     time_types=time_types, time_rates=time_rates)
+
+    def prepare_statement(self, token, org, month, day, *, expected, previous):
+        """Record a print revision, not an approval or a payment."""
+        actor = self._manager(token, org)["username"]
+        if day not in (-1, 0, *PAY_DAYS):
+            raise ValueError("Выберите группу выплаты")
+        sheet = self.sheet(token, org, month)
+        group = print_group(sheet, day)
+        if group != expected:
+            raise ValueError("Расчёт изменился. Обновите ведомость и проверьте суммы перед печатью.")
+        if not group:
+            raise ValueError("Нет сотрудников для этой ведомости")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            latest = conn.execute("""SELECT id,snapshot FROM shift_pay_prints
+                                     WHERE org=? AND month=? AND pay_day=? ORDER BY id DESC LIMIT 1""",
+                                  (org, month, day)).fetchone()
+            if latest and json.loads(latest["snapshot"]) == group:
+                sheet["print_id"] = latest["id"]
+            elif (latest["id"] if latest else None) != previous:
+                raise ValueError("Уже сформирована другая версия. Обновите расчёт.")
+            else:
+                sheet["print_id"] = conn.execute("""INSERT INTO shift_pay_prints(org,month,pay_day,snapshot,actor)
+                    VALUES(?,?,?,?,?)""", (org, month, day, json.dumps(group, ensure_ascii=False), actor)).lastrowid
+        return sheet

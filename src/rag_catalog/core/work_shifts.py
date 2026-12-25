@@ -14,9 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import shift_operations as ops
-from . import shift_time
-from . import shift_workplaces
-from . import shift_payroll
+from . import shift_payroll, shift_time, shift_workplaces
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
@@ -1318,7 +1316,7 @@ class WorkShiftJournal:
         return result
 
     def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None,
-                      employer_id=None, **data) -> str:
+                      employer_id=None, pay_day=None, previous_day=0, **data) -> str:
         user = self._user(token)
         org = data.get("organization_id", "default")
         if categories is not None and (not isinstance(categories,list) or any(c not in ops.CATEGORIES for c in categories)):
@@ -1347,6 +1345,8 @@ class WorkShiftJournal:
                 raise _employment_conflict(shift)
 
         def save_details(conn, key):
+            if pay_day is not None:
+                shift_payroll.save_day(conn, user, org, key, pay_day, previous_day)
             if employer_id is not None:
                 # Check inside the same write transaction as the card, including stale open forms.
                 if not data.get("create") and conn.execute("""
