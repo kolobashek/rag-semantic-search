@@ -361,9 +361,11 @@ def _crew_fields(journal, call, scope, row, report):
             report(exc)
             return
 
-        def add(company=None, employee=None):
+        def add(company=None, employee=None, provider=None):
             with panel, ui.row().classes("w-full items-center gap-2 flex-nowrap") as line:
                 with ui.column().classes("grow min-w-0 gap-1"):
+                    if provider:
+                        ui.label(f"Арендодатель: {provider}").classes("text-sm")
                     issuer = ui.select(companies, label="Организация в путевом листе",
                                        value=company).classes("w-full")
                     person = ui.select(people, label="Исполнитель по аренде", value=employee,
@@ -382,7 +384,7 @@ def _crew_fields(journal, call, scope, row, report):
             companies.setdefault(item["company_id"], item["company"] + " (архив)")
             people.setdefault(item["employee"], "Сотрудник недоступен")
         for item in existing:
-            add(item["company_id"], item["employee"])
+            add(item["company_id"], item["employee"], item.get("provider"))
         if not existing:
             add()
         loaded = True

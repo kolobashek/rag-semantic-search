@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from . import shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
+from . import shift_crew, shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
 from . import shift_operations as ops
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
@@ -27,7 +27,7 @@ REFERENCE_LABELS = {"organization": "Организации", "equipment": "Те
 _WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
 _TIME_RANGES = {"hours", "repair", "extra_time", "breaks"}
 _RANGE_FIELDS = _TIME_RANGES | {"trips", "tonnes", "unloaded_tonnes"}
-AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", *TEXT_FIELDS,
+AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", "crew_rental_id", *TEXT_FIELDS,
                 "work_minutes", "workplace_parts", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 _SORT_SQL = {
@@ -76,11 +76,11 @@ def _journal_reviews(conn, where, params):
     rows = conn.execute(f"""
         SELECT s.id, s.employee LIKE 'unresolved:%' AS unresolved,
                max(c.body LIKE 'Проверить:%') AS needs_check
-        FROM (SELECT id, organization_id, employee FROM shifts
+        FROM (SELECT id, organization_id, employee, crew_rental_id FROM shifts
               WHERE status <> 'approved' AND {where}) AS s
         LEFT JOIN shift_comments AS c ON c.organization_id=s.organization_id
             AND c.kind='shift' AND c.target=CAST(s.id AS TEXT) AND c.author LIKE 'import:%'
-            AND (c.body LIKE 'Проверить:%' OR c.body LIKE 'Кадры:%')
+            AND (c.body LIKE 'Проверить:%' OR (s.crew_rental_id IS NULL AND c.body LIKE 'Кадры:%'))
         WHERE c.id IS NOT NULL OR s.employee LIKE 'unresolved:%'
         GROUP BY s.id""", params)
     return {row["id"]: "unresolved" if row["unresolved"] else "check" if row["needs_check"] else "hr"
@@ -401,6 +401,7 @@ class WorkShiftJournal:
                 ON shift_crew_rentals(equipment_id,company_id,employee) WHERE closed_at=''""")
             if "crew_rental_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
                 conn.execute("ALTER TABLE shifts ADD COLUMN crew_rental_id INTEGER REFERENCES shift_crew_rentals(id)")
+            shift_crew.migrate(conn)
             ops.migrate(conn)
             shift_workplaces.migrate(conn)
             shift_time.migrate(conn)
@@ -480,18 +481,21 @@ class WorkShiftJournal:
             result = {k:v for k,v in result.items() if k in members}
         return result
 
-    def shift_people(self, token, *, organization_id, organization, work_date):
+    def shift_people(self, token, *, organization_id, organization, work_date, include_crew=False):
         """Return the journal directory and the narrower roster for the waybill."""
         user = self._user(token)
         if not organization_id:
-            return {}, {}
+            return ({}, {}, {}) if include_crew else ({}, {})
         people = self.users(token, organization_id=organization_id)
-        roster = {}
+        roster, rentals = {}, {}
         if organization and work_date:
             with self._connection() as conn:
                 eligible = self._eligible_staff(conn, organization_id, organization, _day(work_date))
+                if include_crew and _manager(user, organization_id):
+                    rentals = shift_crew.active(conn, organization_id, organization, work_date)
             roster = people if eligible is None else {k: v for k, v in people.items() if k in eligible}
-        return (people if _manager(user, organization_id) else roster), roster
+        result = (people if _manager(user, organization_id) else roster), roster
+        return (*result, rentals) if include_crew else result
 
     @staticmethod
     def _eligible_staff(conn, org, organization, day):
@@ -510,14 +514,32 @@ class WorkShiftJournal:
             (ref["id"], day, day))}
 
     @staticmethod
-    def _crew(conn, org, company, equipment):
-        return {r["employee"]: r["id"] for r in conn.execute("""
-            SELECT l.id,l.employee FROM shift_crew_rentals l
-            JOIN shift_references e ON e.id=l.equipment_id
-            JOIN shift_references c ON c.id=l.company_id
-            WHERE e.kind='equipment' AND e.organization_id=? AND e.name_key=? AND e.archived=0
-              AND c.kind='organization' AND c.organization_id=? AND c.name_key=? AND c.archived=0
-              AND l.closed_at=''""", (org, equipment.strip().casefold(), org, company.strip().casefold()))}
+    def _crew(conn, org, company, equipment, day):
+        return shift_crew.active(conn, org, company, day, equipment).get(equipment.strip().casefold(), {})
+
+    def _rental_entries(self, conn, user, selections):
+        rows = self._batch_rows(conn, user, selections)
+        entries = []
+        for row in rows:
+            try:
+                item = shift_crew.inspect_row(conn, row, self._check_assignment)
+                self._employee_name(conn, user, row["organization_id"], item["employee"])
+            except ValueError as exc:
+                raise ValueError(f'Смена №{row["id"]}: {exc}') from exc
+            entries.append(item)
+        return rows[0]["organization_id"], entries
+
+    def rental_preview(self, token, selections):
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            return self._rental_entries(conn, self._user(token), selections)[1]
+
+    def bind_rental(self, token, selections, provider_id):
+        user = self._user(token)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            org, entries = self._rental_entries(conn, user, selections)
+            return shift_crew.bind(conn, org, entries, provider_id, user, self._event)
 
     def _replace_crew(self, conn, user, org, equipment_id, pairs):
         if not _manager(user, org):
@@ -599,14 +621,16 @@ class WorkShiftJournal:
         values = (employer_id, start, end, user["username"], datetime.now(timezone.utc).isoformat())
         if old:
             # Only guard dates covered by this period. Rehires and concurrent employers are independent.
-            affected = conn.execute("""SELECT id,work_date,waybill_number,organization FROM shifts
+            affected = conn.execute("""SELECT id,work_date,waybill_number,organization,
+                EXISTS(SELECT 1 FROM shift_crew_rentals l WHERE l.id=shifts.crew_rental_id
+                       AND l.employee=? AND l.provider_id=?) AS supplied FROM shifts
                 WHERE organization_id=? AND deleted=0 AND status='approved' AND (employee=? OR assigned_employee=?)
                 AND work_date>=? AND (?='' OR work_date<=?)
                 AND (?<>? OR work_date<? OR (?<>'' AND work_date>?)) ORDER BY work_date,id""",
-                (organization_id, employee, employee, old["hired_on"], old["dismissed_on"], old["dismissed_on"],
+                (employee, old["employer_id"], organization_id, employee, employee, old["hired_on"], old["dismissed_on"], old["dismissed_on"],
                  employer_id, old["employer_id"], start, end, end))
             for shift in affected:
-                if shift["organization"].strip().casefold() == old["name_key"]:
+                if shift["supplied"] or shift["organization"].strip().casefold() == old["name_key"]:
                     raise _employment_conflict(shift)
             conn.execute("""UPDATE shift_employment_periods SET employer_id=?,hired_on=?,dismissed_on=?,
                 updated_by=?,updated_at=?,revision=revision+1 WHERE id=?""", (*values, period_id))
@@ -681,7 +705,7 @@ class WorkShiftJournal:
         result = dict(people=[], more=len(matches) > 5, machine_issue="")
         with self._connection() as conn:
             roster = self._eligible_staff(conn, org, organization, day)
-            crew = self._crew(conn, org, organization, equipment) if equipment else {}
+            crew = self._crew(conn, org, organization, equipment, day) if equipment else {}
             ref = conn.execute("""SELECT equipment_category,licence_kind,licence_mark FROM shift_references
                 WHERE organization_id=? AND kind='equipment' AND name_key=? AND archived=0""",
                 (org, equipment.casefold())).fetchone() if equipment else None
@@ -840,7 +864,7 @@ class WorkShiftJournal:
         rental_id = None
         if (vehicle and manager and eligible is not None and values[key] not in eligible
                 and checks[0][1] == values["equipment"]):
-            rental_id = self._crew(conn, org, values["organization"], checks[0][1]).get(values[key])
+            rental_id = self._crew(conn, org, values["organization"], checks[0][1], day).get(values[key])
         if approving and values.get("crew_rental_id") != rental_id:
             raise ValueError("Условия аренды с экипажем изменились. Проверьте назначение в карточке техники.")
         if not manager and (values["assigned_employee"] or values["assigned_equipment"]):
@@ -1411,8 +1435,10 @@ class WorkShiftJournal:
                 ORDER BY kind,name""", (int(archived), bool(user.get("is_platform_admin")), json.dumps(keys)))]
             equipment = {r["id"]: r for r in rows if r["kind"] == "equipment" and _manager(user, r["organization_id"])}
             if equipment:
-                for item in conn.execute("""SELECT l.equipment_id,l.company_id,l.employee,c.name AS company,c.archived
+                for item in conn.execute("""SELECT l.equipment_id,l.company_id,l.employee,c.name AS company,c.archived,
+                        p.name AS provider
                         FROM shift_crew_rentals l JOIN shift_references c ON c.id=l.company_id
+                        LEFT JOIN shift_references p ON p.id=l.provider_id
                         WHERE l.closed_at='' AND l.equipment_id IN (SELECT value FROM json_each(?)) ORDER BY l.id""",
                         (json.dumps(list(equipment)),)):
                     equipment[item["equipment_id"]].setdefault("crew_rentals", []).append(dict(item))

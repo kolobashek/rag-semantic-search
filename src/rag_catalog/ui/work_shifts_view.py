@@ -22,6 +22,7 @@ from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_is
 from .shift_batch_dialog import show_batch_edit
 from .shift_column_filters import active_filters, column_menu, journal_choices, restored_filters
 from .shift_comments import comment_button, show_comments
+from .shift_crew_view import show_crew_rental
 from .shift_grid_view import GRID_CSS, show_shift_grid
 from .shift_payroll_view import open_payroll
 from .shift_trash_view import show_shift_trash
@@ -259,10 +260,11 @@ def render_work_shifts(state: PageState) -> None:
             "print": status is not None,
             "draft": can_change and states <= {"submitted", "approved"},
         }
+        allowed["rental"] = allowed["grid"]
         for key, button in action_buttons.items():
             if key == "batch":
                 button.set_visibility(multiple)
-            elif key == "grid":
+            elif key in ("grid", "rental"):
                 button.set_visibility(allowed[key])
             elif key in ("open", "edit", "copy", "history", "attachments", "comments", "waybill", "print"):
                 button.set_visibility(not multiple)
@@ -527,7 +529,7 @@ def render_work_shifts(state: PageState) -> None:
                 org.set_enabled(new and not copying and len(organizations) > 1)
                 org.set_visibility(len(organizations) > 1)
                 picker_actions = {}
-                people_options, roster, permits = {}, {}, {}
+                people_options, roster, permits, rental_drivers = {}, {}, {}, {}
                 review_buttons, searches = [], {}
                 retained = {}
                 pairing = False
@@ -946,10 +948,8 @@ def render_work_shifts(state: PageState) -> None:
                     possible_eqs = sorted(k for k in eqs if manager or not who or allowed(who,k))
                     assigned = inputs["assigned_employee"]
                     assigned_machine = (inputs["assigned_equipment"].value or which) if vehicle else None
-                    crew = {item["employee"] for item in eqs.get(assigned_machine, {}).get("crew_rentals", ())
-                            if manager and assigned_machine == which and not item["archived"]
-                            and item["company"] == inputs["organization"].value
-                            and item["employee"] in people_options and item["employee"] not in roster}
+                    crew = {person for person in rental_drivers.get((assigned_machine or "").casefold(), {})
+                            if manager and assigned_machine == which and person in people_options and person not in roster}
                     options = dict(roster)
                     for person in sorted(crew, key=people_options.get):
                         options[person] = people_options[person].removesuffix(" (без входа)") + " · аренда с экипажем"
@@ -961,8 +961,9 @@ def render_work_shifts(state: PageState) -> None:
                         assigned.set_options(candidates, value=assigned.value if assigned.value in candidates else None)
                     if machine.options!=possible_eqs or machine.value!=which:
                         machine.set_options(possible_eqs,value=which)
-                    rental_note.set_visibility(bool(other_person.value and assigned.value in crew))
-                    if other_person.value and assigned.value in crew:
+                    leased = (assigned.value if other_person.value else who) in crew
+                    rental_note.set_visibility(leased)
+                    if leased:
                         rental_note.set_text("Исполнитель по аренде для реестра. У фактического машиниста "
                                              "не подтверждён допуск на дату смены."
                                              if who and not allowed(who, which) else "Исполнитель по аренде для реестра.")
@@ -1011,7 +1012,8 @@ def render_work_shifts(state: PageState) -> None:
                 for button in review_buttons:
                     button.set_visibility(manager)
                 try:
-                    people, eligible = await call(journal.shift_people, organization_id=scope, organization=company, work_date=day)
+                    people, eligible, rentals = await call(journal.shift_people, organization_id=scope,
+                                                         organization=company, work_date=day, include_crew=True)
                     marks = await call(journal.qualifications, scope, work_date=day) if ready else {}
                 except Exception as exc:
                     if version == roster_version:
@@ -1026,6 +1028,8 @@ def render_work_shifts(state: PageState) -> None:
                     current = (state.current_user or {}).get("username")
                 assigned = row.get("assigned_employee") if initial else substitute.value
                 people_options, roster = people, eligible
+                rental_drivers.clear()
+                rental_drivers.update(rentals)
                 permits.clear()
                 permits.update(marks)
                 pairing = True
@@ -1137,6 +1141,8 @@ def render_work_shifts(state: PageState) -> None:
                                  f"Отражён для заказчика: {row['assigned_employee_name']}").classes("text-sm break-words")
                     if row.get("conflict"):
                         ui.label(f"Пересечения: {row['conflict']}").classes("text-negative")
+                    if row.get("crew_rental_id"):
+                        ui.label("Аренда с экипажем").classes("text-primary text-sm")
                     if row.get("review_required"):
                         ui.label("Проверить: есть замечания к импорту в комментариях смены").classes("text-warning")
                     elif row.get("hr_review"):
@@ -1511,6 +1517,9 @@ def render_work_shifts(state: PageState) -> None:
             </q-badge>
             <q-badge v-else-if="props.row.hr_review" outline color="grey" label="Кадры">
               <q-tooltip>Нет периода работы у указанного работодателя</q-tooltip>
+            </q-badge>
+            <q-badge v-if="props.row.crew_rental_id" outline color="primary" label="Аренда">
+              <q-tooltip>Аренда с экипажем</q-tooltip>
             </q-badge></q-td>''')
         table.add_slot("body-cell-conflict", """<q-td :props="props"><q-badge v-if="props.row.conflict"
             color="negative" :label="props.row.conflict" /></q-td>""")
@@ -1535,6 +1544,8 @@ def render_work_shifts(state: PageState) -> None:
                     on_click=lambda: show_batch_edit(journal, call, selection(), refresh, error)).props("no-caps")
                 action_buttons["grid"] = ui.button("Изменить таблицей", icon="table_chart", on_click=lambda:
                     show_shift_grid(journal, call, managed_orgs, refresh, error, selection())).props("outline no-caps")
+                action_buttons["rental"] = ui.button("Привязать аренду", icon="handshake", on_click=lambda:
+                    show_crew_rental(journal, call, selection(), refresh, error)).props("outline no-caps")
                 action_buttons["delete"] = ui.button("Удалить смену", icon="delete_outline", color="negative",
                     on_click=lambda: change("delete")).props("outline no-caps")
                 action_buttons["comments"] = ui.button("Комментарии", icon="forum", on_click=comments).props(
