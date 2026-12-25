@@ -838,6 +838,10 @@ def render_work_shifts(state: PageState) -> None:
                 return not new and all((inputs[key].value or "") == row[key] for key in
                                    ("organization", "work_date", "entry_type", "equipment", "assigned_equipment"))
 
+            def can_wait_for_driver():
+                return (org.value in managed_orgs and inputs["entry_type"].value == "vehicle"
+                        and (new or (row["status"] == "draft" and row["employee"].startswith("unresolved:"))))
+
             async def save():
                 nonlocal saving
                 if saving:
@@ -853,7 +857,9 @@ def render_work_shifts(state: PageState) -> None:
                             if not values[key]:
                                 values[key] = previous
                     if not values["employee"] or values["employee"].startswith("unresolved:"):
-                        raise ValueError("Выберите фактического исполнителя")
+                        if not can_wait_for_driver():
+                            raise ValueError("Выберите фактического исполнителя")
+                        values["pending_driver"] = True
                     if other_person.value and not values["assigned_employee"]:
                         raise ValueError("Выберите второго сотрудника или снимите флажок замены")
                     if other_machine.value and not values["assigned_equipment"]:
@@ -870,7 +876,8 @@ def render_work_shifts(state: PageState) -> None:
                                        require_equipment_category=True)
                     dialog.submit(saved)
                     await refresh()
-                    ui.notify(f'Создан черновик смены №{saved["id"]}' if copying else "Смена сохранена", type="positive")
+                    ui.notify(f'Создан черновик смены №{saved["id"]}' if copying else
+                              "Черновик сохранён без начисления" if values.get("pending_driver") else "Смена сохранена", type="positive")
                 except Exception as exc:
                     error(exc)
                 finally:
@@ -952,6 +959,10 @@ def render_work_shifts(state: PageState) -> None:
                 for update in picker_actions.values():
                     update()
 
+            match_button = ui.button("Выбрать сотрудника", on_click=lambda: inputs["employee"].set_value(
+                match_button.candidate)).props("outline no-caps")
+            match_button.set_visibility(False)
+
             def pair():
                 nonlocal pairing
                 if pairing:
@@ -1015,6 +1026,21 @@ def render_work_shifts(state: PageState) -> None:
                             msg = f"Фактически отработал: {row['employee_name']} (из смены). Проверьте карточку сотрудника."
                     if same_assignment() and not assigned.value and "assigned_employee" in retained:
                         msg += f" {assigned.label}: {row['assigned_employee_name']}. Проверьте допуск."
+                    pending = not who and can_wait_for_driver()
+                    save_button.set_text("Сохранить черновик" if pending else
+                                         "Сохранить" if manager else "Сохранить и отправить")
+                    match_button.set_visibility(False)
+                    if pending:
+                        msg = "Можно сохранить черновик. Для начисления выберите фактического исполнителя."
+                        if not new:
+                            raw = row["employee_name"].split("(")[0].strip()
+                            msg = f"Из импорта: {raw}. " + msg
+                            matches = [(key, name) for key, name in people_options.items()
+                                       if raw.casefold() == name.removesuffix(" (без входа)").strip().casefold()]
+                            if len(matches) == 1:
+                                match_button.candidate, label = matches[0]
+                                match_button.set_text(f"Выбрать: {label}")
+                                match_button.set_visibility(True)
                     no_match.set_text(msg)
                     no_match.set_visibility(bool(msg))
                 finally:
@@ -1081,7 +1107,6 @@ def render_work_shifts(state: PageState) -> None:
                             retained[key] = row[key]
                     if retained:
                         pair()
-                save_button.set_text("Сохранить" if manager else "Сохранить и отправить")
                 roster_ready = ready
                 update_save()
 

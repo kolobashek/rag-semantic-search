@@ -893,7 +893,9 @@ class WorkShiftJournal:
         changed = any(values[k] != old.get(k) for k in (
             "organization", "work_date", "employee", "assigned_employee", "entry_type", "equipment", "assigned_equipment"
         ))
-        if changed or (old.get("crew_rental_id") and _manager(user, org)):
+        if values["employee"].startswith("unresolved:") and not assigned:
+            values["crew_rental_id"] = None
+        elif changed or (old.get("crew_rental_id") and _manager(user, org)):
             values["crew_rental_id"] = self._validate_assignment(conn, user, values, strict=strict)
         if assigned == old.get("assigned_employee"):
             values["assigned_employee_name"] = old["assigned_employee_name"]
@@ -998,8 +1000,16 @@ class WorkShiftJournal:
                                                      'Измените номер или дату.')
                 if not manager and employee != user["username"]:
                     raise PermissionError("Нельзя создавать смены другого сотрудника")
-                values.update(organization_id=org, employee=employee, employee_name=self._employee_name(
-                    conn, user, org, employee, previous=old.get("employee")),
+                if data.get("pending_driver") is True:
+                    if not manager or values["entry_type"] != "vehicle" or (old and old["status"] != "draft"):
+                        raise ValueError("Без исполнителя можно сохранить только черновик путевого")
+                    if old and not old["employee"].startswith("unresolved:"):
+                        raise ValueError("Выберите фактического исполнителя")
+                    employee = old["employee"] if old else "unresolved:" + uuid4().hex
+                    name = old["employee_name"] if old else "Уточнить исполнителя"
+                else:
+                    name = self._employee_name(conn, user, org, employee, previous=old.get("employee"))
+                values.update(organization_id=org, employee=employee, employee_name=name,
                               updated_at=datetime.now(timezone.utc).isoformat(), status="draft" if manager else "submitted")
                 for key in ("assigned_employee", "assigned_equipment"):
                     value = str(data.get(key, old.get(key)) or "").strip()

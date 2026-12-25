@@ -92,13 +92,16 @@ def test_unresolved_import_must_be_assigned_before_payroll(payroll):
     sid = row["id"]
     with j._connection() as c:
         c.execute("UPDATE shifts SET employee='unresolved:1', employee_name='Уточнить' WHERE id=?", (sid,))
+    saved = j.save(dispatch, data(pending_driver=True, comment="Проверить"), shift_id=sid, revision=1)
+    assert saved["employee"] == "unresolved:1" and saved["employee_name"] == "Уточнить"
+    assert saved["status"] == "draft" and saved["comment"] == "Проверить"
     assert not j.month_sheet(dispatch, MONTH)
     assert not service.sheet(tokens["cloud"], ORG, MONTH)["people"]
     for status in ("submitted", "approved"):
         with pytest.raises(ValueError, match="фактический исполнитель"):
-            j.transition(dispatch, sid, 1, status)
-    j.save(dispatch, data(employee="driver"), shift_id=sid, revision=1)
-    j.transition(dispatch, sid, 2, "approved")
+            j.transition(dispatch, sid, 2, status)
+    j.save(dispatch, data(employee="driver"), shift_id=sid, revision=2)
+    j.transition(dispatch, sid, 3, "approved")
     assert j.month_sheet(dispatch, MONTH)["driver"]["approved"] == 480
 
 
