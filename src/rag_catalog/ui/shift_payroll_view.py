@@ -49,6 +49,21 @@ async def open_payroll(journal, call, report):
         record.set_text("Записать возврат" if person and person["debt"] else
                         "Записать доплату" if person and person["paid"] and person["due"] else "Записать выдачу")
 
+    rate_rows = []
+
+    def filter_tariffs():
+        def normalized(value):
+            return "".join((value or "").casefold().split())
+
+        machine = normalized(machine_search.value)
+        site = normalized(site_search.value)
+        tariffs.selected = []
+        update_rate.disable()
+        tariffs.rows = [r for r in rate_rows if machine in normalized(r["equipment"])
+                        and site in normalized(r["workplace"])]
+        tariffs.pagination = {**tariffs.pagination, "page": 1}
+        tariffs.update()
+
     def filter_day():
         totals.selected = []
         select_person()
@@ -162,6 +177,7 @@ async def open_payroll(journal, call, report):
         hourly.update()
         edit_price.disable()
         missing.set_text("")
+        rate_rows.clear()
         tariffs.rows = []
         tariffs.selected = []
         update_rate.disable()
@@ -201,17 +217,22 @@ async def open_payroll(journal, call, report):
             issued.update()
             issued_total = sum(r["cents"] for r in data["advances"] if not r["stopped"])
             issued_summary.set_text(f"Выдано за {month.value}: {rub(issued_total)} ₽")
-            tariffs.rows = [dict(id=-r["id"], work=r["work"], target="Сотрудник",
+            rate_rows[:] = [dict(id=-r["id"], work=r["work"], target="Сотрудник",
                                  unit=trip_label(r) if r["formula"] != "trip" else UNITS[r["unit"]], price=rub(r["kopecks"]),
                                  since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
                             for r in data["rates"]]
-            tariffs.rows += [
+            rate_rows.extend([
                 dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
                      target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
                      unit=shift_time.UNITS[r["unit"]], price=rub(r["kopecks"]), since=r["since"],
                      equipment=r["equipment"], workplace=r["workplace"])
-                for r in data["time_rates"]]
-            tariffs.update()
+                for r in data["time_rates"]])
+            for rate in rate_rows:
+                rate["equipment"] = rate["equipment"] or "Вся техника"
+                rate["workplace"] = rate["workplace"] or "Все объекты"
+            rate_rows.sort(key=lambda r: r["since"], reverse=True)
+            rate_rows.sort(key=lambda r: (r["equipment"].casefold(), r["workplace"].casefold(), r["work"], r["target"]))
+            filter_tariffs()
             details = [
                 dict(id=f"{r['shift_id']}:{r['component']}", day=r["day"], bill=r["bill"],
                      name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
@@ -833,14 +854,29 @@ async def open_payroll(journal, call, report):
                     selection="single", pagination=15, on_select=lambda: edit_price.set_enabled(can_edit_price())
                 ).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(rates_tab):
-                update_rate = ui.button("Изменить тариф", icon="edit", on_click=edit_selected_rate)
-                update_rate.disable()
-                tariffs = ui.table(columns=columns((("work","Вид работы"),("target","Для кого"),("unit","Единица"),("price","Ставка, ₽"),
-                    ("equipment","Техника"),("workplace","Объект"),("since","Действует с"))),rows=[],row_key="id",
+                with ui.row().classes("w-full items-center gap-3"):
+                    machine_search = ui.input("Техника или госномер", on_change=filter_tariffs).props(
+                        "clearable dense outlined").classes("w-64 max-w-full")
+                    site_search = ui.input("Поиск по объекту", on_change=filter_tariffs).props(
+                        "clearable dense outlined").classes("w-64 max-w-full")
+                    update_rate = ui.button("Изменить тариф", icon="edit", on_click=edit_selected_rate)
+                    update_rate.disable()
+                rate_columns = columns((("equipment", "Техника"), ("workplace", "Объект"), ("work", "Вид работы"),
+                                        ("price", "Ставка, ₽"), ("unit", "Расчёт"), ("target", "Для кого"),
+                                        ("since", "Действует с")))
+                for column in rate_columns:
+                    column["sortable"] = True
+                    if column["name"] == "price":
+                        column["align"] = "right"
+                        column[":sort"] = "(a, b) => Number(a) - Number(b)"
+                    elif column["name"] != "since":
+                        column[":sort"] = "(a, b) => a.localeCompare(b, 'ru', {numeric: true, sensitivity: 'base'})"
+                tariffs = ui.table(columns=rate_columns, rows=[], row_key="id",
                     selection="single", on_select=lambda: update_rate.set_enabled(
                         bool(tariffs.selected and (tariffs.selected[0]["id"] > 0 or
                               tariffs.selected[0]["work"] == TRIP_WORK))),
-                    pagination=15).props("flat wrap-cells").classes("w-full")
+                    pagination={"rowsPerPage": 15, "sortBy": "equipment", "descending": False}
+                ).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(result_tab):
                 with ui.row().classes("items-center w-full gap-2"):
                     report_day = ui.select({-1: "Все", **PAY_DAYS, 0: "Уточнить"}, label="День выплаты",
