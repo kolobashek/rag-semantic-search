@@ -25,7 +25,7 @@ from rag_catalog.core.shift_payroll import (
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .shift_pay_import_view import payment_import
-from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date
+from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, trip_label
 
 
 def columns(labels):
@@ -201,9 +201,10 @@ async def open_payroll(journal, call, report):
             issued.update()
             issued_total = sum(r["cents"] for r in data["advances"] if not r["stopped"])
             issued_summary.set_text(f"Выдано за {month.value}: {rub(issued_total)} ₽")
-            tariffs.rows = [dict(id=-i-1, work=r["work"], target="Сотрудник", unit=UNITS[r["unit"]], price=rub(r["kopecks"]),
+            tariffs.rows = [dict(id=-r["id"], work=r["work"], target="Сотрудник",
+                                 unit=trip_label(r) if r["formula"] != "trip" else UNITS[r["unit"]], price=rub(r["kopecks"]),
                                  since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
-                            for i, r in enumerate(data["rates"])]
+                            for r in data["rates"]]
             tariffs.rows += [
                 dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
                      target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
@@ -224,7 +225,8 @@ async def open_payroll(journal, call, report):
             for r in data["by_trip"]:
                 details.append(dict(id=f"{r['shift_id']}:trip", day=r["day"], bill=r["bill"],
                                     name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
-                                    kind="Рейсы", quantity=str(r["trips"]) if r["trips"] else "Не указаны",
+                                    kind=trip_label(r), quantity="1 смена" if r.get("formula") == "shift" else
+                                    str(r["trips"]) if r["trips"] else "Не указаны",
                                     status=STATUS_LABELS[r["status"]], price=rub(r["price"]), amount=rub(r["amount"]),
                                     source=(("Личная с " if r["personal"] else "С ") + r["since"])
                                     if r["price"] else "Нет тарифа за рейс"))
@@ -234,7 +236,7 @@ async def open_payroll(journal, call, report):
             for r in data["hourly"]:
                 if r["price"] is None:
                     unpaid[r["label"]] = unpaid.get(r["label"], 0) + r["minutes"]
-            incomplete = sum(not r["trips"] for r in data["by_trip"])
+            incomplete = sum(not r["trips"] and r.get("formula") != "shift" for r in data["by_trip"])
             warnings = []
             if unpaid:
                 warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k,v in unpaid.items()))
@@ -540,7 +542,8 @@ async def open_payroll(journal, call, report):
         scope, when = org.value, month.value
         initial = previous or {}
         kinds = {k: v for k, v in data["time_types"].items() if not v["archived"] and (v["pay"] or v["bill"])}
-        if previous and (previous["code"] not in kinds or not kinds[previous["code"]][previous["target"]]):
+        editing_trip = "formula" in initial
+        if previous and not editing_trip and (previous["code"] not in kinds or not kinds[previous["code"]][previous["target"]]):
             ui.notify("Сначала включите назначение в видах времени", type="warning")
             return
         refs = await call(service.rate_options, scope)
@@ -549,7 +552,7 @@ async def open_payroll(journal, call, report):
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label("Изменить тариф" if previous else "Новый тариф").classes("text-lg")
             mode = ui.toggle({"time": "Время", "trip": TRIP_WORK, "other": "Другой вид"},
-                             value="time" if kinds else "trip").props("no-caps").classes("w-full")
+                             value="time" if kinds and not editing_trip else "trip").props("no-caps").classes("w-full")
             with ui.column().classes("w-full gap-2") as time_options:
                 options = {k: v["label"] for k, v in kinds.items()}
                 kind = ui.select(options, label="Вид времени", value=initial.get("code", next(iter(options), None))).classes("w-full")
@@ -560,7 +563,7 @@ async def open_payroll(journal, call, report):
                                 ui.button(options[code], on_click=lambda key=code: kind.set_value(key)).props("flat dense no-caps")
                 target = ui.select({}, label="Для кого").classes("w-full")
                 basis = ui.toggle({"hour": "За час", "minute": "За минуту"},
-                                  value=initial.get("unit", "hour")).props("no-caps")
+                                  value="hour" if editing_trip else initial.get("unit", "hour")).props("no-caps")
 
                 def targets():
                     item = kinds.get(kind.value, {})
@@ -576,6 +579,26 @@ async def open_payroll(journal, call, report):
             for field in (work, unit):
                 field.bind_visibility_from(mode, "value", value="other")
             price = ui.number("Ставка, ₽ за единицу", min=0, step=0.01, value=initial.get("kopecks", 0)/100 or None)
+            with ui.column().classes("w-full gap-1") as conditions:
+                formula = ui.select({"trip": "За каждый рейс (ходку)", "shift": "Фиксировано за смену",
+                                     "quota": "До нормы пропорционально, далее доплата",
+                                     "minimum": "До нормы фиксировано, далее доплата"},
+                                    value=initial.get("formula", "trip"), label="Расчёт за смену").classes("w-full")
+                quota = ui.number("Норма рейсов за смену", min=1, step=1, value=initial.get("quota") or None)
+                bonus = ui.number("За каждый рейс сверх нормы, ₽", min=0.01, step=0.01,
+                                  value=initial.get("bonus", 0)/100 or None)
+                ui.label("Количество рейсов берётся из путевого. Перегон оплачивается отдельно.").classes("text-xs")
+            conditions.bind_visibility_from(mode, "value", value="trip")
+
+            def describe_formula():
+                choice = formula.value if mode.value == "trip" else "trip"
+                for field in (quota, bonus):
+                    field.set_visibility(choice in ("quota", "minimum"))
+                price.set_label({"shift": "За смену, ₽", "trip": "Ставка, ₽ за единицу"}.get(choice, "За полную норму, ₽"))
+
+            formula.on_value_change(describe_formula)
+            mode.on_value_change(describe_formula)
+            describe_formula()
             since = ui.input("Действует с", value=initial.get("since", when + "-01")).props("type=date stack-label")
 
             def picker(key, label):
@@ -599,6 +622,10 @@ async def open_payroll(journal, call, report):
                                previous=initial.get("id") if since.value == initial.get("since") else None, **fields)
                 else:
                     trip = mode.value == "trip"
+                    if trip:
+                        fields.update(formula=formula.value, quota=quota.value, bonus=bonus.value)
+                        if editing_trip and since.value == initial["since"]:
+                            fields.update(previous=initial["id"], revision=initial["revision"])
                     await call(journal.add_rate, organization_id=scope, work=TRIP_WORK if trip else work.value,
                                unit="trip" if trip else unit.value, **fields)
             save_buttons(modal, submit, "Сохранить тариф")
@@ -607,6 +634,9 @@ async def open_payroll(journal, call, report):
     async def edit_selected_rate():
         if tariffs.selected:
             rate = next((r for r in data["time_rates"] if r["id"] == tariffs.selected[0]["id"]), None)
+            if tariffs.selected[0]["id"] < 0:
+                rate = next((r for r in data["rates"] if -r["id"] == tariffs.selected[0]["id"]
+                             and r["unit"] == "trip" and r["work"] == TRIP_WORK), None)
             if rate:
                 await rate_editor(rate)
 
@@ -808,7 +838,8 @@ async def open_payroll(journal, call, report):
                 tariffs = ui.table(columns=columns((("work","Вид работы"),("target","Для кого"),("unit","Единица"),("price","Ставка, ₽"),
                     ("equipment","Техника"),("workplace","Объект"),("since","Действует с"))),rows=[],row_key="id",
                     selection="single", on_select=lambda: update_rate.set_enabled(
-                        bool(tariffs.selected and tariffs.selected[0]["id"] > 0)),
+                        bool(tariffs.selected and (tariffs.selected[0]["id"] > 0 or
+                              tariffs.selected[0]["work"] == TRIP_WORK))),
                     pagination=15).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(result_tab):
                 with ui.row().classes("items-center w-full gap-2"):

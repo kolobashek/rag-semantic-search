@@ -17,6 +17,7 @@ from .shift_operations import (
     applicable_rates,
     automatic_hourly,
     number,
+    trip_payment,
     trips_in_lines,
 )
 
@@ -751,7 +752,8 @@ class MonthlyPayroll:
                     parts.pop("work", None)
                     trip_price = trip_rate["kopecks"] if trip_rate else None
                     since = trip_rate["since"] if trip_rate else ""
-                elif p["method"] == "tariff" and r["trip_count"] and not lines:
+                elif p["method"] == "tariff" and not lines and (
+                        r["trip_count"] or (trip_rate and trip_rate["formula"] != "trip" and "work" in payable)):
                     # Preserve a manual work price even if a dated trip tariff is added later.
                     rate = trip_rate
                     override = overrides.get("work")
@@ -759,7 +761,13 @@ class MonthlyPayroll:
                         trip_price, since = rate["kopecks"], rate["since"]
                         parts.pop("work", None)
                 if (trip_price or cargo_by_trip) and ("work" in payable or trips):
+                    rule = trip_rate if p["method"] == "tariff" and trip_price else None
+                    fixed = rule and rule["formula"] == "shift"
                     amount = trips * trip_price if trips and trip_price else None
+                    detail = {}
+                    if rule and rule["formula"] != "trip":
+                        amount = trip_payment(rule, trips) if fixed or trips else None
+                        detail = {k: rule[k] for k in ("formula", "quota", "bonus")}
                     if approved:
                         if trips and not trip_price:
                             p["unpriced_trips"] += trips
@@ -770,7 +778,7 @@ class MonthlyPayroll:
                     by_trip.append(dict(shift_id=r["id"], employee=r["employee"], name=p["name"], day=r["work_date"],
                                         bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
                                         trips=trips, status=r["status"], price=trip_price, amount=amount,
-                                        since=since, personal=p["method"] == "trip"))
+                                        since=since, personal=p["method"] == "trip", **detail))
                 for component, minutes in parts.items():
                     rate = timed.get(component)
                     last = overrides[component]
@@ -815,7 +823,7 @@ class MonthlyPayroll:
                 SELECT max(id) FROM shift_time_rates WHERE org=? AND since<=?
                 GROUP BY code,target,equipment,workplace,since) ORDER BY since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
-            rates = [dict(r) for r in conn.execute("""SELECT work,unit,equipment,workplace,since,kopecks FROM shift_rates
+            rates = [dict(r) for r in conn.execute("""SELECT id,revision,formula,quota,bonus,work,unit,equipment,workplace,since,kopecks FROM shift_rates
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
         # A paid employee must remain visible even if the last earning was subsequently cancelled.

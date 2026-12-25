@@ -10,6 +10,18 @@ from rag_catalog.core.shift_payroll import CASH_KINDS, GROUPS, PAY_METHODS
 PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО"}
 
 
+def trip_label(row):
+    mode = row.get("formula", "trip")
+    if mode == "shift":
+        return "За смену"
+    if mode == "trip":
+        return "Рейсы"
+    n = row["quota"]
+    base = f"За {n} рейс. пропорционально" if mode == "quota" else f"До {n} рейс. фиксировано"
+    extra = max(0, row["trips"] - n) if "trips" in row else None
+    return base + (f", сверх: {extra} × " if extra is not None else ", сверх: ") + rub(row["bonus"]) + " ₽/рейс"
+
+
 def rub(cents):
     return "—" if cents is None else f"{Decimal(cents) / 100:.2f}"
 
@@ -115,8 +127,8 @@ def _slip(sheet, employee):
                 label, qty = line["work"], f'{line["quantity"]} {UNITS[line["unit"]]}'
                 price, amount = line["kopecks"], line["amount"]
             else:
-                label = r.get("label", "Рейсы")
-                qty = f'{r["minutes"]/60:g} ч' if kind == "hourly" else f'{r["trips"]} рейс.'
+                label = r["label"] if kind == "hourly" else trip_label(r)
+                qty = f'{r["minutes"]/60:g} ч' if kind == "hourly" else ("1 смена" if r.get("formula") == "shift" else f'{r["trips"]} рейс.')
                 price, amount = r["price"], r["amount"]
             detail.append([r["day"], r["bill"], r["workplace"], label, qty, rub(price), rub(amount)])
     if detail:

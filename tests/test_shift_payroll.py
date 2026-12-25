@@ -675,3 +675,27 @@ def test_recurring_item_consent_stop_and_no_cross_org_or_driver_access(payroll):
         p.add_item(actor, "other", "2026-10", "driver", "bonus", 100, "Приказ")
     with pytest.raises(ValueError):
         p.add_item(actor, "default", "2026-10", "driver", "bonus", "-100", "Приказ")
+
+@pytest.mark.parametrize("count,expected", [(1, 43333), (10, 433333), (15, 650000), (16, 670000), (20, 750000)])
+def test_shift_quota_and_transfer(payroll, count, expected):
+    j, service, tokens = payroll
+    boss, dispatch = tokens["cloud"], tokens["dispatch"]
+    org = "default"
+    eq = j.save_reference(dispatch, "equipment", "Truck")
+    row = j.save(dispatch, dict(data(), employee="driver", equipment=eq, hours=8,
+                                extra_minutes={"transfer": 30}, trip_count=count))
+    j.transition(dispatch, row["id"], 1, "approved")
+    service.save_time_rate(boss, org, code="transfer", target="pay", unit="hour", price=640,
+                           equipment=eq, since="2026-10-01")
+    fields = dict(organization_id=org, work="Рейсы", unit="trip", price=6500, since="2026-10-01",
+                  equipment=eq, workplace=row["workplace"])
+    key = j.add_rate(boss, **fields, formula="quota", quota=15, bonus=200)
+    def total():
+        return service.sheet(boss, org, "2026-10")["people"]["driver"]["estimate"]
+    assert total() == expected + 32000
+    j.add_rate(boss, **fields, formula="minimum", quota=15, bonus=200, previous=key, revision=1)
+    assert total() == max(expected, 650000) + 32000
+    with pytest.raises(ValueError):
+        j.add_rate(boss, **fields, formula="shift", previous=key, revision=1)
+    j.add_rate(boss, **fields, formula="shift", previous=key, revision=2)
+    assert total() == 650000 + 32000

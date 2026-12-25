@@ -1606,13 +1606,22 @@ class WorkShiftJournal:
             raise PermissionError("Организация недоступна")
         with self._connection() as conn:
             rows = ops.applicable_rates(conn, organization_id, _day(work_date), equipment or "", workplace or "")
-            return [{k: r[k] for k in ("id", "work", "unit")} for r in rows if not ops.automatic_hourly(r)]
+            return [{k: r[k] for k in ("id", "work", "unit")} for r in rows if not ops.automatic_hourly(r) and r["formula"] == "trip"]
 
-    def add_rate(self, token, *, organization_id, work, unit, price, since, equipment="", workplace=""):
+    def add_rate(self, token, *, organization_id, work, unit, price, since, equipment="", workplace="",
+                 formula="trip", quota=0, bonus=0, previous=None, revision=None):
         user = shift_payroll.MonthlyPayroll(self)._manager(token, organization_id)
         work = (work or "").strip()
         if not work or len(work)>200 or unit not in ops.UNITS:
             raise ValueError("Укажите вид работы и единицу расчёта")
+        if formula not in ("trip", "shift", "quota", "minimum") or (
+                (formula != "trip" or previous is not None) and (unit != "trip" or work != ops.TRIP_WORK)):
+            raise ValueError("Выберите способ расчёта рейсов")
+        if formula in ("quota", "minimum"):
+            quota = int(ops.number(quota, 0, 9999999, "Укажите целую норму рейсов"))
+            bonus = int(100 * ops.number(bonus, 2, 9999999, "Укажите доплату за рейс сверх нормы"))
+        else:
+            quota = bonus = 0
         cents = int(100 * ops.number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
         with self._connection() as conn:
             if unit == "hour" and any(k not in ops.HOURLY and t["label"].casefold() == work.casefold()
@@ -1622,10 +1631,19 @@ class WorkShiftJournal:
                 if value and not conn.execute("""SELECT 1 FROM shift_references WHERE organization_id=? AND kind=?
                     AND name=? AND archived=0""",(organization_id,kind,value)).fetchone():
                     raise ValueError("Техника или объект отсутствуют в справочнике организации")
+            if previous is not None:
+                changed = conn.execute("""UPDATE shift_rates SET kopecks=?, formula=?, quota=?, bonus=?,
+                    revision=revision+1, created_by=? WHERE id=? AND organization_id=? AND work_key=? AND unit=?
+                    AND equipment=? AND workplace=? AND since=? AND revision=?""",
+                    (cents, formula, quota, bonus, user["username"], previous, organization_id, work.casefold(),
+                     unit, equipment or "", workplace or "", _day(since), revision))
+                if not changed.rowcount:
+                    raise ValueError("Тариф уже изменён. Обновите список")
+                return previous
             try:
                 return conn.execute("""INSERT INTO shift_rates(organization_id,work,work_key,unit,equipment,workplace,
-                    since,kopecks,created_by) VALUES(?,?,?,?,?,?,?,?,?)""",(organization_id,work,work.casefold(),unit,
-                        equipment or "",workplace or "",_day(since),cents,user["username"])).lastrowid
+                    since,kopecks,created_by,formula,quota,bonus) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(organization_id,work,work.casefold(),unit,
+                        equipment or "",workplace or "",_day(since),cents,user["username"],formula,quota,bonus)).lastrowid
             except sqlite3.IntegrityError:
                 raise ValueError("Такой тариф уже задан на эту дату") from None
 

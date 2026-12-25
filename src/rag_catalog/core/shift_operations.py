@@ -128,6 +128,11 @@ def migrate(conn):
         unit TEXT NOT NULL, equipment TEXT NOT NULL, workplace TEXT NOT NULL, since TEXT NOT NULL,
         kopecks INTEGER NOT NULL, created_by TEXT NOT NULL,
         UNIQUE(organization_id,work_key,unit,equipment,workplace,since))""")
+    fields = {r[1] for r in conn.execute("PRAGMA table_info(shift_rates)")}
+    for key, default in (("formula", "'trip'"), ("quota", "0"), ("bonus", "0"), ("revision", "1")):
+        if key not in fields:
+            kind = "TEXT" if key == "formula" else "INTEGER"
+            conn.execute(f"ALTER TABLE shift_rates ADD COLUMN {key} {kind} NOT NULL DEFAULT {default}")
     conn.execute("""CREATE TABLE IF NOT EXISTS shift_staff_categories (
         organization_id TEXT NOT NULL, employee TEXT NOT NULL, category TEXT NOT NULL,
         PRIMARY KEY(organization_id,employee,category))""")
@@ -147,6 +152,17 @@ def number(value, places, maximum, message):
         return d
     except (InvalidOperation, ValueError):
         raise ValueError(message) from None
+
+
+def trip_payment(rate, trips):
+    base, quota, bonus = rate["kopecks"], rate["quota"], rate["bonus"]
+    if rate["formula"] == "shift":
+        return base
+    if rate["formula"] == "trip":
+        return base * trips
+    # Round only the total, in kopecks, half up.
+    paid = quota if rate["formula"] == "minimum" else min(trips, quota)
+    return (base * paid + quota // 2) // quota + max(0, trips - quota) * bonus
 
 
 def trips_in_lines(lines):
@@ -213,7 +229,7 @@ def price_lines(conn, values, old, items):
         for r in applicable_rates(
             conn, values["organization_id"], values["work_date"], values["equipment"], values["workplace"]
         )
-        if not automatic_hourly(r)
+        if not automatic_hourly(r) and r["formula"] == "trip"
     }
     if old and all(old[k] == values[k] for k in ("organization_id", "work_date", "equipment", "workplace")):
         for line in json.loads(old["work_lines"]):
