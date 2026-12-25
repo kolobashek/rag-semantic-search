@@ -36,6 +36,51 @@ REVIEW = dict(kind="review", day="2024-01-07", pledge="no", leasing="no", ban="n
               confirmed=True, note="Документы проверены")
 
 
+def test_fleet_card_scope_revision_and_internal_name(fleet):
+    store, mid, _ = fleet
+    assert store.editable_organizations("fleet") == {"north": "north"}
+    assert not store.editable_organizations("dispatcher")
+    for token in ("driver", "dispatcher", "other", "expired", "reset"):
+        with pytest.raises(PermissionError):
+            store.save_machine(token, organization_id="north", name="Новый")
+    with pytest.raises(PermissionError):
+        store.journal.save_reference("fleet", "organization", "Компания", organization_id="north")
+    with pytest.raises(ValueError):
+        store.save_machine("other", organization_id="south", name="Подмена", record_id=mid, revision=1)
+    with pytest.raises(ValueError):
+        store.save_machine("fleet", organization_id="north", name="Модель", working_name="я"*81)
+    fields = dict(organization_id="north", name="Тест", registration_number="123", fleet_number="07",
+                  equipment_category="truck", licence_kind="road", licence_mark="C")
+    official = store.save_machine("fleet", **fields, working_name="  Синий   новый  ")
+    assert official == "Тест · гос. 123 · борт 07"
+    row = next(r for r in store.machines("dispatcher") if r["name"] == official)
+    assert row["working_name"] == "Синий новый"
+    detail = store.detail("fleet", row["id"])
+    fields.update(record_id=row["id"], revision=detail["revision"])
+    store.journal.save_reference("admin", "equipment", **fields)
+    assert store.detail("fleet", row["id"])["working_name"] == "Синий новый"
+    with pytest.raises(ValueError, match="изменилась"):
+        store.save_machine("fleet", **fields, working_name="Другой")
+    fields["revision"] += 1
+    assert store.save_machine("fleet", **fields, working_name="") == official
+    detail = store.detail("fleet", row["id"])
+    assert not detail["working_name"] and not detail["former_names"]
+
+
+def test_rename_keeps_history_and_prevents_reuse(fleet):
+    store, mid, _ = fleet
+    store.record("fleet", mid, BUY)
+    before = store.detail("fleet", mid)
+    store.save_machine("fleet", organization_id="north", record_id=mid, revision=before["revision"],
+                       name="Новая модель", registration_number="345")
+    after = store.detail("fleet", mid)
+    assert after["entries"] == before["entries"]
+    assert [r["name"] for r in after["former_names"]] == [before["name"]]
+    with pytest.raises(ValueError, match="уже использовалось"):
+        store.save_machine("admin", organization_id="north", name=before["name"])
+    assert store.detail("fleet", mid)["name"] == "Новая модель · гос. 345"
+
+
 def test_sale_review_requires_proof_and_recheck_after_transfer(fleet):
     register, mid, _ = fleet
     with pytest.raises(ValueError):

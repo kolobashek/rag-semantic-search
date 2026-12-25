@@ -4,6 +4,8 @@ import json
 import re
 from decimal import Decimal
 
+from . import shift_equipment
+
 FIELDS = ("meter_start", "meter_hours", "meter_end")
 
 
@@ -57,7 +59,7 @@ def previous(conn, org, machine, day, shift, skip=()):
             WHERE organization_id=? AND equipment_key=? AND deleted=0 AND entry_type='vehicle'
               AND (work_date,shift_number)<(?,?) AND id NOT IN (SELECT value FROM json_each(?))
             ORDER BY work_date DESC,shift_number DESC LIMIT 2""",
-            (org, machine.casefold(), day, shift, json.dumps(skip))).fetchall()
+            (org, shift_equipment.stable_key(conn, org, machine.casefold()), day, shift, json.dumps(skip))).fetchall()
     if not rows:
         return None
     row = rows[0]

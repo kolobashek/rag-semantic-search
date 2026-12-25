@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 
+from . import shift_equipment
+
 
 def migrate(conn):
     if "provider_id" not in {r[1] for r in conn.execute("PRAGMA table_info(shift_crew_rentals)")}:
@@ -11,6 +13,8 @@ def migrate(conn):
 def active(conn, org, company, day, equipment=""):
     """Legacy individual agreements have no provider; bulk agreements require its dated roster."""
     result = {}
+    requested = equipment.strip().casefold()
+    current = shift_equipment.current_key(conn, org, requested) if requested else ""
     for machine, employee, key in conn.execute("""
         SELECT e.name_key,l.employee,l.id FROM shift_crew_rentals l
         JOIN shift_references e ON e.id=l.equipment_id
@@ -23,8 +27,13 @@ def active(conn, org, company, day, equipment=""):
               WHERE r.id=l.provider_id AND r.kind='organization' AND r.organization_id=e.organization_id
               AND r.archived=0 AND p.employee=l.employee AND p.hired_on<=?
               AND (p.dismissed_on='' OR p.dismissed_on>=?)))""",
-            (org, equipment, equipment.strip().casefold(), org, company.strip().casefold(), day, day)):
-        result.setdefault(machine, {})[employee] = key
+            (org, equipment, current, org, company.strip().casefold(), day, day)):
+        result.setdefault(requested or machine, {})[employee] = key
+    if not equipment and result:
+        for alias, current in conn.execute("""SELECT h.name_key,r.name_key FROM shift_equipment_names h
+            JOIN shift_references r ON r.id=h.equipment_id WHERE h.organization_id=?""", (org,)):
+            if current in result:
+                result[alias] = result[current]
     return result
 
 
@@ -41,7 +50,7 @@ def inspect_row(conn, row, check_assignment):
         raise ValueError("Не определён водитель для путевого листа")
     keys = dict(conn.execute("""SELECT kind,id FROM shift_references WHERE organization_id=? AND archived=0
         AND ((kind='equipment' AND name_key=?) OR (kind='organization' AND name_key=?))""",
-                             (org, machine.casefold(), issuer.casefold())))
+                             (org, shift_equipment.current_key(conn, org, machine.casefold()), issuer.casefold())))
     if len(keys) != 2:
         raise ValueError("Проверьте технику и организацию путевого в справочниках")
     providers = dict(conn.execute("""SELECT r.id,r.name FROM shift_employment_periods p

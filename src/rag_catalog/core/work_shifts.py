@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from . import shift_crew, shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
+from . import shift_crew, shift_equipment, shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
 from . import shift_operations as ops
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
@@ -373,7 +373,8 @@ class WorkShiftJournal:
                     SELECT id,kind,name,name_key,archived,revision FROM legacy_shift_references""")
                 conn.execute("DROP TABLE legacy_shift_references")
             ref_columns = {r["name"] for r in conn.execute("PRAGMA table_info(shift_references)")}
-            for column in ("equipment_name", "registration_number", "fleet_number", "equipment_category","licence_kind","licence_mark"):
+            for column in ("equipment_name", "registration_number", "fleet_number", "working_name",
+                           "equipment_category", "licence_kind", "licence_mark"):
                 if column not in ref_columns:
                     conn.execute(f"ALTER TABLE shift_references ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             conn.execute("""CREATE TABLE IF NOT EXISTS shift_staff (
@@ -402,6 +403,7 @@ class WorkShiftJournal:
             if "crew_rental_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
                 conn.execute("ALTER TABLE shifts ADD COLUMN crew_rental_id INTEGER REFERENCES shift_crew_rentals(id)")
             shift_crew.migrate(conn)
+            shift_equipment.migrate(conn)
             ops.migrate(conn)
             shift_workplaces.migrate(conn)
             shift_time.migrate(conn)
@@ -708,7 +710,7 @@ class WorkShiftJournal:
             crew = self._crew(conn, org, organization, equipment, day) if equipment else {}
             ref = conn.execute("""SELECT equipment_category,licence_kind,licence_mark FROM shift_references
                 WHERE organization_id=? AND kind='equipment' AND name_key=? AND archived=0""",
-                (org, equipment.casefold())).fetchone() if equipment else None
+                (org, shift_equipment.current_key(conn, org, equipment.casefold()))).fetchone() if equipment else None
             if equipment and not ref:
                 result["machine_issue"] = "Техники нет в действующем справочнике."
             elif ref and not all(ref):
@@ -765,6 +767,7 @@ class WorkShiftJournal:
 
     @staticmethod
     def _check_assignment(conn,org,employee,equipment_key,work_date,strict):
+        equipment_key = shift_equipment.current_key(conn, org, equipment_key)
         ref = conn.execute("""SELECT equipment_category,licence_kind,licence_mark FROM shift_references
             WHERE organization_id=? AND kind='equipment' AND name_key=? AND archived=0""",(org,equipment_key)).fetchone()
         if strict and (not ref or not all(ref)):
@@ -903,12 +906,17 @@ class WorkShiftJournal:
             values["assigned_employee_name"] = self._employee_name(conn, user, org, assigned) if assigned else ""
         if values["entry_type"] == "attendance" and (values["equipment"] or values["assigned_equipment"]):
             raise ValueError("В табеле явки не указывают технику")
+        if values["equipment"]:
+            values["equipment_key"] = shift_equipment.stable_key(conn, org, values["equipment"].casefold())
         for key, plate in (("equipment", "registration_number"), ("assigned_equipment", "assigned_registration_number")):
             if old and old[key] == values[key]:
                 values[plate] = old[plate]
                 continue
+            caption = values[key].casefold()
+            if caption and shift_equipment.current_key(conn, org, caption) != caption:
+                raise ValueError("Карточка техники изменилась. Выберите машину из обновлённого справочника.")
             ref = conn.execute("""SELECT registration_number FROM shift_references WHERE kind='equipment'
-                AND organization_id=? AND name_key=? AND archived=0""", (org, values[key].casefold())).fetchone()
+                AND organization_id=? AND name_key=? AND archived=0""", (org, caption)).fetchone()
             if key == "assigned_equipment" and values[key] and not ref:
                 raise ValueError("Назначенная техника отсутствует в справочнике")
             values[plate] = ref[0] if ref else ""
@@ -1445,6 +1453,9 @@ class WorkShiftJournal:
                 ORDER BY kind,name""", (int(archived), bool(user.get("is_platform_admin")), json.dumps(keys)))]
             equipment = {r["id"]: r for r in rows if r["kind"] == "equipment" and _manager(user, r["organization_id"])}
             if equipment:
+                for mid, name in conn.execute("""SELECT equipment_id,name FROM shift_equipment_names
+                        WHERE equipment_id IN (SELECT value FROM json_each(?))""", (json.dumps(list(equipment)),)):
+                    equipment[mid].setdefault("former_names", []).append(name)
                 for item in conn.execute("""SELECT l.equipment_id,l.company_id,l.employee,c.name AS company,c.archived,
                         p.name AS provider
                         FROM shift_crew_rentals l JOIN shift_references c ON c.id=l.company_id
@@ -1624,22 +1635,24 @@ class WorkShiftJournal:
             quota = bonus = 0
         cents = int(100 * ops.number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if unit == "hour" and any(k not in ops.HOURLY and t["label"].casefold() == work.casefold()
                                       for k, t in shift_time.kinds(conn, organization_id).items()):
                 raise ValueError("Задайте тариф в разделе видов времени")
-            for kind, value in (("equipment",equipment),("workplace",workplace)):
-                if value and not conn.execute("""SELECT 1 FROM shift_references WHERE organization_id=? AND kind=?
-                    AND name=? AND archived=0""",(organization_id,kind,value)).fetchone():
-                    raise ValueError("Техника или объект отсутствуют в справочнике организации")
+            names = shift_equipment.rate_scope(conn, organization_id, equipment, workplace)
             if previous is not None:
                 changed = conn.execute("""UPDATE shift_rates SET kopecks=?, formula=?, quota=?, bonus=?,
                     revision=revision+1, created_by=? WHERE id=? AND organization_id=? AND work_key=? AND unit=?
-                    AND equipment=? AND workplace=? AND since=? AND revision=?""",
+                    AND equipment IN (SELECT value FROM json_each(?)) AND workplace=? AND since=? AND revision=?""",
                     (cents, formula, quota, bonus, user["username"], previous, organization_id, work.casefold(),
-                     unit, equipment or "", workplace or "", _day(since), revision))
+                     unit, names, workplace or "", _day(since), revision))
                 if not changed.rowcount:
                     raise ValueError("Тариф уже изменён. Обновите список")
                 return previous
+            if conn.execute("""SELECT 1 FROM shift_rates WHERE organization_id=? AND work_key=? AND unit=?
+                            AND equipment IN (SELECT value FROM json_each(?)) AND workplace=? AND since=?""",
+                            (organization_id, work.casefold(), unit, names, workplace or "", _day(since))).fetchone():
+                raise ValueError("Такой тариф уже задан на эту дату")
             try:
                 return conn.execute("""INSERT INTO shift_rates(organization_id,work,work_key,unit,equipment,workplace,
                     since,kopecks,created_by,formula,quota,bonus) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",(organization_id,work,work.casefold(),unit,
@@ -1687,13 +1700,28 @@ class WorkShiftJournal:
     def save_reference(self, token: str, kind: str, name: str, *, record_id: int | None = None,
                        revision: int | None = None, archived: bool = False, organization_id: str = "default",
                        registration_number: str = "", fleet_number: str = "", equipment_category: str = "",
-                       licence_kind: str = "", licence_mark: str = "", crew_rentals=None) -> str:
-        if organization_id not in self.organizations(token, manage=True):
+                       licence_kind: str = "", licence_mark: str = "", crew_rentals=None,
+                       working_name: str | None = None) -> str:
+        user = self._user(token)
+        if not _manager(user, organization_id) or organization_id not in {r["id"] for r in self._directory(user)}:
             raise PermissionError("Справочники изменяет диспетчер")
+        return self._write_reference(user, kind, name, record_id=record_id, revision=revision, archived=archived,
+                                     organization_id=organization_id, registration_number=registration_number,
+                                     fleet_number=fleet_number, equipment_category=equipment_category,
+                                     licence_kind=licence_kind, licence_mark=licence_mark, crew_rentals=crew_rentals,
+                                     working_name=working_name)
+
+    def _write_reference(self, user, kind, name, *, record_id, revision, organization_id, registration_number,
+                         fleet_number, equipment_category, licence_kind, licence_mark, archived=False,
+                         crew_rentals=None, fleet_card=False, working_name=None):
         name = str(name).strip()
         if kind not in REFERENCE_LABELS or not name or len(name) > 200:
             raise ValueError("Укажите тип и название (до 200 символов)")
         equipment_name = name if kind == "equipment" else ""
+        if working_name is not None:
+            working_name = " ".join(working_name.split())
+            if working_name and (kind != "equipment" or len(working_name) > 80):
+                raise ValueError("Рабочее название техники должно содержать не более 80 символов.")
         if equipment_category and (kind!="equipment" or equipment_category not in ops.VEHICLE_CATEGORIES):
             raise ValueError("Неизвестная категория техники")
         if (licence_kind or licence_mark) and (not equipment_category or licence_mark not in ops.MARKS.get(licence_kind,())):
@@ -1710,11 +1738,23 @@ class WorkShiftJournal:
         try:
             with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if kind == "equipment":
+                    if fleet_card and record_id is not None:
+                        old = conn.execute("""SELECT * FROM shift_references WHERE id=? AND organization_id=?
+                            AND kind='equipment' AND revision=?""", (record_id, organization_id, revision)).fetchone()
+                        if not old:
+                            raise ValueError("Карточка изменилась или недоступна. Откройте её заново.")
+                        archived = old["archived"]
+                        if old["licence_kind"] and not licence_kind:
+                            raise ValueError("Укажите требуемое удостоверение и категорию прав.")
+                        if old["equipment_category"] and not equipment_category:
+                            raise ValueError("Укажите категорию техники.")
+                    shift_equipment.before_save(conn, organization_id, name, record_id, user["username"])
                 if record_id is None:
                     inserted = conn.execute("""INSERT INTO shift_references(organization_id,kind,name,name_key,
-                        equipment_name,registration_number,fleet_number,equipment_category,licence_kind,licence_mark)
-                        VALUES(?,?,?,?,?,?,?,?,?,?)""",(organization_id,kind,name,name.casefold(),equipment_name,
-                                                        registration_number,fleet_number,equipment_category,licence_kind,licence_mark))
+                        equipment_name,registration_number,fleet_number,equipment_category,licence_kind,licence_mark,working_name)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",(organization_id,kind,name,name.casefold(),equipment_name,
+                          registration_number,fleet_number,equipment_category,licence_kind,licence_mark,working_name or ""))
                     record_id = inserted.lastrowid
                 else:
                     if kind == "organization":
@@ -1730,14 +1770,15 @@ class WorkShiftJournal:
                                                      f'подтверждена {_shift_link(shift)}. Сохраните прежнюю '
                                                      'организацию для истории и заведите новую отдельной карточкой.')
                     result = conn.execute("""UPDATE shift_references SET name=?,name_key=?,archived=?,revision=revision+1,
-                        equipment_name=?,registration_number=?,fleet_number=?,equipment_category=?,licence_kind=?,licence_mark=?
+                        equipment_name=?,registration_number=?,fleet_number=?,equipment_category=?,licence_kind=?,licence_mark=?,
+                        working_name=coalesce(?,working_name)
                         WHERE id=? AND organization_id=? AND kind=? AND revision=?""",
                         (name, name.casefold(), int(archived), equipment_name, registration_number, fleet_number,equipment_category,licence_kind,licence_mark,
-                         record_id, organization_id, kind, revision))
+                         working_name, record_id, organization_id, kind, revision))
                     if not result.rowcount:
                         raise ValueError("Справочник изменён. Обновите список.")
                 if crew_rentals is not None:
-                    self._replace_crew(conn, self._user(token), organization_id, record_id, crew_rentals)
+                    self._replace_crew(conn, user, organization_id, record_id, crew_rentals)
         except sqlite3.IntegrityError:
             raise ValueError("Такое название уже есть, в том числе в архиве") from None
         return name
@@ -1896,14 +1937,14 @@ class WorkShiftJournal:
         if organization_id not in self.organizations(token, manage=True):
             raise PermissionError("Проверка назначений доступна диспетчеру организации")
         start,end = ops.shift_times(time_from,time_to)
-        item = dict(id=shift_id, work_date=_day(work_date), shift_number=shift_number, employee=employee,
+        item = dict(id=shift_id, organization_id=organization_id, work_date=_day(work_date), shift_number=shift_number, employee=employee,
                     equipment=equipment, assigned_employee=assigned_employee, assigned_equipment=assigned_equipment,
                     time_from=start,time_to=end)
         with self._connection() as conn:
             for key, plate in (("equipment","registration_number"),("assigned_equipment","assigned_registration_number")):
                 ref = conn.execute("""SELECT registration_number FROM shift_references
                     WHERE organization_id=? AND kind='equipment' AND name_key=?""",
-                    (organization_id,(item[key] or "").casefold())).fetchone()
+                    (organization_id, shift_equipment.current_key(conn, organization_id, (item[key] or "").casefold()))).fetchone()
                 item[plate] = ref[0] if ref else ""
             scope,params = _scope_sql(user, management=True)
             ops.conflicts(conn,[item],scope,params)

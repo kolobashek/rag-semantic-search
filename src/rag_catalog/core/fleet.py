@@ -158,11 +158,34 @@ class FleetRegister:
 
     @staticmethod
     def _machine(conn, machine_id):
-        row = conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number
+        row = conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number,
+                                     equipment_name,equipment_category,licence_kind,licence_mark,revision,working_name
                               FROM shift_references WHERE id=? AND kind='equipment'""", (machine_id,)).fetchone()
         if not row:
             raise PermissionError("Техника недоступна")
         return dict(row)
+
+    def editable_organizations(self, token):
+        user = self._actor(token)
+        return {org["id"]: org["name"] for org in self.journal._directory(user)
+                if user.get("is_platform_admin") or
+                {"admin", "fleet"}.intersection(user.get("organization_roles", {}).get(org["id"], ()))}
+
+    def save_machine(self, token, *, organization_id, name, registration_number="", fleet_number="",
+                     equipment_category="", licence_kind="", licence_mark="", record_id=None, revision=None,
+                     working_name=None):
+        user = self._actor(token)
+        self._access(user, organization_id, write=True)
+        if organization_id not in {row["id"] for row in self.journal._directory(user)}:
+            raise PermissionError("Организация недоступна")
+        if record_id is not None and revision is None:
+            raise ValueError("Откройте карточку заново")
+        if not name or not name.strip():
+            raise ValueError("Укажите марку и модель техники.")
+        return self.journal._write_reference(
+            user, "equipment", name, organization_id=organization_id, record_id=record_id, revision=revision,
+            registration_number=registration_number, fleet_number=fleet_number, equipment_category=equipment_category,
+            licence_kind=licence_kind, licence_mark=licence_mark, working_name=working_name, fleet_card=True)
 
     def machines(self, token):
         user = self._actor(token)
@@ -173,7 +196,7 @@ class FleetRegister:
     @classmethod
     def _machines_for(cls, conn, user):
         result = []
-        equipment = conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number
+        equipment = conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number,working_name
                                     FROM shift_references WHERE kind='equipment' ORDER BY name_key""")
         history = defaultdict(list)
         for row in conn.execute("""SELECT e.* FROM fleet_entries e WHERE NOT EXISTS
@@ -193,6 +216,9 @@ class FleetRegister:
             conn.execute("BEGIN")
             machine = self._machine(conn, machine_id)
             self._access(user, machine["organization_id"], write=True)
+            machine["former_names"] = [dict(r) for r in conn.execute("""
+                SELECT name,actor,changed_at FROM shift_equipment_names
+                WHERE equipment_id=? ORDER BY id DESC""", (machine_id,))]
             entries = [dict(r) for r in conn.execute("""SELECT * FROM fleet_entries
                        WHERE equipment_id=? ORDER BY day DESC,id DESC""", (machine_id,))]
             replaced = {r["previous"] for r in entries}

@@ -3,6 +3,7 @@
 import json
 from uuid import uuid4
 
+from . import shift_equipment
 from .shift_operations import HOURLY, TRIP_WORK, number
 
 DEFAULTS = {
@@ -125,16 +126,14 @@ def save_rate(conn, org, actor, *, code, target, unit, price, since, equipment="
         raise ValueError("Назначение тарифа не включено для этого вида времени")
     if unit not in UNITS:
         raise ValueError("Выберите час или минуту")
-    for ref, name in (("equipment", equipment), ("workplace", workplace)):
-        if name and not conn.execute("""SELECT 1 FROM shift_references WHERE organization_id=? AND kind=?
-                                     AND name=? AND archived=0""", (org, ref, name)).fetchone():
-            raise ValueError("Техника или объект отсутствуют в справочнике организации")
+    names = shift_equipment.rate_scope(conn, org, equipment, workplace)
     cents = int(100 * number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
-    key = (org, code, target, equipment, workplace, since)
-    current = conn.execute("""SELECT max(id) FROM shift_time_rates WHERE org=? AND code=? AND target=?
-                             AND equipment=? AND workplace=? AND since=?""", key).fetchone()[0]
-    if current != previous:
+    current = conn.execute("""SELECT id,equipment FROM shift_time_rates WHERE org=? AND code=? AND target=?
+                             AND equipment IN (SELECT value FROM json_each(?)) AND workplace=? AND since=?
+                             ORDER BY id DESC LIMIT 1""", (org, code, target, names, workplace, since)).fetchone()
+    if (current[0] if current else None) != previous:
         raise ValueError("Тариф на эту дату уже задан или изменён. Откройте его из списка")
+    key = (org, code, target, current[1] if current else equipment, workplace, since)
     return conn.execute("""INSERT INTO shift_time_rates(org,code,target,equipment,workplace,since,unit,kopecks,actor)
                         VALUES(?,?,?,?,?,?,?,?,?)""", (*key, unit, cents, actor)).lastrowid
 
@@ -145,9 +144,9 @@ def priority(rate):
 
 def rates(conn, org, target, day, equipment, workplace):
     rows = conn.execute("""SELECT * FROM shift_time_rates WHERE org=? AND target=? AND since<=?
-                        AND (equipment='' OR equipment=?) AND (workplace='' OR workplace=?)
+                        AND (equipment='' OR equipment IN (SELECT value FROM json_each(?))) AND (workplace='' OR workplace=?)
                         ORDER BY (equipment<>'')+(workplace<>'') DESC,(equipment<>'') DESC,since DESC,id DESC""",
-                        (org, target, day, equipment, workplace))
+                        (org, target, day, shift_equipment.names_json(conn, org, equipment), workplace))
     result = {}
     for r in rows:
         result.setdefault(r["code"], dict(r))

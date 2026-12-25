@@ -20,7 +20,8 @@ def test_org_shift_editor_uses_local_references_and_employee(office, pages):
     token = auth.create_session(username=ADMIN)
     journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
     for kind, name in [("equipment", "Машина Север"), ("workplace", "Склад Север")]:
-        journal.save_reference(token, kind, name, organization_id="north",**(TRUCK if kind=="equipment" else {}))
+        journal.save_reference(token, kind, name, organization_id="north",
+                               **(dict(TRUCK, working_name="Синий") if kind=="equipment" else {}))
     assert auth.admin_create_user(username="local-driver", display_name="Водитель Севера", password=password,
                                   roles=["driver"], organization_id="north", must_change_password=False)
     journal.set_categories(token,"north","local-driver",["truck"],licences=TRUCK_DOC)
@@ -31,6 +32,9 @@ def test_org_shift_editor_uses_local_references_and_employee(office, pages):
     assert not org.is_visible()
     for label, option in [("Фактически отработал", "Водитель Севера"), ("Фактическая техника / госномер", "Машина Север"), ("Объект", "Склад Север")]:
         dialog.get_by_label(label,exact=True).click()
+        if option == "Машина Север":
+            dialog.get_by_label(label, exact=True).fill("синий")
+            option = "Синий · Машина Север"
         page.get_by_role("option", name=option, exact=True).click()
     dialog.get_by_role("button", name="Сохранить", exact=True).click()
     dialog.wait_for(state="hidden")

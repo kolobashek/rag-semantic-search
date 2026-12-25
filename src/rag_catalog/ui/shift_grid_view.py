@@ -150,6 +150,8 @@ async def show_shift_grid(journal, call, managed_orgs, refresh, error, username,
                          key=str.casefold) for k in DIRECTORIES}
     choices["organization"] = choices["organization"] or [managed_orgs[org]]
     choices["employee"] = sorted(labels.values(), key=str.casefold)
+    working_names = {r["name"]: r["working_name"] for r in refs
+                     if r["kind"] == "equipment" and r["organization_id"] == org and r.get("working_name")}
     originals.sort(key=lambda r: (r["work_date"], r["shift_number"], r["id"]))
     initial = [_draft(row, labels) for row in originals]
     busy = False
@@ -211,7 +213,7 @@ async def show_shift_grid(journal, call, managed_orgs, refresh, error, username,
 
     with ui.dialog().props("maximized persistent") as dialog:
         grid = ShiftGrid()
-        grid.props.update(choices=choices, initial=initial, limit=MAX_ROWS, owner=username, org=org,
+        grid.props.update(choices=choices, aliases=working_names, initial=initial, limit=MAX_ROWS, owner=username, org=org,
                           restore=recovery["key"] if recovery else "")
         grid.on("save", save)
         grid.on("history", previous)

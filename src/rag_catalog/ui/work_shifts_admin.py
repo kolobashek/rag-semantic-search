@@ -407,6 +407,28 @@ def _crew_fields(journal, call, scope, row, report):
     return read
 
 
+def equipment_fields(row, kind_field=None):
+    with ui.column().classes("w-full gap-3") as fields:
+        with ui.row().classes("w-full gap-3"):
+            registration = ui.input("Госномер", value=row.get("registration_number", "")).props("maxlength=32").classes("flex-1 min-w-0")
+            fleet = ui.input("Бортовой номер", value=row.get("fleet_number", "")).props("maxlength=32").classes("flex-1 min-w-0")
+        working = ui.input("Рабочее название", value=row.get("working_name", "")).props("maxlength=80 clearable").classes("w-full")
+        category = ui.select(VEHICLE_CATEGORIES, label="Категория техники",
+                             value=row.get("equipment_category") or None).classes("w-full")
+        doc_kind = ui.select(LICENCES, label="Требуемое удостоверение", value=row.get("licence_kind") or None).classes("w-full")
+        doc_mark = ui.select(MARKS.get(doc_kind.value, []), label="Требуемая категория прав",
+                             value=row.get("licence_mark") or None).classes("w-full")
+        doc_kind.on_value_change(lambda: doc_mark.set_options(MARKS.get(doc_kind.value, []), value=None))
+    if kind_field is not None:
+        fields.bind_visibility_from(kind_field, "value", value="equipment")
+
+    def read():
+        return dict(registration_number=registration.value or "", fleet_number=fleet.value or "",
+                    working_name=working.value or "", equipment_category=category.value or "",
+                    licence_kind=doc_kind.value or "", licence_mark=doc_mark.value or "")
+    return read
+
+
 async def open_directory_editor(journal, call, organizations, kind, on_saved, report, *, row=None, choose_kind=False,
                           references=(), employer_id=None):
     row = row or {}
@@ -504,18 +526,7 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
             kind_field.set_enabled(not row)
             kind_field.set_visibility(choose_kind)
             name = ui.input("Название", value=row.get("equipment_name") or row.get("name", "")).props("maxlength=200").classes("w-full")
-            with ui.row().classes("w-full gap-3") as numbers:
-                registration = ui.input("Госномер", value=row.get("registration_number", "")).props("maxlength=32").classes("flex-1 min-w-0")
-                fleet = ui.input("Бортовой номер", value=row.get("fleet_number", "")).props("maxlength=32").classes("flex-1 min-w-0")
-            eq_category = ui.select(VEHICLE_CATEGORIES, label="Категория техники",
-                                    value=row.get("equipment_category") or None).classes("w-full")
-            eq_category.bind_visibility_from(kind_field,"value",value="equipment")
-            with ui.row().classes("w-full gap-3") as requirements:
-                doc_kind = ui.select(LICENCES,label="Требуемое удостоверение",value=row.get("licence_kind") or None).classes("w-full")
-                doc_mark = ui.select(MARKS.get(doc_kind.value,[]),label="Требуемая категория прав",value=row.get("licence_mark") or None)
-                doc_kind.on_value_change(lambda:doc_mark.set_options(MARKS.get(doc_kind.value,[]),value=None))
-            requirements.bind_visibility_from(kind_field,"value",value="equipment")
-            numbers.bind_visibility_from(kind_field, "value", value="equipment")
+            read_equipment = equipment_fields(row, kind_field)
             read_crew = _crew_fields(journal, call, existing_org, row, report) if row and kind == "equipment" else None
         archived = ui.checkbox("В архиве", value=row.get("status") == "blocked" if employee else bool(row.get("archived")))
         archived.set_visibility(bool(row))
@@ -539,17 +550,14 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
                                        archived=archived.value, organization_id=org.value)
                     password.set_value("")
                 else:
-                    if kind_field.value=="equipment" and not archived.value and not (eq_category.value and doc_mark.value and doc_kind.value):
+                    equipment = read_equipment() if kind_field.value == "equipment" else {}
+                    if equipment and not archived.value and not all(equipment[k] for k in ("equipment_category", "licence_kind", "licence_mark")):
                         raise ValueError("Выберите категорию техники, удостоверение и категорию прав")
                     value = await call(journal.save_reference, kind_field.value, name.value or "",
                                        record_id=row.get("id"), revision=row.get("revision"), archived=archived.value,
                                        organization_id=org.value,
-                                       registration_number=registration.value if kind_field.value == "equipment" else "",
-                                       fleet_number=fleet.value if kind_field.value == "equipment" else "",
-                                       equipment_category=(eq_category.value or "") if kind_field.value=="equipment" else "",
                                        crew_rentals=read_crew() if read_crew and not archived.value else None,
-                                       licence_kind=(doc_kind.value or "") if kind_field.value=="equipment" else "",
-                                       licence_mark=(doc_mark.value or "") if kind_field.value=="equipment" else "")
+                                       **equipment)
                 editor.close()
                 await on_saved(org.value, value)
             except Exception as exc:
@@ -748,7 +756,7 @@ async def show_shift_administration(state, journal):
     def filter_references():
         text = (find_ref.value or "").strip().casefold().replace("ё", "е")
         refs.rows = [r for r in all_refs if (not ref_kind.value or ref_kind.value == r["kind"])
-                     and text in r["name"].casefold().replace("ё", "е")]
+                     and text in r["display_name"].casefold().replace("ё", "е")]
         refs.selected = []
         selection_changed()
         refs.update()
@@ -756,6 +764,7 @@ async def show_shift_administration(state, journal):
     async def refresh_references():
         try:
             all_refs[:] = [dict(r, kind_label=REFERENCE_LABELS[r["kind"]], org_name=organizations.get(r["organization_id"], ""),
+                               display_name=" · ".join(filter(None, (r["name"], r.get("working_name")))),
                                category_label=VEHICLE_CATEGORIES.get(r["equipment_category"], ""),
                                permit_label=" ".join(filter(None, ({"tractor": "УТМ", "road": "ВУ"}.get(r["licence_kind"]), r["licence_mark"]))),
                                state="Архив" if r["archived"] else "Активна")
@@ -836,7 +845,7 @@ async def show_shift_administration(state, journal):
                         'flat aria-label="Комментарии к записи"').tooltip("Комментарии к записи")
                     ui.button(icon="refresh", on_click=refresh_references).props("flat").tooltip("Обновить справочники")
                 scope_fields = (("org_name", "Журнал"),) if len(organizations)>1 else ()
-                refs = ui.table(columns=columns((*scope_fields, ("kind_label", "Справочник"), ("name", "Название"),
+                refs = ui.table(columns=columns((*scope_fields, ("kind_label", "Справочник"), ("display_name", "Название"),
                                                ("category_label", "Категория техники"), ("permit_label", "Права"), ("state", "Статус"))),
                                 rows=[], row_key="id", selection="multiple", on_select=selection_changed,
                                 pagination=15).classes("w-full").props("flat wrap-cells")

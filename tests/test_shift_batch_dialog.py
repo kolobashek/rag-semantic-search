@@ -10,12 +10,12 @@ def test_batch_choices_are_scoped_and_exclude_incomplete_machinery():
     valid = dict(kind="equipment", organization_id="north", name="Самосвал", equipment_category="truck",
                  licence_kind="road", licence_mark="C")
     choices = _options("north", [
-        valid, dict(valid, name="Без допуска", licence_mark=""),
+        valid, dict(valid, name="Самосвал 2", working_name="Запасной"), dict(valid, name="Без допуска", licence_mark=""),
         dict(valid, name="Архив", archived=1), dict(valid, name="Чужой", organization_id="south"),
         dict(kind="partner", name="Заказчик", organization_id="north"),
         dict(kind="organization", name="Север", organization_id="north"),
     ], {"one": "Иванов И.", "two": "Иванов И."})
-    assert choices["equipment"] == {"Самосвал": "Самосвал"}
+    assert choices["equipment"] == {"Самосвал": "Самосвал", "Самосвал 2": "Запасной · Самосвал 2"}
     assert choices["partner"] == {"Заказчик": "Заказчик"}
     assert "organization" not in choices
     assert len(set(choices["employee"].values())) == 2

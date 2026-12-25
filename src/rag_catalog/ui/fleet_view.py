@@ -9,7 +9,7 @@ from nicegui import run, ui
 from rag_catalog.core.fleet import ANSWERS, DEADLINES, DEALS, KINDS, RISKS, SCAN_TYPES, FleetRegister
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES
 
-from .work_shifts_admin import load_shift_journal
+from .work_shifts_admin import equipment_fields, load_shift_journal
 
 _CARD_STYLE = "background:var(--rag-surface-strong) !important; overflow-wrap:anywhere;"
 
@@ -133,6 +133,42 @@ def _editor(machine, save, row=None, kind="register"):
     dialog.open()
 
 
+def _machine_editor(store, token, organizations, on_saved, row=None):
+    source = row or {}
+    with ui.dialog() as dialog, ui.card().classes("w-full gap-3").style(_CARD_STYLE + "max-width:560px"):
+        ui.label("Карточка машины" if row else "Новая машина").classes("text-lg font-semibold")
+        scope = source.get("organization_id") or next(iter(organizations), None)
+        org = None
+        if not row and len(organizations) > 1:
+            org = ui.select(organizations, label="Журнал").classes("w-full")
+        name = ui.input("Марка и модель", value=source.get("equipment_name") or source.get("name", "")).props(
+            "maxlength=200").classes("w-full")
+        read_equipment = equipment_fields(source)
+
+        async def submit():
+            button.disable()
+            try:
+                organization = org.value if org is not None else scope
+                if not organization:
+                    raise ValueError("Выберите журнал.")
+                await run.io_bound(store.save_machine, token, organization_id=organization, name=name.value,
+                                   record_id=source.get("id"), revision=source.get("revision"), **read_equipment())
+                dialog.close()
+                ui.notify("Карточка сохранена", type="positive")
+                await on_saved()
+            except Exception as exc:
+                _error(exc)
+            finally:
+                if not button.is_deleted:
+                    button.enable()
+
+        with ui.row().classes("w-full justify-end items-center"):
+            ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
+            button = ui.button("Сохранить", icon="save", on_click=submit).props("no-caps")
+    dialog.on("hide", dialog.delete)
+    dialog.open()
+
+
 async def _card(store, token, mid, refresh):
     async def load():
         return await run.io_bound(store.detail, token, mid)
@@ -140,7 +176,7 @@ async def _card(store, token, mid, refresh):
     machine = await load()
     with ui.dialog() as dialog, ui.card().classes("w-full gap-3").style(_CARD_STYLE + "max-width:850px"):
         with ui.row().classes("items-center w-full"):
-            ui.label(machine["name"]).classes("text-lg font-semibold flex-1 min-w-0 break-words")
+            title = ui.label(machine["name"]).classes("text-lg font-semibold flex-1 min-w-0 break-words")
             ui.button(icon="close", on_click=dialog.close).props("flat dense round").tooltip("Закрыть")
         body = ui.column().classes("w-full gap-3")
 
@@ -154,11 +190,27 @@ async def _card(store, token, mid, refresh):
             dialog.close()
             _error(exc)
 
+    async def reload_card():
+        draw(await load())
+        await refresh()
+
     def draw(data, selected=None):
         if body.is_deleted:
             return
+        title.set_text(data["name"])
         body.clear()
         with body:
+            with ui.row().classes("w-full items-center gap-2"):
+                if data["working_name"]:
+                    ui.label(data["working_name"]).classes("font-medium break-words min-w-0")
+                ui.space()
+                ui.button("Изменить карточку", icon="edit",
+                          on_click=lambda: _machine_editor(store, token, {}, reload_card, data)).props("outline no-caps")
+            if data["former_names"]:
+                with ui.expansion("Прежние наименования и номера", icon="history").classes("w-full"):
+                    for item in data["former_names"]:
+                        ui.label(item["name"]).classes("break-words")
+                        ui.label(_stamp(dict(author=item["actor"], created_at=item["changed_at"]))).classes("rag-meta text-xs")
             with ui.row().classes("w-full gap-4"):
                 for label, value in (("Собственник", data["owner"]), ("Зарегистрирована на", data["registered_to"]),
                                      ("Регистрация", data["registration"])):
@@ -277,10 +329,14 @@ def render_fleet(state):
     token = state.auth_token
     store = None
     items = []
+    organizations = {}
     with ui.column().classes("w-full gap-3 min-w-0"):
         with ui.row().classes("w-full items-center gap-2"):
             ui.label("Техника").classes("text-xl font-semibold")
             counts = ui.label().classes("rag-meta flex-1 min-w-0")
+            add = ui.button("Добавить машину", icon="add", on_click=lambda: _machine_editor(
+                store, token, organizations, refresh)).props("no-caps")
+            add.set_visibility(False)
             ui.button(icon="refresh", on_click=lambda: refresh()).props("round flat").tooltip("Обновить технику")
         with ui.row().classes("w-full items-center gap-3"):
             search = ui.input("Техника или номер", on_change=lambda: apply()).props(
@@ -306,6 +362,9 @@ def render_fleet(state):
               <q-btn v-if="props.row.private" flat no-caps dense color="primary" align="left"
                      class="text-left" :label="props.value" @click="$parent.$emit('open-machine', props.row.id)"/>
               <span v-else>{{ props.value }}</span>
+              <div v-if="props.row.working_name" class="text-caption" style="overflow-wrap:anywhere">
+                {{ props.row.working_name }}
+              </div>
               <div v-if="props.row.archived" class="text-caption">В архиве</div>
             </q-td>""")
         for key in DEADLINES:
@@ -337,12 +396,15 @@ def render_fleet(state):
                 </q-td>""")
 
     def apply():
-        query = "".join((search.value or "").casefold().split())
+        def compact(value):
+            return "".join(value.casefold().replace("ё", "е").split())
+
+        query = compact(search.value or "")
         rows = []
         for machine in items:
             if machine["archived"] and not archive.value:
                 continue
-            if query not in "".join(machine["name"].casefold().split()):
+            if query not in compact(machine["name"]) and query not in compact(machine["working_name"]):
                 continue
             if sales.value != "Все" and machine.get("sale_status") != sales.value:
                 continue
@@ -362,14 +424,16 @@ def render_fleet(state):
         table.update()
 
     async def refresh():
-        nonlocal store
+        nonlocal store, organizations
         try:
             if store is None:
                 store = await run.io_bound(FleetRegister, await load_shift_journal(state))
             machines = await run.io_bound(store.machines, token)
+            organizations = await run.io_bound(store.editable_organizations, token)
             if table.is_deleted:
                 return
             items[:] = machines
+            add.set_visibility(bool(organizations))
             private = any(m["private"] for m in machines)
             sales.set_visibility(private)
             if not private:
@@ -379,6 +443,7 @@ def render_fleet(state):
         except Exception as exc:
             items.clear()
             if not table.is_deleted:
+                add.set_visibility(False)
                 apply()
                 _error(exc)
 

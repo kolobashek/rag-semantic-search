@@ -5,6 +5,8 @@ from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 
+from . import shift_equipment
+
 UNITS = {"hour": "ч", "km": "км", "trip": "рейс", "ton": "т"}
 TRIP_WORK = "Рейсы"
 HOURLY = {"work": "Работа", "repair": "Ремонт"}
@@ -207,9 +209,9 @@ def shift_times(start, end):
 def applicable_rates(conn, org, day, equipment, workplace):
     rows = conn.execute(
         """SELECT * FROM shift_rates WHERE organization_id=? AND since<=?
-        AND (equipment='' OR equipment=?) AND (workplace='' OR workplace=?)
+        AND (equipment='' OR equipment IN (SELECT value FROM json_each(?))) AND (workplace='' OR workplace=?)
         ORDER BY work_key,unit,(equipment<>'')+(workplace<>'') DESC,(equipment<>'') DESC,since DESC,id DESC""",
-        (org, day, equipment, workplace),
+        (org, day, shift_equipment.names_json(conn, org, equipment), workplace),
     )
     selected = {}
     for row in rows:
@@ -271,11 +273,15 @@ def conflicts(conn, rows, scope, params, *, matches=None):
         if 0 < d.toordinal() + i <= date.max.toordinal()
     }
     others = conn.execute(
-        f"""SELECT id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
+        f"""SELECT id,organization_id,work_date,shift_number,time_from,time_to,employee,assigned_employee,
         equipment,assigned_equipment,registration_number,assigned_registration_number FROM shifts
         WHERE deleted=0 AND work_date IN (SELECT value FROM json_each(?)) AND {scope}""",
         (json.dumps(sorted(neighbors)), *params),
     )
+
+    former = {(org, old): new for org, old, new in conn.execute("""
+        SELECT h.organization_id,h.name_key,r.name_key FROM shift_equipment_names h
+        JOIN shift_references r ON r.id=h.equipment_id""")}
 
     def resources(r):
         out = set()
@@ -287,6 +293,8 @@ def conflicts(conn, rows, scope, params, *, matches=None):
             for field in fields:
                 if v := r.get(field):
                     value = v.casefold()
+                    if kind == "техника":
+                        value = former.get((r.get("organization_id"), value), value)
                     out.add((kind, "".join(c for c in value if c.isalnum()) if kind == "госномер" else value))
         return out
 

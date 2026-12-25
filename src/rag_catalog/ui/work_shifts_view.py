@@ -892,6 +892,11 @@ def render_work_shifts(state: PageState) -> None:
                 inputs["entry_type"].on_value_change(update_save)
                 dialog.on("show", check_overlap)
 
+            def equipment_choices(names):
+                labels = {r["name"]: r["working_name"] for r in references
+                          if r["organization_id"] == org.value and r["kind"] == "equipment" and r.get("working_name")}
+                return {name: f"{labels[name]} · {name}" if name in labels else name for name in sorted(names)}
+
             def set_reference(key, value):
                 field = inputs[key]
                 options = {r["name"] for r in references if r["organization_id"] == org.value and r["kind"] == key}
@@ -904,13 +909,13 @@ def render_work_shifts(state: PageState) -> None:
                     value = None
                 if value:
                     options.add(value)
-                field.set_options(sorted(options), value=value)
+                field.set_options(equipment_choices(options) if key == "equipment" else sorted(options), value=value)
                 field.set_enabled(bool(org.value) and (key != "organization" or org.value == "default"
                                                        or len(options)>1 or employer_id() is not None))
                 if key == "equipment":
                     assigned = inputs["assigned_equipment"]
                     current = (assigned.value or row.get("assigned_equipment") or None) if other_machine.value else None
-                    assigned.set_options(sorted(options | ({current} if current else set())), value=current)
+                    assigned.set_options(equipment_choices(options | ({current} if current else set())), value=current)
 
             def show_replacements():
                 category.set_visibility(org.value in managed_orgs and other_person.value)
@@ -977,7 +982,8 @@ def render_work_shifts(state: PageState) -> None:
                            and r["equipment_category"] and r["licence_kind"] and r["licence_mark"]}
                     historic = not new and inputs["work_date"].value == row["work_date"] and inputs["organization"].value == row["organization"]
                     if historic and row["equipment"] and which == row["equipment"]:
-                        eqs.setdefault(row["equipment"],{})
+                        eqs.setdefault(row["equipment"], next((r for r in eqs.values()
+                                       if row["equipment"] in r.get("former_names", ())), {}))
                     def allowed(person,name):
                         r = eqs.get(name)
                         rights = permits.get(person,())
@@ -986,7 +992,7 @@ def render_work_shifts(state: PageState) -> None:
                     which = which if vehicle and which in eqs else None
                     if not manager and who and which and not allowed(who, which):
                         which = None
-                    possible_eqs = sorted(k for k in eqs if manager or not who or allowed(who,k))
+                    possible_eqs = equipment_choices(k for k in eqs if manager or not who or allowed(who,k))
                     assigned = inputs["assigned_employee"]
                     assigned_machine = (inputs["assigned_equipment"].value or which) if vehicle else None
                     crew = {person for person in rental_drivers.get((assigned_machine or "").casefold(), {})

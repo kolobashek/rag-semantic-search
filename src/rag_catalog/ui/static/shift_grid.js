@@ -73,7 +73,7 @@ const cellData = row => Object.fromEntries(columns.map(([k]) => [k, row[k]]));
 const validCells = (row, keys) => row && keys.every(k => typeof row[k] === 'string');
 
 export default {
-  props: {choices: Object, initial: Array, limit: Number, id: String, owner: String, org: String,
+  props: {choices: Object, aliases: Object, initial: Array, limit: Number, id: String, owner: String, org: String,
           inbox: Boolean, organizations: Object, restore: String},
   emits: ['save', 'cancel', 'history', 'resume'],
   data() {
@@ -380,8 +380,14 @@ export default {
       this.rows.forEach((row,i) => { if (row[key] === prev) this.input(i, key, this.common[key]); });
       this.clearFeedback();
     },
+    optionLabel(key, value) {
+      const alias = key === 'equipment' && this.aliases?.[value];
+      return alias ? alias + ' · ' + value : value;
+    },
     filter(key, text, update) {
-      update(() => { this.options[key] = this.choices[key].filter(s => s.toLowerCase().includes(text.toLowerCase())); });
+      const query = text.toLowerCase().replaceAll('ё', 'е');
+      update(() => { this.options[key] = this.choices[key].filter(s =>
+        this.optionLabel(key, s).toLowerCase().replaceAll('ё', 'е').includes(query)); });
     },
     resize(count) {
       if (!Number.isInteger(count) || count < 1 || count > this.limit) {
@@ -439,7 +445,11 @@ export default {
       row[key] = row[key].trim();
       if (key === 'work_date' || key === 'shift_number') this.offer(i);
       if (this.choices[key]) {
-        const matches = this.choices[key].filter(s => s.toLowerCase() === row[key].toLowerCase());
+        const query = row[key].toLowerCase();
+        let matches = this.choices[key].filter(s => s.toLowerCase() === query);
+        if (key === 'equipment' && query && !matches.length) {
+          matches = this.choices[key].filter(s => this.aliases?.[s]?.toLowerCase() === query);
+        }
         if (matches.length === 1) row[key] = matches[0];
       }
     },
@@ -551,7 +561,7 @@ export default {
       <q-select v-for="k in commonKeys" :key="k" dense outlined clearable use-input fill-input hide-selected
         :model-value="common[k] || null" @update:model-value="v => commonValue(k, v)"
         :label="titles[k]" :options="options[k]" :input-debounce="80"
-        @filter="(v, update) => filter(k, v, update)">
+        :option-label="v => optionLabel(k, v)" @filter="(v, update) => filter(k, v, update)">
         <template #no-option><q-item><q-item-section>Нет совпадений</q-item-section></q-item></template>
       </q-select>
       <label class="sg-count">Строк
@@ -625,7 +635,7 @@ export default {
       </table>
     </div>
     <datalist v-for="(items,k) in choices" :id="id+'-'+k" :key="k">
-      <option v-for="s in items" :value="s" :key="s"></option>
+      <option v-for="s in items" :value="s" :key="s" :label="k==='equipment' ? aliases?.[s] : null"></option>
     </datalist>
     <div class="sg-bar sg-bottom">
       <q-btn v-if="!editing" flat dense no-caps color="primary" icon="add" label="Строка"
@@ -644,7 +654,7 @@ export default {
           <div class="q-mb-md">Будет заменено значений: {{targets.length}}</div>
           <q-select v-if="choices[bulkKey]" v-model="bulkValue" :options="options[bulkKey]"
             outlined clearable autofocus use-input fill-input hide-selected :label="titles[bulkKey]"
-            @filter="(v, update) => filter(bulkKey, v, update)" />
+            :option-label="v => optionLabel(bulkKey, v)" @filter="(v, update) => filter(bulkKey, v, update)" />
           <q-select v-else-if="bulkKey==='shift_number'" v-model="bulkValue" :options="['1','2','3']"
             outlined autofocus :label="titles[bulkKey]" />
           <q-input v-else v-model="bulkValue" outlined autofocus :label="titles[bulkKey]" clearable />

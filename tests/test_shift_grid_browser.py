@@ -22,7 +22,7 @@ def test_grid_series_and_save(office, pages, tmp_path):
                           categories=["truck"], licences={"road": {"marks": ["C"], "since": "2022-01-01",
                                                                   "until": "2030-01-01"}})
     journal.save_reference(token, "equipment", "Самосвал", organization_id="north", registration_number="123",
-                           equipment_category="truck", licence_kind="road", licence_mark="C")
+                           equipment_category="truck", licence_kind="road", licence_mark="C", working_name="Синий")
     journal.save_reference(token, "workplace", "Карьер", organization_id="north")
     journal.save_reference(token, "partner", "Заказчик", organization_id="north")
     errors = []
@@ -44,6 +44,14 @@ def test_grid_series_and_save(office, pages, tmp_path):
         print(errors[:3])
         raise
     assert page.locator(".sg-scroll tbody tr").count() == 20
+    cell(0, 6).fill("синий")
+    cell(0, 6).press("Tab")
+    expect(cell(0, 6)).to_have_value("Самосвал · гос. 123")
+    button("Заполнить: Техника / госномер").click()
+    page.get_by_role("dialog").last.locator("input").fill("Синий")
+    page.get_by_role("option", name="Синий · Самосвал · гос. 123").click()
+    button("Заполнить: 20").click()
+    expect(cell(19, 6)).to_have_value("Самосвал · гос. 123")
     page.get_by_label("Количество строк").fill("30")
     page.get_by_label("Количество строк").press("Enter")
     assert page.locator(".sg-scroll tbody tr").count() == 30

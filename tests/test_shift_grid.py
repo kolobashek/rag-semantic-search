@@ -5,6 +5,8 @@ from datetime import date, timedelta
 import pytest
 from test_shift_batch_edit import desk as desk
 
+from rag_catalog.core import shift_operations, shift_time
+from rag_catalog.core.fleet import FleetRegister
 from rag_catalog.core.shift_grid import GridIssues
 from rag_catalog.core.waybill_documents import WaybillDocuments
 
@@ -18,6 +20,47 @@ def grid(desk):
                 organization="North", equipment=data["equipment"], workplace="Pit", partner="Client",
                 hours="8:11", repair_hours="1,5", breaks="0:15")
     return journal, line, spare
+
+
+def test_equipment_card_rename_preserves_shift_identity_and_prices(grid):
+    journal, row, _ = grid
+    store = FleetRegister(journal)
+    original = row["equipment"]
+    machine = next(m for m in store.machines("admin") if m["name"] == original)
+    row.update(hours="8", meter_start="100", meter_hours="8", meter_end="108")
+    journal.save_grid("dispatcher", "default", [row])
+    snapshot = journal.get("dispatcher", 1)
+    journal.add_rate("admin", organization_id="default", equipment=original, work="Рейсы", unit="trip",
+                     price=25, since="2026-01-01")
+    with journal._connection() as db:
+        terms = dict(code="work", unit="hour", target="pay", since="2026-01-01")
+        rate = shift_time.save_rate(db, "default", "admin", **terms, price=100, equipment=original)
+    for plate in ("C3", "D4"):
+        detail = store.detail("admin", machine["id"])
+        current = store.save_machine("admin", organization_id="default", name="Truck", registration_number=plate,
+                                     record_id=machine["id"], revision=detail["revision"], working_name="Blue",
+                                     equipment_category="truck", licence_kind="road", licence_mark="C")
+    assert journal.get("dispatcher", 1) == snapshot
+    with journal._connection() as db:
+        assert shift_time.rates(db, "default", "pay", "2026-10-12", current, "")["work"]["kopecks"] == 10000
+        assert shift_operations.applicable_rates(db, "default", "2026-10-12", current, "")[0]["kopecks"] == 2500
+        with pytest.raises(ValueError, match="уже задан"):
+            shift_time.save_rate(db, "default", "admin", **terms, price=123, equipment=current)
+        shift_time.save_rate(db, "default", "admin", **terms, price=110, equipment=original, previous=rate)
+        assert shift_time.rates(db, "default", "pay", "2026-10-12", current, "")["work"]["kopecks"] == 11000
+    with pytest.raises(ValueError, match="уже задан"):
+        journal.add_rate("admin", organization_id="default", equipment=current, work="Рейсы", unit="trip",
+                         price=50, since="2026-01-01")
+    assert journal.conflict_preview("dispatcher", organization_id="default", work_date="2026-10-12",
+                                    shift_number=1, equipment=current, employee="vera")
+    query = dict(equipment=current, day="2026-10-13", shift=1)
+    assert journal.grid_previous("dispatcher", "default", [query], [])[0]["end"] == "108"
+    with pytest.raises(GridIssues, match="уже существует"):
+        journal.save_grid("dispatcher", "default", [dict(row, equipment=current, waybill_number="020")])
+    journal.save_grid("dispatcher", "default", [dict(row, equipment=current, waybill_number="020",
+                                                     shift_number="2", meter_start="108", meter_end="116")])
+    assert journal.get("dispatcher", 2)["equipment"] == current
+    assert journal.get("dispatcher", 2)["equipment_key"] == snapshot["equipment_key"]
 
 
 def test_two_shifts_distinct_pay_and_minutes(grid):

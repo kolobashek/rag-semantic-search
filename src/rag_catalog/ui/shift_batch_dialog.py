@@ -24,7 +24,8 @@ def _options(scope, references, people):
             continue
         if key == "equipment" and not all(item.get(k) for k in ("equipment_category", "licence_kind", "licence_mark")):
             continue
-        options[key][item["name"]] = item["name"]
+        alias = item.get("working_name") if key == "equipment" else None
+        options[key][item["name"]] = f'{alias} · {item["name"]}' if alias else item["name"]
     return {key: dict(sorted(values.items(), key=lambda pair: pair[1].casefold())) for key, values in options.items()}
 
 
