@@ -5,7 +5,7 @@ from decimal import Decimal
 from html import escape
 
 from rag_catalog.core.shift_operations import UNITS
-from rag_catalog.core.shift_payroll import GROUPS, PAY_METHODS
+from rag_catalog.core.shift_payroll import CASH_KINDS, GROUPS, PAY_METHODS
 
 PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО"}
 
@@ -32,12 +32,27 @@ def _paydate(p):
     return "Проверить даты" if p["day_conflict"] else "Уточнить"
 
 
+def settlement_status(p):
+    if p["due"] is None:
+        return "Не рассчитано"
+    if p["debt"]:
+        return "Долг сотрудника"
+    if p["due"]:
+        return "К доплате" if p["paid"] else "К выдаче"
+    return "Рассчитан" if p["paid"] or p["returned"] else "Нет остатка"
+
+
 def _statement(group):
     fields = {
         "gross": "Начислено", "advance": "Аванс наличными¹", "card_advance": "Аванс на карту",
         "card_salary": "Зарплата на карту", "alimony": "Алименты", "other_debit": "Прочие удержания",
-        "voluntary": "Взносы", "due": "К выдаче", "debt": "Долг",
+        "voluntary": "Взносы",
     }
+    if any(p["paid"] for p in group):
+        fields["paid"] = "Выдано"
+    if any(p["returned"] for p in group):
+        fields["returned"] = "Возврат"
+    fields.update(due="К выдаче", debt="Долг")
     rows = [[p["name"], _paydate(p), *(rub(p[key]) for key in fields), ""] for p in group]
     ready = [p for p in group if p["due"] is not None]
     rows.append(["Итого по рассчитанным", len(ready), *(rub(sum(p[k] for p in ready)) for k in fields), ""])
@@ -45,11 +60,13 @@ def _statement(group):
     if len(ready) != len(group):
         result += f"<p>Не вошли в итог: {len(group)-len(ready)}. Проверьте норму, тарифы и рейсы.</p>"
     if any(p["day_conflict"] for p in group):
-        result += "<p>Дни выплаты в авансах и карточке расходятся. Требуется сверка.</p>"
+        result += "<p>Дни выплаты в записях и карточке расходятся. Требуется сверка.</p>"
     pending = sum(bool(p["pending"] or p["pending_trips"] or any(t["pending"] for t in p["other_time"].values()))
                   for p in group)
     if pending:
         result += f"<p>Сотрудников с неподтверждённым временем или рейсами: {pending}. Они не включены в начисления.</p>"
+    if "paid" in fields:
+        result += "<p>Выдано наличными без авансов. К выдаче указан оставшийся расчёт, включая доплаты.</p>"
     return (result + "<p>¹ Включая ранее записанные авансы без способа выдачи.</p>"
             "<p class='sign'>Составил _____________________ &nbsp; Утверждаю _____________________ &nbsp; Дата ____________</p>")
 
@@ -76,8 +93,13 @@ def _slip(sheet, employee):
             desc += f' · {r["basis_points"]/100:g}%'
         rows.append([GROUPS[r["kind"]], desc, rub(r["calculated"])])
     rows += [["Итого начислено", "", rub(p["gross"])],
-             ["Всего вычтено", "Включая взносы и выплаты", rub(p["debit"] + p["voluntary"]) if p["gross"] is not None else "—"],
-             ["К выдаче", "", rub(p["due"])], ["Долг сотрудника", "", rub(p["debt"])]]
+             ["Всего вычтено", "Включая взносы, авансы и карту", rub(p["debit"] + p["voluntary"]) if p["gross"] is not None else "—"]]
+    if p.get("cash_lines"):
+        rows.append(["До расчёта наличными", "", rub(p["estimate"])])
+        for _, when, kind, amount in p["cash_lines"]:
+            rows.append([CASH_KINDS[kind], short_date(when), rub(amount)])
+    rows += [["К доплате" if p["paid"] and p["due"] else "К выдаче", "", rub(p["due"])],
+             ["Долг сотрудника", "", rub(p["debt"])]]
     parts.append(_table(["Расчёт", "Вид", "Сумма, ₽"], rows))
     if p["due"] is None:
         parts.append("<p>Расчёт неполный. Проверьте норму, тарифы и рейсы.</p>")
@@ -145,7 +167,10 @@ tr,.sign {{break-inside:avoid}} h3,h2 {{break-after:avoid}}
 .summary td:last-child {{min-width:16mm}} .summary tr:last-child {{font-weight:bold}}
 @media print {{
     body {{padding:0;font-size:9pt}} td,th {{padding:3px;overflow-wrap:anywhere}}
-    .summary table {{font-size:8pt}} .summary td:not(:first-child) {{white-space:nowrap}}
+    .summary table {{font-size:8pt;line-height:1.25}}
+    .summary th {{font-size:7.3pt;overflow-wrap:normal}}
+    .summary th:first-child {{width:17%}}
+    .summary td:not(:first-child) {{white-space:nowrap}}
     section+section {{margin:0;border:0}} button {{display:none}}
 }}
 </style><body>{button}{body}</body></html>"""

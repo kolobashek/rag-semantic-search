@@ -1,11 +1,21 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from test_shift_roles import accounts as accounts
 from test_shift_roles import data
 
-from rag_catalog.core.shift_payroll import DuplicateAdvance, MonthlyPayroll, advance_period, payday, suggested_day
+from rag_catalog.core.shift_payroll import (
+    DuplicateAdvance,
+    DuplicateCash,
+    MonthlyPayroll,
+    advance_period,
+    payday,
+    statement_changes,
+    suggested_day,
+)
 from rag_catalog.core.work_shifts import WorkShiftJournal
+from rag_catalog.ui.shift_pay_reports import render, settlement_status
 
 
 def test_personal_union_percent_of_gross_before_deductions(payroll):
@@ -39,6 +49,123 @@ def payroll(accounts, tmp_path):
     auth.set_payroll_owner("cloud")
     journal = WorkShiftJournal(tmp_path / "journal.db", auth)
     return journal, MonthlyPayroll(journal), tokens
+
+
+def test_cash_recalculation_with_bank_and_refund(payroll):
+    _, service, t = payroll
+    period = t["cloud"], "default", "2024-10"
+    args = *period, "driver"
+    service.add_item(*args, "bonus", "10000.25", "test")
+    service.add_item(*args, "card_salary", "2000", "from bank")
+    service.add_item(*args, "alimony", 500, "writ")
+    service.record_advance(*period[:2], "driver", "2024-10-25", 1000, day=25,
+                           channel="advance", receipt_key="a")
+    service.record_advance(*period[:2], "driver", "2024-11-02", 500, day=25,
+                           channel="card_advance", receipt_key="b")
+
+    def record(amount, key, refund=False):
+        state = service.sheet(*period)["snapshot"]["driver"]
+        return service.record_cash(*args, "2024-11-25", amount, receipt_key=key,
+                                   expected=state, basis="private-note", refund=refund)
+
+    first = service.sheet(*period)
+    service.prepare_statement(*period, -1, expected=first["snapshot"], previous=None)
+    assert first["people"]["driver"]["due"] == 600025
+    record(4000, "paid")
+    partial = service.sheet(*period)
+    p = partial["people"]["driver"]
+    assert (p["paid"], p["debit"], p["estimate"], p["due"], p["debt"]) == (400000, 400000, 600025, 200025, 0)
+    assert statement_changes(partial, -1) == [(p["name"], "Изменён")]
+    assert settlement_status(p) == "К доплате"
+    with pytest.raises(ValueError, match="остаток"):
+        record("2000.26", "too-much")
+    record("2000,25", "rest")
+    assert service.sheet(*period)["people"]["driver"]["balance"] == 0
+    correction = service.add_item(*args, "extra", 730, "extra shift")
+    record(730, "correction")
+    service.stop_item(*period, correction)
+    debt = service.sheet(*period)
+    p = debt["people"]["driver"]
+    assert (p["due"], p["debt"], p["paid"]) == (0, 73000, 673025)
+    assert settlement_status(p) == "Долг сотрудника"
+    with pytest.raises(ValueError, match="больше долга"):
+        record(731, "too-much", True)
+    record(200, "returned", True)
+    result = service.sheet(*period)
+    assert result["people"]["driver"]["debt"] == 53000
+    assert not service.sheet(*period[:2], "2024-11")["cash"]
+    assert not service.sheet(*period[:2], "2024-11")["people"]
+    for employee in (None, "driver"):
+        doc = render(result, "test", period[2], employee=employee)
+        assert "530.00" in doc and "200.00" in doc and "private-note" not in doc
+    assert "25.11.2024" in doc and "Доплата" in doc and "Возврат от сотрудника" in doc
+
+
+def test_cash_double_click_stale_write_acl_and_audit(payroll):
+    _, service, t = payroll
+    period = t["cloud"], "default", "2024-10"
+    bonus = service.add_item(*period, "driver", "bonus", 100, "test")
+    args = *period, "driver", "2024-11-15", 30
+    expected = service.sheet(*period)["snapshot"]["driver"]
+    for who in ("driver", "dispatch"):
+        with pytest.raises(PermissionError):
+            service.record_cash(t[who], *args[1:], expected=expected, receipt_key="x")
+    with pytest.raises(ValueError, match="дату"):
+        service.record_cash(*args[:4], "2024-09-30", 30, expected=expected, receipt_key="date")
+
+    def attempt(key):
+        try:
+            return service.record_cash(*args, expected=expected, receipt_key=key)
+        except ValueError as exc:
+            assert "изменились" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(attempt, ["one", "two"]))
+    assert ids.count(None) == 1
+    key = "two" if ids[0] is None else "one"
+    paid = attempt(key)
+    assert paid in ids and paid is not None
+    assert len(service.sheet(*period)["cash"]) == 1
+    with pytest.raises(ValueError, match="обработана"):
+        service.record_cash(*args[:-1], 29, expected=expected, receipt_key=key)
+    current = service.sheet(*period)["snapshot"]["driver"]
+    with pytest.raises(DuplicateCash):
+        service.record_cash(*args, expected=current, receipt_key="more")
+    second = service.record_cash(*args, expected=current, receipt_key="more", allow_duplicate=True)
+    with pytest.raises(PermissionError):
+        service.void_cash(t["dispatch"], *period[1:], second, "test")
+    with pytest.raises(ValueError, match="причину"):
+        service.void_cash(*period, second, " ")
+    with pytest.raises(ValueError, match="недоступна"):
+        service.void_cash(*period[:2], "2024-11", second, "test")
+    service.void_cash(*period, second, "ошибочно")
+    with pytest.raises(ValueError, match="отменена"):
+        service.void_cash(*period, second, "repeat")
+    service.stop_item(*period, bonus)
+    recalculated = service.sheet(*period)
+    assert recalculated["people"]["driver"]["debt"] == 3000
+    voided = recalculated["cash"][0]
+    assert voided["void_stamp"] and voided["void_actor"] == "cloud" and voided["void_reason"] == "ошибочно"
+    assert "receipt_key" not in voided
+
+
+def test_cash_tracks_repriced_approved_hours_and_incomplete_payroll(payroll):
+    journal, service, tokens = payroll
+    period = tokens["cloud"], "default", "2024-10"
+    args = *period, "driver"
+    service.set_salary(*args, 40000)
+    person = service.sheet(*period)
+    with pytest.raises(ValueError, match="не завершён"):
+        service.record_cash(*args, "2024-11-25", 1000, receipt_key="salary", expected=person["snapshot"]["driver"])
+    service.set_pay_method(*args, "hour", 200)
+    row = journal.save(tokens["dispatch"], dict(data(), employee="driver", work_date="2024-10-12"))
+    journal.transition(tokens["dispatch"], row["id"], 1, "approved")
+    person = service.sheet(*period)
+    service.record_cash(*args, "2024-11-25", 1600, receipt_key="hours", expected=person["snapshot"]["driver"])
+    service.set_hourly_price(*period[:2], row["id"], "work", 250, revision=2, override_id=None)
+    p = service.sheet(*period)["people"]["driver"]
+    assert p["due"] == 40000 and p["paid"] == 160000 and p["debit"] == 0
 
 
 @pytest.mark.parametrize("when,day,period,payment", [
@@ -86,8 +213,6 @@ def test_day_choices_authorization_and_stale_card(payroll):
 
 
 def test_dated_receipts_and_statement_use_same_once_only_deductions(payroll):
-    from rag_catalog.ui.shift_pay_reports import render
-
     j, service, tokens = payroll
     a, org, period = tokens["cloud"], "default", "2024-12"
     key = j.save_employee(tokens["dispatch"], offline=True, create=True, display_name="<Test>")

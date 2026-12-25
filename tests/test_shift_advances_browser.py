@@ -42,6 +42,54 @@ def test_1c_ui_preview_and_commit(office, pages):
     expect(desk.get_by_role("row").filter(has_text=NAME)).to_have_count(3)
 
 
+def test_payroll_cash_partial_supplement_and_void(office, pages):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    auth.set_payroll_owner(ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    token = auth.create_session(username=ADMIN)
+    service = MonthlyPayroll(journal)
+    name = "Тест наличных"
+    key = journal.save_employee(token, offline=True, create=True, display_name=name, organization_id="north",
+                                categories=["office"])
+    period = token, "north", "2024-08"
+    service.add_item(*period, key, "bonus", 1500, "test")
+    sign_in(page, url, ADMIN, password)
+    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
+    desk = page.get_by_role("dialog").first
+    child = page.get_by_role("dialog").last
+    desk.get_by_label("Организация журнала", exact=True).click()
+    page.get_by_role("option", name=ORG, exact=True).click()
+    desk.get_by_label("Расчётный месяц", exact=True).fill("2024-08")
+    row = desk.get_by_role("row").filter(has_text=name).filter(has_text="По тарифам")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Записать выдачу", exact=True).click()
+    field = child.get_by_label("Фактическая сумма, ₽", exact=True)
+    expect(field).to_have_value("1500.00")
+    field.fill("1000,50")
+    child.get_by_role("button", name="Подтвердить выдачу").click()
+    expect(row).to_contain_text("К доплате")
+    expect(row).to_contain_text("499.50")
+    row.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Записать доплату").click()
+    expect(field).to_have_value("499.50")
+    child.get_by_role("button", name="Подтвердить выдачу").click()
+    expect(row).to_contain_text("Рассчитан")
+    desk.get_by_role("tab", name="Выдачи и возвраты").click()
+    extra = desk.get_by_role("row").filter(has_text="Доплата").filter(has_text=name)
+    extra.get_by_role("checkbox").click()
+    desk.get_by_role("button", name="Отменить запись").click()
+    child.get_by_label("Причина отмены").fill("Тест отмены")
+    child.get_by_role("button", name="Подтвердить отмену").click()
+    expect(extra).to_contain_text("Тест отмены")
+    desk.get_by_role("tab", name="Предварительный расчёт").click()
+    expect(row).to_contain_text("К доплате")
+    assert service.sheet(*period)["people"][key]["due"] == 49950
+
+
 def test_employee_advance_statement_and_stop(office, pages):
     from playwright.sync_api import expect
 

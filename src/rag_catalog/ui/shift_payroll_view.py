@@ -10,10 +10,12 @@ from rag_catalog.core import shift_time
 from rag_catalog.core.shift_operations import TRIP_WORK, UNITS
 from rag_catalog.core.shift_payroll import (
     ADVANCE_TYPES,
+    CASH_KINDS,
     GROUPS,
     PAY_DAYS,
     PAY_METHODS,
     DuplicateAdvance,
+    DuplicateCash,
     MonthlyPayroll,
     advance_period,
     payday,
@@ -23,7 +25,7 @@ from rag_catalog.core.shift_payroll import (
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .shift_pay_import_view import payment_import
-from .shift_pay_reports import PRINT_ORDERS, render, rub, short_date
+from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date
 
 
 def columns(labels):
@@ -39,14 +41,29 @@ async def open_payroll(journal, call, report):
     version = 0
     all_rows = []
 
+    def select_person():
+        key = totals.selected[0]["employee"] if totals.selected else None
+        person = data.get("people", {}).get(key)
+        slip.set_enabled(bool(person))
+        record.set_enabled(bool(person and person["balance"]))
+        record.set_text("Записать возврат" if person and person["debt"] else
+                        "Записать доплату" if person and person["paid"] and person["due"] else "Записать выдачу")
+
     def filter_day():
         totals.selected = []
-        slip.disable()
+        select_person()
         totals.rows = [row for row in all_rows if report_day.value == -1 or row["day"] == report_day.value]
         totals.update()
         changed.clear()
+        balance_summary.set_text("")
         if not data:
             return
+        group = [data["people"][r["employee"]] for r in totals.rows]
+        due = sum(p["due"] or 0 for p in group)
+        debt = sum(p["debt"] or 0 for p in group)
+        count = sum(p["due"] is None for p in group)
+        balance_summary.set_text(f"Осталось выдать: {rub(due)} ₽ · Долг сотрудников: {rub(debt)} ₽"
+                                 + (f" · Не рассчитано: {count}" if count else ""))
         unresolved = sum(not r["day"] for r in all_rows)
         if unresolved and report_day.value in PAY_DAYS:
             with changed:
@@ -127,7 +144,13 @@ async def open_payroll(journal, call, report):
         changed.clear()
         totals.rows = []
         totals.selected = []
-        slip.disable()
+        select_person()
+        balance_summary.set_text("")
+        payments.rows = []
+        payments.selected = []
+        payments.update()
+        undo_cash.disable()
+        cash_summary.set_text("")
         issued.rows = []
         issued.selected = []
         issued.update()
@@ -157,6 +180,18 @@ async def open_payroll(journal, call, report):
             if request != version:
                 return
             data = result
+            payments.rows = [
+                dict(id=r["id"], name=r["name"], day=short_date(r["paid_on"]), kind=CASH_KINDS[r["kind"]],
+                     amount=rub(r["cents"]), actor=r["actor"], basis=r["basis"],
+                     before=rub(r["before_cents"]), voided=bool(r["void_stamp"]),
+                     status="Отменено" if r["void_stamp"] else "Учтено", reason=r["void_reason"] or "",
+                     void_actor=r["void_actor"] or "", void_stamp=r["void_stamp"] or "", stamp=r["stamp"])
+                for r in data["cash"]
+            ]
+            payments.update()
+            paid = sum(p["paid"] for p in data["people"].values())
+            returned = sum(p["returned"] for p in data["people"].values())
+            cash_summary.set_text(f"За {month.value} · выдано наличными: {rub(paid)} ₽ · возвращено: {rub(returned)} ₽")
             issued.rows = [
                 dict(id=r["id"], name=r["name"], label=r["label"], issued=short_date(r["issued_on"]),
                      amount=rub(r["cents"]), since=r["since"], payday=short_date(payday(r["since"], r["pay_day"])),
@@ -237,6 +272,9 @@ async def open_payroll(journal, call, report):
                     estimate="Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
                     else "Нет тарифа" if p["unpriced"] else rub(p["due"]),
                     debt=rub(p["debt"]) if p["debt"] else "—",
+                    paid=rub(p["paid"]) if p["paid"] else "—",
+                    returned=rub(p["returned"]) if p["returned"] else "—",
+                    settlement=settlement_status(p),
                     delta=f"{(p['minutes'] - n) / 60:+g}" if data["norm_id"] and p["salary"] else "—",
                     extra=rub(p["extra_cents"]),
                 )
@@ -285,6 +323,65 @@ async def open_payroll(journal, call, report):
             ui.button("Отмена", on_click=modal.close).props("flat")
             save = ui.button(label, icon="save", on_click=submit)
         modal.on("hide", modal.delete)
+
+    def cash_editor():
+        if not totals.selected or not data:
+            return
+        key = totals.selected[0]["employee"]
+        person = data["people"].get(key)
+        if not person or not person["balance"]:
+            return
+        scope, when, expected = org.value, month.value, data["snapshot"][key]
+        refund = bool(person["debt"])
+        receipt_key = uuid4().hex
+        limit = abs(person["balance"])
+        with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
+            ui.label(f"{'Возврат от сотрудника' if refund else 'Выдача наличными'} · за {when}").classes("text-lg")
+            ui.label(person["name"]).classes("font-medium")
+            ui.label(f"Выдано: {rub(person['paid'])} ₽ · Возвращено: {rub(person['returned'])} ₽")
+            ui.label(f"{settlement_status(person)}: {rub(limit)} ₽").classes("font-medium")
+            if person["pending"] or person["pending_trips"] or any(t["pending"] for t in person["other_time"].values()):
+                ui.label("Неподтверждённые смены не вошли в расчёт").classes("text-warning")
+            today = date.today().isoformat()
+            issued_on = ui.input("Дата возврата" if refund else "Дата выдачи", value=today).props(
+                f"type=date min={when}-01 max={today} stack-label").classes("w-full")
+            amount = ui.input("Фактическая сумма, ₽", value=rub(limit)).props("inputmode=decimal").classes("w-full")
+            basis = ui.input("Документ / примечание").props("maxlength=300").classes("w-full")
+            repeat = ui.checkbox("Это отдельная операция на ту же сумму")
+            repeat.set_visibility(False)
+
+            def reset_duplicate():
+                repeat.set_value(False)
+                repeat.set_visibility(False)
+
+            for field in (issued_on, amount, basis):
+                field.on_value_change(reset_duplicate)
+
+            async def submit():
+                try:
+                    await call(service.record_cash, scope, when, key, issued_on.value, amount.value,
+                               refund=refund, basis=basis.value, expected=expected, receipt_key=receipt_key,
+                               allow_duplicate=repeat.value)
+                except DuplicateCash:
+                    repeat.set_visibility(True)
+                    raise
+                ui.notify("Возврат записан" if refund else "Выдача записана", type="positive")
+
+            save_buttons(modal, submit, "Подтвердить возврат" if refund else "Подтвердить выдачу")
+        modal.open()
+
+    def cancel_cash():
+        if not payments.selected:
+            return
+        row = payments.selected[0]
+        scope, when = org.value, month.value
+        with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
+            ui.label(f"Отменить запись №{row['id']} за {when}?").classes("text-lg")
+            ui.label(f"{row['name']} · {row['kind']} · {row['day']} · {row['amount']} ₽")
+            reason = ui.input("Причина отмены").props("maxlength=300").classes("w-full")
+            save_buttons(modal, lambda: call(service.void_cash, scope, when, row["id"], reason.value),
+                         "Подтвердить отмену")
+        modal.open()
 
     async def advance_editor():
         scope, request = org.value, version
@@ -666,11 +763,24 @@ async def open_payroll(journal, call, report):
             ]
         with ui.tabs().classes("w-full") as tabs:
             result_tab = ui.tab("Предварительный расчёт")
+            cash_tab = ui.tab("Выдачи и возвраты")
             advances_tab = ui.tab("Авансы")
             items_tab = ui.tab("Начисления и удержания")
             rates_tab = ui.tab("Тарифы")
             hours_tab = ui.tab("Часы и рейсы")
         with ui.tab_panels(tabs, value=result_tab).classes("w-full"):
+            with ui.tab_panel(cash_tab):
+                with ui.row().classes("items-center w-full justify-between"):
+                    cash_summary = ui.label().classes("font-medium")
+                    undo_cash = ui.button("Отменить запись", icon="undo", on_click=cancel_cash).props("flat no-caps")
+                payments = ui.table(columns=columns((
+                    ("id", "№"), ("day", "Дата"), ("name", "Сотрудник"), ("kind", "Операция"),
+                    ("amount", "Сумма, ₽"), ("status", "Состояние"), ("before", "Остаток до, ₽"),
+                    ("basis", "Документ"), ("actor", "Внёс"), ("stamp", "Внесено, UTC"),
+                    ("reason", "Причина отмены"), ("void_actor", "Отменил"), ("void_stamp", "Отменено, UTC"))),
+                    rows=[], row_key="id", selection="single", pagination=15,
+                    on_select=lambda: undo_cash.set_enabled(bool(payments.selected and not payments.selected[0]["voided"]))
+                ).props("flat wrap-cells").classes("w-full")
             with ui.tab_panel(advances_tab):
                 with ui.row().classes("items-center w-full justify-between"):
                     issued_summary = ui.label().classes("font-medium")
@@ -715,16 +825,22 @@ async def open_payroll(journal, call, report):
                                      on_click=lambda: document(totals.selected[0]["employee"]) if totals.selected else None
                                      ).props("flat no-caps")
                 changed = ui.column().classes("w-full gap-1")
+                with ui.row().classes("w-full items-center justify-between gap-2"):
+                    balance_summary = ui.label().classes("font-medium")
+                    record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
                 totals = (
                     ui.table(
                         columns=columns(
                             (
                                 ("name", "Сотрудник"),
+                                ("settlement", "Состояние"),
+                                ("estimate", "К выдаче, ₽"),
+                                ("paid", "Выдано наличными, ₽"),
+                                ("debt", "Долг, ₽"),
+                                ("returned", "Возвращено, ₽"),
+                                ("payday", "Дата выплаты"),
                                 ("method", "Оплата"),
                                 ("rate", "Ставка, ₽"),
-                                ("payday", "Выплата"),
-                                ("estimate", "К выдаче, ₽"),
-                                ("debt", "Долг, ₽"),
                                 ("approved", "Работа утверждена, ч"),
                                 ("trips", "Рейсы"),
                                 ("pending", "Работа без подтверждения, ч"),
@@ -742,7 +858,7 @@ async def open_payroll(journal, call, report):
                         rows=[],
                         row_key="employee",
                         selection="single",
-                        on_select=lambda: slip.set_enabled(bool(totals.selected)),
+                        on_select=select_person,
                         pagination=15,
                     )
                     .props("flat")

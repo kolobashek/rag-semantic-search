@@ -3,6 +3,7 @@
 import calendar
 import hashlib
 import json
+from contextlib import nullcontext
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
@@ -22,6 +23,7 @@ from .shift_operations import (
 PAY_METHODS = {"tariff": "По тарифам", "salary": "Оклад", "hour": "За час", "trip": "За рейс"}
 PAY_DAYS = {15: "15-го", 25: "25-го"}
 ADVANCE_TYPES = {"advance": "Наличными", "card_advance": "На карту"}
+CASH_KINDS = {"payment": "Выдача", "supplement": "Доплата", "refund": "Возврат от сотрудника"}
 
 GROUPS = {"credit": "Начисление", "debit": "Удержание", "voluntary": "Добровольный взнос", "memo": "Справочно"}
 DEFAULT_TYPES = {
@@ -75,6 +77,15 @@ def migrate(conn):
            id INTEGER PRIMARY KEY, org TEXT NOT NULL, month TEXT NOT NULL, pay_day INTEGER NOT NULL,
            snapshot TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
         """CREATE INDEX IF NOT EXISTS shift_pay_print_period ON shift_pay_prints(org,month,pay_day,id)""",
+        """CREATE TABLE IF NOT EXISTS shift_pay_cash (
+           id INTEGER PRIMARY KEY, org TEXT NOT NULL, month TEXT NOT NULL, employee TEXT NOT NULL,
+           name TEXT NOT NULL, paid_on TEXT NOT NULL, pay_day INTEGER,
+           kind TEXT NOT NULL CHECK(kind IN ('payment','supplement','refund')),
+           cents INTEGER NOT NULL CHECK(cents>0), before_cents INTEGER NOT NULL,
+           basis TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           receipt_key TEXT NOT NULL, void_reason TEXT, void_actor TEXT, void_stamp TEXT,
+           UNIQUE(org,receipt_key))""",
+        """CREATE INDEX IF NOT EXISTS shift_cash_period ON shift_pay_cash(org,month,employee,id)""",
         """CREATE TABLE IF NOT EXISTS shift_pay_stops (item INTEGER NOT NULL REFERENCES shift_pay_items(id),
            since TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(item,since))""",
         """CREATE TABLE IF NOT EXISTS shift_hour_prices (
@@ -239,6 +250,10 @@ def statement_changes(sheet, day):
 
 class DuplicateAdvance(ValueError):
     """A second identical payment requires separate confirmation."""
+
+
+class DuplicateCash(ValueError):
+    """Another cash movement has the same employee, date, direction and amount."""
 
 
 class MonthlyPayroll:
@@ -573,8 +588,71 @@ class MonthlyPayroll:
             conn.execute("INSERT INTO shift_hour_prices(shift_id,component,kopecks,actor) VALUES(?,?,?,?)",
                          (shift_id, component, cents, actor))
 
+    def record_cash(self, token, org, month, employee, paid_on, amount, *, refund=False, basis="",
+                    expected, receipt_key, allow_duplicate=False):
+        actor = self._manager(token, org)["username"]
+        first = period(month)
+        try:
+            paid = date.fromisoformat(paid_on)
+            if paid.isoformat() != paid_on or not first <= paid <= date.today():
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError("Укажите фактическую дату: с начала расчётного месяца по сегодня") from None
+        if not isinstance(receipt_key, str) or not 1 <= len(receipt_key) <= 64 or type(refund) is not bool:
+            raise ValueError("Откройте форму выдачи заново")
+        cents = _cents(amount)
+        basis = str(basis or "").strip()
+        if len(basis) > 300:
+            raise ValueError("Укажите основание до 300 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute("SELECT * FROM shift_pay_cash WHERE org=? AND receipt_key=?",
+                                    (org, receipt_key)).fetchone()
+            if previous:
+                details = (previous["month"], previous["employee"], previous["paid_on"], previous["cents"],
+                           previous["kind"] == "refund", previous["basis"], previous["actor"])
+                if previous["void_stamp"] or details != (month, employee, paid_on, cents, refund, basis, actor):
+                    raise ValueError("Запись уже обработана. Обновите расчёт.")
+                return previous["id"]
+            # Compare and book inside the same transaction, including concurrent edits to shifts and tariffs.
+            sheet = self._calculate(org, month, transaction=conn)
+            if not expected or sheet["snapshot"].get(employee) != expected:
+                raise ValueError("Расчёт или выдачи изменились. Обновите расчёт и проверьте остаток.")
+            p = sheet["people"][employee]
+            if p["balance"] is None:
+                raise ValueError("Расчёт не завершён: проверьте норму, тарифы и рейсы")
+            if cents > p["debt" if refund else "due"]:
+                raise ValueError("Возврат больше долга сотрудника" if refund else "Сумма превышает остаток к выдаче")
+            if allow_duplicate is not True and any(
+                row["employee"] == employee and not row["void_stamp"] and row["paid_on"] == paid_on
+                and row["cents"] == cents and (row["kind"] == "refund") == refund for row in sheet["cash"]
+            ):
+                raise DuplicateCash("Такая сумма уже записана на эту дату. Проверьте повторную операцию.")
+            kind = "refund" if refund else "supplement" if p["paid"] else "payment"
+            return conn.execute("""INSERT INTO shift_pay_cash
+                    (org,month,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,receipt_key)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (org, month, employee, p["name"], paid_on, p["pay_day"], kind, cents,
+                     p["balance"], basis, actor, receipt_key)).lastrowid
+
+    def void_cash(self, token, org, month, receipt, reason):
+        actor = self._manager(token, org)["username"]
+        period(month)
+        reason = str(reason or "").strip()
+        if not 1 <= len(reason) <= 300:
+            raise ValueError("Укажите причину отмены (до 300 символов)")
+        with self.journal._connection() as conn:
+            changed = conn.execute("""UPDATE shift_pay_cash
+                SET void_reason=?,void_actor=?,void_stamp=CURRENT_TIMESTAMP
+                WHERE id=? AND org=? AND month=? AND void_stamp IS NULL""", (reason, actor, receipt, org, month))
+            if not changed.rowcount:
+                raise ValueError("Запись недоступна или уже отменена. Обновите расчёт.")
+
     def sheet(self, token, org, month):
         self._manager(token, org)
+        return self._calculate(org, month)
+
+    def _calculate(self, org, month, *, transaction=None):
         first = period(month)
         days_count = calendar.monthrange(first.year, first.month)[1]
         people = {}
@@ -595,9 +673,14 @@ class MonthlyPayroll:
                 ),
             )
 
-        with self.journal._connection() as conn:
-            conn.execute("BEGIN")
+        with (nullcontext(transaction) if transaction is not None else self.journal._connection()) as conn:
+            if transaction is None:
+                conn.execute("BEGIN")
             schedule = payment_days(conn, org)
+            cash = [dict(r) for r in conn.execute("""
+                SELECT id,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,stamp,
+                       void_reason,void_actor,void_stamp FROM shift_pay_cash
+                WHERE org=? AND month=? ORDER BY paid_on DESC,id DESC""", (org, month))]
             prints = {r["pay_day"]: dict(id=r["id"], snapshot=json.loads(r["snapshot"]))
                       for r in conn.execute("""SELECT * FROM shift_pay_prints WHERE id IN (
                           SELECT max(id) FROM shift_pay_prints WHERE org=? AND month=? GROUP BY pay_day)""",
@@ -735,6 +818,13 @@ class MonthlyPayroll:
             rates = [dict(r) for r in conn.execute("""SELECT work,unit,equipment,workplace,since,kopecks FROM shift_rates
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
+        # A paid employee must remain visible even if the last earning was subsequently cancelled.
+        for r in reversed(cash):
+            if not r["void_stamp"]:
+                p = person(r["employee"], r["name"])
+                if r["pay_day"]:
+                    p["receipt_days"].add(r["pay_day"])
+                p.setdefault("cash_lines", []).append((r["id"], r["paid_on"], r["kind"], r["cents"]))
         for p in people.values():
             p["base"] = None if p["unpriced"] or p["missing_trips"] or p["unpriced_trips"] else p["piece"]
             p["extra_minutes"] = 0
@@ -772,10 +862,20 @@ class MonthlyPayroll:
             p["gross"] = None if p["base"] is None else p["base"] + p["credit"]
             net = None if p["gross"] is None else p["gross"] - p["debit"] - p["voluntary"]
             p["estimate"] = net
-            p["due"] = None if net is None else max(0, net)
-            p["debt"] = None if net is None else max(0, -net)
-        return dict(people=people, items=items, advances=advances, piecework=piecework, prints=prints,
-                    snapshot=_print_snapshot(people, items, hourly, by_trip, piecework),
+            cash_total = sum(-amount if kind == "refund" else amount
+                             for _, _, kind, amount in p.get("cash_lines", ()))
+            balance = None if net is None else net - cash_total
+            p["due"] = None if balance is None else max(0, balance)
+            p["debt"] = None if balance is None else max(0, -balance)
+        # Keep the fingerprint of an existing statement unchanged until the first cash movement.
+        snapshot = _print_snapshot(people, items, hourly, by_trip, piecework)
+        for p in people.values():
+            lines = p.get("cash_lines", ())
+            p["paid"] = sum(amount for _, _, kind, amount in lines if kind != "refund")
+            p["returned"] = sum(amount for _, _, kind, amount in lines if kind == "refund")
+            p["balance"] = None if p["due"] is None else p["due"] - p["debt"]
+        return dict(people=people, items=items, advances=advances, cash=cash, piecework=piecework, prints=prints,
+                    snapshot=snapshot,
                     days=days, norm_id=norm["id"] if norm else None,
                     types=types, rates=rates, hourly=hourly, by_trip=by_trip,
                     time_types=time_types, time_rates=time_rates)
