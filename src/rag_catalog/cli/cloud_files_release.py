@@ -1,12 +1,12 @@
 """Check the published release and explicitly request it for all eligible Windows drives."""
 import argparse
-from collections import Counter
-from contextlib import closing
 import json
-from pathlib import Path
 import re
 import sqlite3
 import time
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 

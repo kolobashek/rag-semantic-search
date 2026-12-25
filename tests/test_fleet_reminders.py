@@ -7,7 +7,6 @@ from rag_catalog.core.fleet import FleetRegister
 from rag_catalog.core.user_auth_db import UserAuthDB
 from rag_catalog.core.work_shifts import WorkShiftJournal
 
-
 TODAY = date(2026, 1, 1)
 
 

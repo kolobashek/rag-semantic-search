@@ -8,6 +8,7 @@ from nicegui import run, ui
 
 from rag_catalog.core.fleet import ANSWERS, DEADLINES, DEALS, KINDS, RISKS, SCAN_TYPES, FleetRegister
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES
+
 from .work_shifts_admin import load_shift_journal
 
 _CARD_STYLE = "background:var(--rag-surface-strong) !important; overflow-wrap:anywhere;"

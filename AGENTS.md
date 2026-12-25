@@ -49,6 +49,7 @@ This repository is shared by Codex, Claude, and the user. These rules apply to t
 ## Validation
 
 - Run focused tests for the changed area before each commit.
+- Before pushing, run `python -m ruff check src tests` from the repository root with the Ruff version in `requirements-ci.lock`. CI checks the whole tree.
 - For Cloud Drive API/backend changes, prefer targeted tests in:
   - `tests/test_cloud_drive_registry.py`
   - `tests/test_cloud_drive_storage.py`

@@ -5,8 +5,8 @@ import io
 import threading
 from types import SimpleNamespace
 
-import httpx
 import anyio
+import httpx
 import pytest
 from fastapi import FastAPI
 
@@ -15,6 +15,7 @@ from rag_catalog.ui import api
 
 def test_slow_page_badges_allow_range_download_and_ignore_removed_elements(tmp_path, monkeypatch):
     from contextlib import nullcontext
+
     from rag_catalog.ui.file_job_badges import FileJobBadges
 
     sample = tmp_path / "file.bin"

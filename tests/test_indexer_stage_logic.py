@@ -661,6 +661,7 @@ def test_extensionless_cloud_pdf_without_text_is_deferred_and_clears_failed_retr
 
 def test_unreadable_images_distinguish_decode_from_access_failure(tmp_path, monkeypatch):
     from PIL import Image
+
     from rag_catalog.core.extractors.files import open_decoded_image
 
     p = tmp_path / "broken.jpg"

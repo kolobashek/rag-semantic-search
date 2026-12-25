@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-import time
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
-
 
 _DATABASES = OrderedDict()
 _DATABASES_LOCK = threading.RLock()

@@ -1,12 +1,13 @@
 import hashlib
-from io import BytesIO
 import json
 import sqlite3
+from io import BytesIO
 
 import pytest
 
 from rag_catalog.cli import cloud_files_release as release
-from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION as VERSION, ClientDiagnosticsDB
+from rag_catalog.core.client_diagnostics import CLOUD_FILES_VERSION as VERSION
+from rag_catalog.core.client_diagnostics import ClientDiagnosticsDB
 
 
 def test_package_must_match_local_and_public_manifest(tmp_path, monkeypatch):

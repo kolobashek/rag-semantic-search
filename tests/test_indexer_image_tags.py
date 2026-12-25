@@ -367,21 +367,16 @@ class TestExtractImage:
         f = tmp_path / "broken.jpg"
         f.write_bytes(b"not an image")
 
-        mock_tess = MagicMock()
-        mock_pil = MagicMock()
-        mock_pil.Image.open.side_effect = Exception("cannot identify image file")
-
-        with patch.dict("sys.modules", {
-            "pytesseract": mock_tess,
-            "PIL": mock_pil,
-            "PIL.Image": mock_pil.Image,
-        }):
+        # Keep Pillow's exception classes intact. A transient access failure
+        # must stay distinct from an unsupported or damaged source.
+        with patch.dict("sys.modules", {"pytesseract": MagicMock()}), \
+             patch("PIL.Image.open", side_effect=PermissionError("access denied")):
             with pytest.raises(RuntimeError, match="Tesseract image OCR failed"):
                 indexer._extract_image(f)
 
         saved = indexer.telemetry.save_ocr_file_result.call_args
         assert saved.kwargs["status"] == "error"
-        assert "cannot identify image file" in saved.kwargs["error"]
+        assert "access denied" in saved.kwargs["error"]
 
     def test_records_image_pages_actual_engine_and_duration(self, tmp_path):
         indexer = self._make_indexer(tmp_path)
@@ -833,28 +828,11 @@ class TestSkipOcrFlag:
     def _make_indexer(self, tmp_path, skip_ocr: bool):
         """Создать RAGIndexer с минимальными заглушками."""
         from rag_catalog.core.index_rag import RAGIndexer
+        from rag_catalog.core.index_state_db import IndexStateDB
 
         class _Vec:
             def tolist(self):
                 return [0.1, 0.2, 0.3]
-
-        class _StateDB:
-            def __init__(self):
-                self.entries = {}
-
-            def get_entry(self, full_path):
-                row = self.entries.get(full_path)
-                return dict(row) if row else None
-
-            def upsert_many(self, entries):
-                for entry in entries:
-                    self.entries[str(entry["full_path"])] = dict(entry)
-
-            def find_by_content_hash(self, content_hash, *, exclude_path=""):
-                for key, row in self.entries.items():
-                    if key != exclude_path and row.get("content_hash") == content_hash:
-                        return dict(row)
-                return None
 
         idx = object.__new__(RAGIndexer)
         idx.catalog_path = tmp_path
@@ -866,7 +844,7 @@ class TestSkipOcrFlag:
         idx.batch_size = 64
         idx.qdrant_timeout_sec = 60
         idx.point_count = 0
-        idx.state_db = _StateDB()
+        idx.state_db = IndexStateDB(str(tmp_path / "state" / "index_state.db"))
         # Заглушки для тяжёлых зависимостей
         idx.embedder = MagicMock()
         idx.embedder.encode.side_effect = lambda texts, **_kwargs: [_Vec() for _ in texts]

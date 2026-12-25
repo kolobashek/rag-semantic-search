@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-
 _reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-reader")
 
 

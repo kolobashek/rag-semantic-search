@@ -12,6 +12,7 @@ from rag_catalog.core.telemetry_db import TelemetryDB
 
 
 def test_load_config_uses_nearest_ancestor_config(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("RAG_CONFIG_PATH", raising=False)
     repo_root = tmp_path / "repo"
     nested_root = repo_root / ".codex" / "worktrees" / "task"
     nested_root.mkdir(parents=True)

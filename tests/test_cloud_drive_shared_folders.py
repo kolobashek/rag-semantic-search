@@ -5,8 +5,8 @@ import shutil
 import stat
 import threading
 import time
-from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,7 +85,7 @@ def test_fast_scan_closed_file_and_recovery_fence(shared, monkeypatch):
     assert not service.registry.get_node_by_path(logical)
     file.write_bytes(b'%PDF-1.4\n%%EOF\n')
     if os.name == 'nt':
-        with file.open('ab') as writer, pytest.raises(PermissionError):
+        with file.open('ab'), pytest.raises(PermissionError):
             fast.import_arrival(service, share, logical)
     assert pulses.read(0)[1] == []
     fast.import_arrival(service, share, logical)
@@ -108,6 +108,7 @@ def test_fast_scan_closed_file_and_recovery_fence(shared, monkeypatch):
 @pytest.mark.parametrize('obstacle', ['busy_share', 'unfinished_pdf'])
 def test_scanner_retries_without_another_filesystem_event(shared, monkeypatch, obstacle):
     from filelock import FileLock
+
     from rag_catalog.core.cloud_drive import scan_arrivals as fast
 
     service, root = shared
@@ -419,6 +420,7 @@ def test_gc_defers_while_ordinary_upload_publishes(shared):
 
 def test_busy_share_fails_before_staging_or_changing_files(shared, monkeypatch):
     from filelock import Timeout
+
     from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 
     service, root = shared

@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from .shift_operations import HOURLY, TRIP_WORK, number
 
-
 DEFAULTS = {
     "work": ("Работа", True, True, True),
     "transfer": ("Перегон", True, True, False),

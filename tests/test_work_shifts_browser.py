@@ -1013,6 +1013,7 @@ def test_drag_sort_levels_preview_cancel_direction_and_persistence(office, pages
 
 def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
     from playwright.sync_api import expect
+
     from rag_catalog.ui.work_shifts_view import _JOURNAL_PERIODS, _journal_period
 
     _, url, auth, password = office

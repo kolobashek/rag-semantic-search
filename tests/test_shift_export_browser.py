@@ -7,7 +7,9 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from openpyxl import load_workbook
-from test_employee_access_browser import ADMIN, ORG, office as office, pages as pages, sign_in
+from test_employee_access_browser import ADMIN, ORG, sign_in
+from test_employee_access_browser import office as office
+from test_employee_access_browser import pages as pages
 
 from rag_catalog.core.extractors.files import _resolve_soffice
 from rag_catalog.core.work_shifts import WorkShiftJournal

@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from test_employee_access_browser import sign_in
 from test_employee_access_browser import office as office
 from test_employee_access_browser import pages as pages
+from test_employee_access_browser import sign_in
 
 from rag_catalog.core.work_shifts import WorkShiftJournal
 
@@ -90,6 +90,7 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
 def test_dispatcher_saves_site_split(office, pages):
     import json
     from datetime import date
+
     from playwright.sync_api import expect
     from test_employee_access_browser import ADMIN
 

@@ -16,6 +16,7 @@ def main(argv=None):
     cfg = load_config()
     if args.probe:
         import psutil
+
         from rag_catalog.core import nightly_index
         source = cfg.get("catalog_path")
         accessible = bool(source) and Path(source).is_dir()

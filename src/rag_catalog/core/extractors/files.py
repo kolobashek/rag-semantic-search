@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -1448,7 +1449,7 @@ def extract_image(
             raise RuntimeError("pytesseract is unavailable") from exc
         return ""
     try:
-        from PIL import Image  # type: ignore
+        import_module("PIL.Image")
     except ImportError as exc:
         logger.debug(
             "Pillow не установлен — OCR изображений недоступен. "

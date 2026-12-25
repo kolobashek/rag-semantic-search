@@ -1,16 +1,15 @@
 """Send private fleet deadline digests. Dry run unless explicitly scheduled with --send."""
 
 import argparse
+import json
+import sqlite3
 from contextlib import closing
 from datetime import date, datetime
-import json
 from pathlib import Path
-import sqlite3
 
 from rag_catalog.core.employee_onboarding import normalize_sender_id, with_organizations
 from rag_catalog.core.fleet import DEADLINES, KINDS, FleetRegister
 from rag_catalog.integrations.employee_portal import dispatch_notice, employee_office_url
-
 
 ROOT = Path(__file__).resolve().parents[3]
 STAGES = (0, 1, 7, 30)

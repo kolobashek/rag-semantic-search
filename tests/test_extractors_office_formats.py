@@ -171,7 +171,9 @@ def test_extract_doc_binary_fallback_reads_text_runs(tmp_path: Path, monkeypatch
     assert "Договор аренды спецтехники 8905" in text
 def test_word_recovers_body_without_missing_header(tmp_path):
     from zipfile import ZipFile
+
     from docx import Document
+
     from rag_catalog.core.extractors.files import extract_docx_document
 
     source, broken = tmp_path / "source.docx", tmp_path / "broken.docx"

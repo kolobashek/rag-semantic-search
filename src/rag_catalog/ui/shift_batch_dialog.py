@@ -5,7 +5,6 @@ from datetime import date
 
 from nicegui import ui
 
-
 _FIELDS = {
     "partner": ("Контрагент", "Новый контрагент"),
     "workplace": ("Объект", "Новый объект"),

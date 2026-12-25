@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from time import monotonic
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional
 
 _log = logging.getLogger(__name__)
@@ -37,8 +37,8 @@ from .helpers import (
     _read_heartbeat_status,
     _read_index_stats,
     _read_index_telemetry,
-    _read_ocr_inventory,
     _read_log_entries,
+    _read_ocr_inventory,
     _schedule_display_label,
 )
 from .state import (

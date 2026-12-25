@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 from rag_catalog.core import telemetry_db
+from rag_catalog.core.cloud_drive.shared_folders import SharedWriteBusy
 from rag_catalog.ui import api
 
 

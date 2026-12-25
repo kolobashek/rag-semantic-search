@@ -25,14 +25,23 @@ class Arrivals:
     def __init__(self):
         self.lock = threading.Lock()
         self.events = deque(maxlen=512)
+        self._cursor = 0
+
+    def cursor(self):
+        with self.lock:
+            self._cursor = max(time.monotonic_ns(), self._cursor)
+            return self._cursor
 
     def publish(self, path):
         with self.lock:
-            self.events.append((time.monotonic_ns(), path))
+            # Windows may return the same clock tick for a read and a later
+            # publish. Every new event must follow the last observable cursor.
+            self._cursor = max(time.monotonic_ns(), self._cursor + 1)
+            self.events.append((self._cursor, path))
 
     def read(self, since):
         with self.lock:
-            now = time.monotonic_ns()
+            now = self._cursor = max(time.monotonic_ns(), self._cursor)
             paths = list(dict.fromkeys(p for at, p in self.events if since < at <= now))
             return now, paths
 

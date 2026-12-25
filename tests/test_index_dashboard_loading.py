@@ -43,8 +43,9 @@ def test_busy_scheduler_records_only_due_attempts_and_later_launch_wins(tmp_path
 
 
 def test_lock_contention_never_dispatches_or_writes_from_session_fallback(tmp_path, monkeypatch):
-    from filelock import FileLock
     from unittest.mock import Mock
+
+    from filelock import FileLock
 
     cfg = {"telemetry_db_path": str(tmp_path / "night.db")}
     monkeypatch.setattr("rag_catalog.core.rag_core.load_config", lambda: cfg)

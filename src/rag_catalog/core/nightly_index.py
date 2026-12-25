@@ -1,8 +1,8 @@
 """Bounded profile for unattended catalogue updates."""
-from datetime import datetime
-from pathlib import Path
 import time
 import uuid
+from datetime import datetime
+from pathlib import Path
 
 import psutil
 

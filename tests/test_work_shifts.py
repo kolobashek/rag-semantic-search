@@ -180,6 +180,7 @@ def test_reject_invalid_journal_column_filters(journal):
 
 def test_export_journal_includes_later_pages_and_respects_access_filters_and_sort(journal, payload):
     from io import BytesIO
+
     from openpyxl import load_workbook
 
     for i in range(51):
@@ -320,6 +321,7 @@ def test_author_signatures_survive_profile_changes(journal, payload):
 ])
 def test_calendar_period_boundaries(day, unit, previous, first, last):
     from datetime import date
+
     from rag_catalog.ui.work_shifts_view import _journal_period
 
     start, end = _journal_period(date.fromisoformat(day), unit, previous=previous)
@@ -328,6 +330,7 @@ def test_calendar_period_boundaries(day, unit, previous, first, last):
 
 def test_saved_period_advances_but_manual_dates_stay_fixed():
     from datetime import date
+
     from rag_catalog.ui.work_shifts_view import _saved_dates
 
     today = date(2027, 1, 4)

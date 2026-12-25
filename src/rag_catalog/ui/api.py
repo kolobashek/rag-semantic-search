@@ -1985,7 +1985,7 @@ async def api_scan_wakeup(request: Request, since: int = 0, authorization: AuthH
         raise HTTPException(429)
     _scan_waiters[name] = _scan_waiters.get(name, 0) + 1
     try:
-        start = time.monotonic_ns()
+        start = arrivals.cursor()
         cursor = since if start - 90_000_000_000 <= since <= start and since > 0 else start
         while True:
             now, paths = arrivals.read(cursor)

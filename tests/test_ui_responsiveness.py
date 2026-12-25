@@ -41,11 +41,13 @@ def test_primary_screen_registry_covers_all_route_pages() -> None:
     specs = list(nice_app.APP_SCREEN_SPECS)
     keys = {str(spec["key"]) for spec in specs}
 
-    assert keys == {"search", "explorer", "shifts", "jobs", "index", "stats", "settings"}
+    assert keys == {"search", "explorer", "shifts", "fleet", "payroll", "jobs", "index", "stats", "settings"}
     assert nice_app.APP_SCREEN_ROUTES == {
         "search": "/search",
         "explorer": "/explorer",
         "shifts": "/shifts",
+        "fleet": "/fleet",
+        "payroll": "/payroll",
         "jobs": "/jobs",
         "index": "/index",
         "stats": "/stats",
@@ -67,18 +69,28 @@ def test_background_workers_use_below_normal_priority_on_windows(monkeypatch) ->
     assert ui_system._windows_detached_creationflags() == 31
 
 
-def test_navigation_registry_marks_admin_and_public_screens() -> None:
+def test_navigation_registry_marks_admin_and_role_based_screens() -> None:
     specs = {str(spec["key"]): spec for spec in nice_app.APP_SCREEN_SPECS}
 
-    public_keys = {key for key, spec in specs.items() if not spec.get("admin_only")}
+    non_admin_keys = {key for key, spec in specs.items() if not spec.get("admin_only")}
     admin_keys = {key for key, spec in specs.items() if spec.get("admin_only")}
     header_keys = {key for key, spec in specs.items() if spec.get("header")}
     drawer_keys = {key for key, spec in specs.items() if spec.get("drawer")}
 
-    assert public_keys == {"search", "explorer", "shifts", "settings"}
+    assert non_admin_keys == {"search", "explorer", "shifts", "fleet", "payroll", "settings"}
     assert admin_keys == {"jobs", "index", "stats"}
-    assert header_keys == {"search", "explorer", "shifts", "jobs", "index"}
-    assert drawer_keys == {"search", "explorer", "shifts", "jobs", "index", "stats"}
+    assert header_keys == {"search", "explorer", "shifts", "fleet", "payroll", "jobs", "index"}
+    assert drawer_keys == {"search", "explorer", "shifts", "fleet", "payroll", "jobs", "index", "stats"}
+
+
+def test_fleet_and_payroll_navigation_require_separate_permissions() -> None:
+    reader = {"role": "user", "status": "active"}
+    assert not nice_app.can_open_screen(reader, "fleet")
+    assert not nice_app.can_open_screen(reader, "payroll")
+    dispatcher = dict(reader, organization_roles={"branch": ["dispatcher"]})
+    assert nice_app.can_open_screen(dispatcher, "fleet")
+    assert not nice_app.can_open_screen(dispatcher, "payroll")
+    assert nice_app.can_open_screen(dict(dispatcher, payroll_scopes=["branch"]), "payroll")
 
 
 def test_jobs_screen_rejects_regular_user_before_rendering() -> None:

@@ -9,7 +9,6 @@ from pathlib import PurePath
 
 from .shift_attachments import MAX_FILE_BYTES, safe_filename
 
-
 KINDS = {
     "owner": "Право собственности", "register": "Постановка на учёт",
     "transfer": "Перерегистрация", "remove": "Снятие с учёта",

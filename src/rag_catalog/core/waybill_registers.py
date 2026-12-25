@@ -16,9 +16,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.properties import PageSetupProperties
 
+from . import shift_time
 from .shift_operations import describe_work_lines, trips_in_lines
 from .shift_payroll import period
-from . import shift_time
 
 DELIVERY_LABELS = {"draft": "Не сдан", "sent": "Сдан", "correction": "Изменён, требуется пересдача"}
 LOCKED = "Реестр сдан заказчику. Сначала откройте его на исправление с указанием причины."

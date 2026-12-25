@@ -4,12 +4,12 @@ from io import BytesIO
 
 import pytest
 from openpyxl import load_workbook
+from test_shift_payroll import payroll as payroll
+from test_shift_roles import accounts as accounts
+from test_shift_roles import data
 
 from rag_catalog.core.waybill_registers import WaybillRegisters
 from rag_catalog.core.work_shifts import WorkShiftJournal
-from test_shift_payroll import payroll as payroll
-from test_shift_roles import accounts as accounts, data
-
 
 ORG = "default"
 MONTH = "2026-10"
