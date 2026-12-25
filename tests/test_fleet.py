@@ -112,3 +112,28 @@ def test_corrections_keep_previous_scans_and_reject_stale_edits(fleet):
     assert detail["corrections"][0]["kopecks"] == 12400055
     assert detail["scans"][0]["entry_id"] == key
     assert register.download("fleet", mid, 1)[1] == b"%PDF-contract"
+
+
+@pytest.mark.parametrize("kind", ["inspection", "osago", "kasko"])
+def test_fleet_can_correct_only_expiry_when_import_had_no_start(fleet, kind):
+    register, mid, _ = fleet
+    with register.journal._connection() as db:
+        old = db.execute("""INSERT INTO fleet_entries(equipment_id,kind,day,due,author,created_at,note)
+                          VALUES(?,?,'','2026-02-01','import','2026-01-01','')""", (mid, kind)).lastrowid
+    change = dict(kind=kind, day="", due="2026-02-15")
+    with pytest.raises(PermissionError):
+        register.record("dispatcher", mid, change, previous=old)
+    with pytest.raises(ValueError):
+        register.record("fleet", mid, change)
+    with pytest.raises(ValueError):
+        register.record("fleet", mid, dict(change, due=""), previous=old)
+    corrected = register.record("fleet", mid, change, previous=old)
+    detail = register.detail("fleet", mid)
+    assert detail[kind] == "2026-02-15" and detail[kind + "_date"] == ""
+    assert detail["corrections"][0]["id"] == old
+    assert detail["entries"][0]["author"] == "fleet"
+    with pytest.raises(ValueError):
+        register.record("fleet", mid, change, previous=old)
+    dated = register.record("fleet", mid, dict(change, day=DAY), previous=corrected)
+    with pytest.raises(ValueError):
+        register.record("fleet", mid, change, previous=dated)

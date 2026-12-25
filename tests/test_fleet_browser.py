@@ -24,6 +24,9 @@ def test_fleet_registration_and_scans_are_separate_from_dispatch(office, pages, 
     store = FleetRegister(journal)
     mid = store.machines(token)[0]["id"]
     store.record(token, mid, dict(kind="inspection", party="Испытатель", day="2023-01-03", due="2024-01-03"))
+    with journal._connection() as db:
+        db.execute("""INSERT INTO fleet_entries(equipment_id,kind,day,due,author,created_at,note)
+                      VALUES(?,'osago','','2026-09-04','import','2026-01-01','')""", (mid,))
     sign_in(clerk, url, "registrar", password)
     clerk.wait_for_url(url + "/fleet", timeout=12000)
     for page in pages:
@@ -33,6 +36,14 @@ def test_fleet_registration_and_scans_are_separate_from_dispatch(office, pages, 
     expect(clerk.get_by_role("button", name="Зарплата", exact=True)).not_to_be_visible()
     expect(clerk.get_by_role("button", name="Диспетчерская", exact=True)).not_to_be_visible()
     button.click()
+    clerk.get_by_role("button", name="Изменить", exact=True).last.click()
+    expect(clerk.get_by_label("Начало действия полиса (необязательно)")).to_have_value("")
+    clerk.get_by_label("Полис действует по", exact=True).fill("2027-09-04")
+    clerk.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(clerk.get_by_text("По 04.09.2027", exact=True)).to_be_visible()
+    record = store.detail(token, mid)
+    assert record["osago"] == "2027-09-04" and not record["osago_date"]
+    assert record["entries"][-1]["author"] == "registrar"
     clerk.get_by_role("button", name="Новая запись").click()
     clerk.get_by_label("На кого зарегистрирована", exact=True).fill("Владелец Альфа")
     clerk.get_by_label("Серия и номер документа", exact=True).fill("СТС 456")

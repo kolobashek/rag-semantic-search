@@ -33,14 +33,16 @@ def _day(value, label):
         raise ValueError(f"{label}: укажите дату") from None
 
 
-def _fields(data):
+def _fields(data, *, previous_day=None):
     kind = data.get("kind")
     if kind not in KINDS:
         raise ValueError("Выберите вид записи")
-    day = _day(data.get("day"), "Дата записи")
-    if day > date.today():
+    # Legacy imports can contain only the expiry date. Never erase a known start.
+    missing_start = kind in DEADLINES and previous_day == "" and data.get("day") in (None, "")
+    day = None if missing_start else _day(data.get("day"), "Дата записи")
+    if day and day > date.today():
         raise ValueError("Событие ещё не произошло. Проверьте дату.")
-    values = {"kind": kind, "day": day.isoformat()}
+    values = {"kind": kind, "day": day.isoformat() if day else ""}
     for key in ("party", "buyer", "number", "plate", "note"):
         value = str(data.get(key) or "").strip()
         if len(value) > (2000 if key == "note" else 200):
@@ -50,7 +52,7 @@ def _fields(data):
         raise ValueError("Укажите собственника или на кого зарегистрирована техника")
     if kind in DEADLINES:
         due = _day(data.get("due"), "Следующий техосмотр или окончание полиса")
-        if due < day:
+        if day and due < day:
             raise ValueError("Срок не может быть раньше даты записи")
         values["due"] = due.isoformat()
     if kind in DEALS:
@@ -208,12 +210,16 @@ class FleetRegister:
             conn.execute("BEGIN IMMEDIATE")
             machine = self._machine(conn, machine_id)
             self._access(user, machine["organization_id"], write=True)
-            fields = _fields(data)
-            if previous is not None and not conn.execute("""SELECT 1 FROM fleet_entries e WHERE e.id=?
-                    AND equipment_id=? AND kind=? AND NOT EXISTS
-                    (SELECT 1 FROM fleet_entries n WHERE n.previous=e.id)""",
-                    (previous, machine_id, fields["kind"])).fetchone():
-                raise ValueError("Запись уже изменена или недоступна. Обновите карточку.")
+            previous_day = None
+            if previous is not None:
+                old = conn.execute("""SELECT day FROM fleet_entries e WHERE e.id=?
+                        AND equipment_id=? AND kind=? AND NOT EXISTS
+                        (SELECT 1 FROM fleet_entries n WHERE n.previous=e.id)""",
+                        (previous, machine_id, data.get("kind"))).fetchone()
+                if not old:
+                    raise ValueError("Запись уже изменена или недоступна. Обновите карточку.")
+                previous_day = old["day"]
+            fields = _fields(data, previous_day=previous_day)
             if fields.get("confirmed"):
                 changes = conn.execute("""SELECT kind,day FROM fleet_entries e WHERE equipment_id=?
                        AND kind IN ('owner','purchase','sale') AND NOT EXISTS

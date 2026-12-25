@@ -32,6 +32,8 @@ def _error(exc):
 
 def _caption(item):
     number = " № " + item["number"] if item.get("number") else ""
+    if not item["day"] and item["kind"] in DEADLINES:
+        return KINDS[item["kind"]] + number
     return f"{_date(item['day'])} · {KINDS[item['kind']]}{number}"
 
 
@@ -56,7 +58,12 @@ def _editor(machine, save, row=None, kind="register"):
         category = ui.select(KINDS, value=source.get("kind", kind), label="Событие").classes("w-full")
         if row:
             category.disable()
-        day = ui.input("Дата события", value=source.get("day", date.today().isoformat())).props(
+        day_label = "Дата события"
+        if row and row["kind"] in DEADLINES:
+            day_label = "Дата прохождения ТО" if row["kind"] == "inspection" else "Начало действия полиса"
+            if not row["day"]:
+                day_label += " (необязательно)"
+        day = ui.input(day_label, value=source.get("day", date.today().isoformat())).props(
             "type=date stack-label").classes("w-full")
         area = ui.column().classes("w-full gap-2")
         fields = {}
@@ -184,8 +191,8 @@ async def _card(store, token, mid, refresh):
                                     ui.label(item["note"]).classes("whitespace-pre-wrap")
                                 ui.label(_stamp(item)).classes("rag-meta text-xs")
                             if not old:
-                                ui.button(icon="edit", on_click=lambda: _editor(data, save, item)).props(
-                                    "flat round dense").tooltip("Исправить запись")
+                                ui.button("Изменить", icon="edit", on_click=lambda: _editor(data, save, item)).props(
+                                    "flat dense no-caps").tooltip("Исправить запись")
                         ui.separator()
 
                     for item in data["entries"]:
