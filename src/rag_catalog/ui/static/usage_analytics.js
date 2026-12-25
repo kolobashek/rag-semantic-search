@@ -1,6 +1,6 @@
 (() => {
   if (window.ragUsage) return;
-  const screens = new Set(['search', 'explorer', 'shifts', 'jobs', 'index', 'settings', 'stats']);
+  const screens = new Set(['search', 'explorer', 'shifts', 'payroll', 'jobs', 'index', 'settings', 'stats']);
   const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
   const session = id();
   let enabled = false;

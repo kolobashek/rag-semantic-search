@@ -345,7 +345,7 @@ def _run_browser_smoke(
             page.get_by_label("Пароль", exact=True).fill(password)
             page.get_by_role("button", name="Войти", exact=True).click()
             page.get_by_text("Поиск документов", exact=True).wait_for(state="visible")
-            page.get_by_role("button", name="Смены", exact=True).wait_for(state="visible")
+            page.get_by_role("button", name="Диспетчерская", exact=True).wait_for(state="visible")
             _record_check(checks, "authenticated_login", started)
 
             started = time.perf_counter()

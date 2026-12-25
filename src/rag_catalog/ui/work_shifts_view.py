@@ -12,7 +12,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from rag_catalog.core.roles import can_manage_shifts, can_use_payroll, can_use_shifts
+from rag_catalog.core.roles import can_manage_shifts, can_use_payroll
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
 from rag_catalog.core.shift_trash import RETENTION_DAYS
@@ -215,6 +215,53 @@ def _site_editor(row, org, references, primary, clock):
     return panel, read, refresh
 
 
+def _journal_actions(state, screen):
+    async def call(method, *args, **kwargs):
+        started = time.perf_counter()
+        ok = False
+        try:
+            result = await run.io_bound(method, state.auth_token, *args, **kwargs)
+            ok = True
+            return result
+        finally:
+            _log_app_event(state, screen, method.__name__, ok=ok,
+                           details={"duration_ms": round((time.perf_counter() - started) * 1000)})
+
+    def error(exc):
+        if isinstance(exc, (ValueError, PermissionError)):
+            message = str(exc)
+        else:
+            logger.exception("Work shift operation failed")
+            message = "Не удалось выполнить операцию. Повторите позже."
+        ui.notify(message, type="negative", timeout=10000 if len(message)>100 else 5000, close_button=True)
+
+    return call, error
+
+
+def render_payroll(state: PageState) -> None:
+    if not can_use_payroll(state.current_user):
+        return
+    call, error = _journal_actions(state, "payroll")
+    with ui.column().classes("w-full min-w-0 gap-2") as host:
+        loading = ui.spinner()
+
+        async def load():
+            try:
+                journal = await load_shift_journal(state)
+                if host.is_deleted:
+                    return
+                with host:
+                    await open_payroll(journal, call, error)
+            except Exception as exc:
+                if not host.is_deleted:
+                    error(exc)
+            finally:
+                if not loading.is_deleted:
+                    loading.delete()
+
+        ui.timer(0, load, once=True)
+
+
 def render_work_shifts(state: PageState) -> None:
     ui.add_css(GRID_CSS)
     journal = None
@@ -276,24 +323,7 @@ def render_work_shifts(state: PageState) -> None:
         selected_total.set_text(f"Выбрано: {len(rows)} · Работа: {sum(r['work_minutes'] for r in rows) / 60:g} ч · "
                                 f"Ремонт: {sum(r['repair_minutes'] for r in rows) / 60:g} ч")
 
-    async def call(method, *args, **kwargs):
-        started = time.perf_counter()
-        ok = False
-        try:
-            result = await run.io_bound(method, state.auth_token, *args, **kwargs)
-            ok = True
-            return result
-        finally:
-            _log_app_event(state, "shifts", method.__name__, ok=ok,
-                           details={"duration_ms": round((time.perf_counter() - started) * 1000)})
-
-    def error(exc):
-        if isinstance(exc, (ValueError, PermissionError)):
-            message = str(exc)
-        else:
-            logger.exception("Work shift operation failed")
-            message = "Не удалось выполнить операцию. Повторите позже."
-        ui.notify(message, type="negative", timeout=10000 if len(message)>100 else 5000, close_button=True)
+    call, error = _journal_actions(state, "shifts")
 
     def filters():
         return dict(date_from=start.value or "", date_to=end.value or "", sort_by=tuple(sort_by), **column_values)
@@ -1367,22 +1397,6 @@ def render_work_shifts(state: PageState) -> None:
         offset = max(0, offset + delta * 50)
         await refresh()
 
-    financial = can_use_payroll(state.current_user)
-    if not can_use_shifts(state.current_user):
-        if financial:
-            async def payroll_only():
-                nonlocal journal
-                try:
-                    if journal is None:
-                        journal = await load_shift_journal(state)
-                    await open_payroll(journal, call, error)
-                except Exception as exc:
-                    error(exc)
-
-            ui.label("Зарплата").classes("text-xl font-semibold")
-            ui.button("Расчёт за месяц", icon="payments", on_click=payroll_only)
-        return
-
     with ui.column().classes("rag-shift-view w-full min-w-0 gap-2") as shift_view:
         with ui.row().classes("w-full items-center gap-2"):
             ui.label("Смены и путевые листы").classes("text-xl font-semibold mr-auto")
@@ -1430,10 +1444,6 @@ def render_work_shifts(state: PageState) -> None:
                     sheet_button = ui.button("Табель", icon="calendar_month",
                                              on_click=lambda: show_month_sheet(journal, call, error)).props("flat no-caps")
                     sheet_button.disable()
-                if financial:
-                    payroll_button = ui.button("Расчёт за месяц", icon="payments",
-                                               on_click=lambda: open_payroll(journal, call, error)).props("flat no-caps")
-                    payroll_button.disable()
                 with ui.button("Выгрузить", icon="download").props(
                         "flat no-caps icon-right=arrow_drop_down data-rag-local") as export_button:
                     with ui.menu().props("auto-close"):
@@ -1571,8 +1581,6 @@ def render_work_shifts(state: PageState) -> None:
         nonlocal journal, users, managed_orgs, initializing
         try:
             journal = await load_shift_journal(state)
-            if financial:
-                payroll_button.enable()
             users = await call(journal.users)
             managed_orgs = await call(journal.organizations, manage=True)
             library_button.enable()

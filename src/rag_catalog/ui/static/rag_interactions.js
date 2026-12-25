@@ -211,7 +211,7 @@
       const traverse = event.navigationType === 'traverse';
       if (!pushing && !traverse) return;
       const url = new URL(event.destination.url);
-      if (!/^\/(search|explorer|shifts|settings|index|stats|jobs)$/.test(url.pathname)) return;
+      if (!/^\/(search|explorer|shifts|payroll|settings|index|stats|jobs)$/.test(url.pathname)) return;
       if (traverse && url.pathname + url.search + url.hash === renderedRoute) return;
       const screen = screenOf(url);
       if (traverse) window.ragShowBusy('Загрузка…', {navigation: screen});
@@ -275,7 +275,7 @@
   const installDiagnostics = () => {
     if (window._ragDiagInit) return;
     window._ragDiagInit = true;
-    const routes = new Set(['/', '/search', '/explorer', '/cloud', '/shifts', '/settings',
+    const routes = new Set(['/', '/search', '/explorer', '/cloud', '/shifts', '/payroll', '/settings',
       '/index', '/stats', '/jobs', '/auth/device']);
     const send = (action, extra = {}) => {
       const details = {};

@@ -91,7 +91,7 @@ async def open_payroll(journal, call, report):
             else:
                 snapshot = await call(service.prepare_statement, scope, when, day,
                                       expected=print_group(data, day), previous=data["prints"].get(day, {}).get("id"))
-            if request != version or dialog.is_deleted:
+            if request != version or desk.is_deleted:
                 return
             options = dict(employee=employee, day=day, mode=mode, order=order)
             content = render(snapshot, organizations[scope], when, preview=True, **options)
@@ -390,7 +390,7 @@ async def open_payroll(journal, call, report):
         except Exception as exc:
             report(exc)
             return
-        if request != version or dialog.is_deleted:
+        if request != version or desk.is_deleted:
             return
         receipt_key = uuid4().hex
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
@@ -729,8 +729,8 @@ async def open_payroll(journal, call, report):
         report_day.set_value(day)
         tabs.set_value(result_tab)
 
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl"):
-        ui.label("Расчёт за месяц").classes("text-lg")
+    with ui.column().classes("rag-payroll-view w-full min-w-0 gap-3") as desk:
+        ui.label("Зарплата · расчёт за месяц").classes("text-xl font-semibold")
         with ui.row().classes("items-center"):
             org = ui.select(
                 organizations,
@@ -896,7 +896,4 @@ async def open_payroll(journal, call, report):
                 remove = ui.button("Отменить с месяца", icon="event_busy", on_click=stop).props("flat")
         org.on_value_change(refresh)
         month.on_value_change(refresh)
-        ui.button("Закрыть", on_click=dialog.close).props("flat")
-    dialog.on("hide", dialog.delete)
-    dialog.open()
     await refresh()

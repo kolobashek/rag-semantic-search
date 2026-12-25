@@ -362,7 +362,8 @@ def _search_preset_items(state: PageState, *, limit: int = 8) -> List[tuple[str,
 APP_SCREEN_SPECS = (
     {"key": "search", "route": "/search", "title": "Поиск", "label": "Поиск", "icon": "search", "header": True, "drawer": True},
     {"key": "explorer", "route": "/explorer", "title": "Проводник", "label": "Файлы", "icon": "folder", "header": True, "drawer": True},
-    {"key": "shifts", "route": "/shifts", "title": "Смены", "label": "Смены", "icon": "event_note", "header": True, "drawer": True},
+    {"key": "shifts", "route": "/shifts", "title": "Диспетчерская", "label": "Диспетчерская", "icon": "event_note", "header": True, "drawer": True},
+    {"key": "payroll", "route": "/payroll", "title": "Зарплата", "label": "Зарплата", "icon": "payments", "header": True, "drawer": True},
     {"key": "jobs", "route": "/jobs", "title": "Задачи", "label": "Задачи", "icon": "queue", "header": True, "drawer": True, "admin_only": True},
     {"key": "index", "route": "/index", "title": "Индекс", "label": "Индекс", "icon": "filter_center_focus", "drawer_icon": "analytics", "header": True, "drawer": True, "admin_only": True},
     {"key": "stats", "route": "/stats", "title": "Аналитика", "label": "Аналитика", "icon": "query_stats", "header": False, "drawer": True, "admin_only": True},
@@ -3242,7 +3243,10 @@ def _build_page(
             dirty_screens.update(initialized_screens)
             rendered_identity[0] = identity
         if state.current_user and not can_open_screen(state.current_user, state.screen):
-            state.screen = "search" if can_use_catalog(state.current_user) else "shifts"
+            if state.screen == "shifts" and can_open_screen(state.current_user, "payroll"):
+                state.screen = "payroll"
+            else:
+                state.screen = "search" if can_use_catalog(state.current_user) else "shifts"
             ui.run_javascript(f"window.ragReplaceScreen('/{state.screen}')")
         update_page_mode()
         header_title.set_text({
@@ -3399,6 +3403,8 @@ def _build_page(
                     render_jobs_screen()
                 elif state.screen == "shifts":
                     _work_shifts_view.render_work_shifts(state)
+                elif state.screen == "payroll":
+                    _work_shifts_view.render_payroll(state)
                 else:
                     render_search_screen()
             initialized_screens.add(current_screen)
@@ -3521,6 +3527,11 @@ def stats_page() -> None:
 @ui.page("/jobs")
 def jobs_page() -> None:
     _build_page("jobs")
+
+
+@ui.page("/payroll")
+def payroll_page() -> None:
+    _build_page("payroll")
 
 
 @ui.page("/shifts")

@@ -18,9 +18,8 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
     token = auth.create_session(username="time-manager")
     journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
     sign_in(page, url, "time-manager", password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
-    form, child = page.get_by_role("dialog").first, page.get_by_role("dialog").nth(1)
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    form, child = page.locator(".rag-payroll-view"), page.get_by_role("dialog").first
     types = form.get_by_role("button", name="Виды времени", exact=True)
     types.click()
     child.get_by_label("Название", exact=True).fill("Ожидание")
@@ -43,7 +42,8 @@ def test_dispatcher_configures_time_rates_and_shift(office, pages):
     price.fill("6")
     child.get_by_role("button", name="Сохранить тариф", exact=True).click()
     expect(row).to_contain_text("6.00")
-    page.keyboard.press("Escape")
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.shifts"]').click()
+    form = page.get_by_role("dialog").first
     page.get_by_role("button", name="Новая смена", exact=True).click()
     form.get_by_label("Работа без ремонта и дежурства, ч", exact=True).fill("11")
     form.get_by_role("button", name="Распределить по объектам").click()

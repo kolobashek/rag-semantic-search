@@ -43,7 +43,7 @@ def main():
                 page.get_by_label("Логин или email", exact=True).fill(fixture["username"])
                 page.get_by_label("Пароль", exact=True).fill(fixture["password"])
                 page.get_by_role("button", name="Войти", exact=True).click()
-                page.get_by_role("button", name="Смены", exact=True).wait_for()
+                page.get_by_role("button", name="Диспетчерская", exact=True).wait_for()
                 page.locator('input[aria-label="Поиск по каталогу документов"]').fill("SECRET-ANALYTICS-PROBE")
                 page.locator('[data-rag-usage="navigation.explorer"]').filter(visible=True).first.click()
                 page.wait_for_url("**/explorer")

@@ -284,8 +284,8 @@ def test_monthly_payroll_ui_bonus_and_cancellation(office,pages):
                              shift_number=1, employee=driver, equipment="Т25", workplace="Объект",
                              hours=3, repair_hours=8, trip_count=4, waybill_number="TEST-15"))
     sign_in(page,url,"office-payroll-test",password)
-    page.get_by_role("button",name="Расчёт за месяц",exact=True).click()
-    form = page.get_by_role("dialog").first
+    form = page.locator(".rag-payroll-view")
+    form.wait_for()
     child = page.get_by_role("dialog").last
     assert not page.get_by_role("button",name="Новая смена",exact=True).count()
     form.get_by_label("Организация журнала",exact=True).click()
@@ -363,13 +363,15 @@ def test_payroll_button_for_designated_admin_but_not_other_admin(office, pages):
     admin = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
     auth.set_payroll_admin(admin)
     sign_in(allowed_page, url, admin, password)
-    allowed_page.get_by_text("Фильтры и действия", exact=True).click()
-    allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
-    allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
+    allowed_page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    allowed_page.locator(".rag-payroll-view").get_by_role("tab", name="Тарифы", exact=True).wait_for()
     sign_in(denied_page, url, ADMIN, password)
     denied_page.get_by_text("Фильтры и действия", exact=True).click()
     denied_page.get_by_role("button", name="Табель", exact=True).wait_for()
-    assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
+    assert not denied_page.locator('[data-rag-usage="navigation.payroll"]').count()
+    denied_page.goto(url + "/payroll")
+    denied_page.wait_for_url(lambda target: target.endswith(("/search", "/shifts")))
+    assert not denied_page.locator(".rag-payroll-view").count()
 
 
 def test_personal_payroll_access_for_dispatcher(office, pages):
@@ -383,9 +385,12 @@ def test_personal_payroll_access_for_dispatcher(office, pages):
         sign_in(page, url, username, password)
         page.get_by_text("Фильтры и действия", exact=True).click()
         page.get_by_role("button", name="Справочники", exact=True).wait_for()
-    allowed_page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
-    allowed_page.get_by_role("dialog").get_by_role("tab", name="Тарифы", exact=True).wait_for()
-    assert not denied_page.get_by_role("button", name="Расчёт за месяц", exact=True).count()
+    allowed_page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    allowed_page.locator(".rag-payroll-view").get_by_role("tab", name="Тарифы", exact=True).wait_for()
+    assert not denied_page.locator('[data-rag-usage="navigation.payroll"]').count()
+    denied_page.goto(url + "/payroll")
+    denied_page.wait_for_url(lambda target: target.endswith(("/search", "/shifts")))
+    assert not denied_page.locator(".rag-payroll-view").count()
 
 
 def test_company_and_date_filter_only_the_assigned_employee_in_attendance(office, pages):

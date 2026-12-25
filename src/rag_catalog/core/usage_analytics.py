@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-SCREENS = {"search", "explorer", "shifts", "jobs", "index", "settings", "stats"}
+SCREENS = {"search", "explorer", "shifts", "payroll", "jobs", "index", "settings", "stats"}
 KINDS = {"click", "page_view", "timing", "error", "operation"}
 CONTROL_ACTIONS = {
     "search.submit", "files.open_file", "files.open_folder", "files.download", "files.share",
@@ -262,7 +262,7 @@ def collector(path: str) -> UsageCollector:
 
 def record_app_event(cfg: dict, username: str, screen: str, feature: str, action: str,
                      ok: bool, details: dict) -> None:
-    screen = {"search": "search", "cd_explorer": "explorer", "explorer": "explorer", "shifts": "shifts"}.get(feature, screen)
+    screen = {"search": "search", "cd_explorer": "explorer", "explorer": "explorer", "shifts": "shifts", "payroll": "payroll"}.get(feature, screen)
     if not username or cfg.get("usage_analytics_enabled", True) is False or screen not in SCREENS:
         return
     if feature == "diagnostics" and action == "render_done":
@@ -275,7 +275,7 @@ def record_app_event(cfg: dict, username: str, screen: str, feature: str, action
         if action in {"run_render_final", "run_exact_name_complete"} or (action == "run_quick" and details.get("numeric_exact")):
             action, kind = "complete", "operation"
         ok = ok and not details.get("has_error", False)
-    elif feature in {"cd_explorer", "explorer", "favorites", "saved_search", "ui", "shifts"}:
+    elif feature in {"cd_explorer", "explorer", "favorites", "saved_search", "ui", "shifts", "payroll"}:
         background = (feature == "shifts" and action in {"list", "users", "references"}) or action.startswith("folder_sizes_")
         kind = "timing" if background else "operation"
     else:

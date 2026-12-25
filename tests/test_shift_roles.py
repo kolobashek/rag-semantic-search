@@ -322,3 +322,18 @@ def test_rate_snapshots_units_substitution_and_overlap(accounts,tmp_path):
     assert "kopecks" not in people["driver"] and "kopecks" not in people["both"]
     from rag_catalog.core.shift_payroll import MonthlyPayroll
     assert MonthlyPayroll(j).sheet(pay,"default","2026-10")["people"]["driver"]["piece"]==118563
+
+
+def test_independent_payroll_and_dispatch_navigation():
+    user = dict(status="active", roles=["user"])
+    assert not can_open_screen(user, "payroll")
+    owner = dict(user, is_payroll_owner=True)
+    assert can_open_screen(owner, "payroll")
+    assert not can_open_screen(owner, "shifts")
+    dispatcher = dict(user, roles=["dispatcher"], organization_roles={"north": ["dispatcher"]})
+    assert can_open_screen(dispatcher, "shifts")
+    assert not can_open_screen(dispatcher, "payroll")
+    delegate = dict(dispatcher, payroll_scopes=["north"])
+    assert can_open_screen(delegate, "shifts") and can_open_screen(delegate, "payroll")
+    assert not can_open_screen(dict(delegate, payroll_scopes=["south"]), "payroll")
+    assert not can_open_screen(dict(owner, must_change_password=True), "payroll")

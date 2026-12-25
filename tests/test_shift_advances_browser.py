@@ -24,9 +24,8 @@ def test_1c_ui_preview_and_commit(office, pages):
     journal.save_employee(token, offline=True, create=True, display_name=NAME, organization_id="north",
                           categories=["truck"], hire_date="2024-01-01", employer_id=employer)
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
-    desk = page.get_by_role("dialog").first
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    desk = page.locator(".rag-payroll-view")
     child = page.get_by_role("dialog").last
     desk.get_by_label("Организация журнала", exact=True).click()
     page.get_by_role("option", name=ORG, exact=True).click()
@@ -57,9 +56,8 @@ def test_payroll_cash_partial_supplement_and_void(office, pages):
     period = token, "north", "2024-08"
     service.add_item(*period, key, "bonus", 1500, "test")
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
-    page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
-    desk = page.get_by_role("dialog").first
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    desk = page.locator(".rag-payroll-view")
     child = page.get_by_role("dialog").last
     desk.get_by_label("Организация журнала", exact=True).click()
     page.get_by_role("option", name=ORG, exact=True).click()
@@ -115,7 +113,8 @@ def test_employee_advance_statement_and_stop(office, pages):
     employee = next(k for k, v in service.employees(token, "north").items() if v == person)
     assert service.card_days(token, employee)["north"] == 25
     service.add_item(token, "north", "2024-12", employee, "bonus", 2000, "test")
-    page.get_by_role("button", name="Расчёт за месяц", exact=True).click()
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    desk = page.locator(".rag-payroll-view")
     scope = desk.get_by_label("Организация журнала", exact=True)
     scope.click()
     page.get_by_role("option", name=ORG, exact=True).click()

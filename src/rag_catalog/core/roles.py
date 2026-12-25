@@ -65,7 +65,9 @@ def can_use_payroll(user, organization_id=None):
 
 def can_open_screen(user, screen):
     if screen == "shifts":
-        return can_use_shifts(user) or can_use_payroll(user)
+        return can_use_shifts(user)
+    if screen == "payroll":
+        return can_use_payroll(user)
     if screen in {"jobs", "index", "stats"}:
         return "admin" in user_roles(user)
     return can_use_catalog(user)
