@@ -102,10 +102,28 @@ def _draft(row, labels):
     return fields
 
 
-async def show_shift_grid(journal, call, managed_orgs, refresh, error, selected=None):
+def grid_recovery(username, resume):
+    """The browser keeps the cells. Only draft references are sent to reopen a grid."""
+    inbox = ShiftGrid()
+    inbox.props.update(inbox=True, owner=username, organizations={}, choices={}, initial=[], limit=MAX_ROWS)
+    inbox.on("resume", resume)
+    return inbox
+
+
+async def show_shift_grid(journal, call, managed_orgs, refresh, error, username, selected=None, recovery=None):
     if not managed_orgs:
         return
-    if not selected and len(managed_orgs) > 1:
+    if recovery is not None:
+        org = recovery.get("org")
+        refs = recovery.get("refs")
+        if (not isinstance(org, str) or org not in managed_orgs or not isinstance(refs, list)
+                or len(refs) > MAX_ROWS or not isinstance(recovery.get("key"), str)
+                or not all(isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair)
+                           for pair in refs)):
+            error(ValueError("Проверьте доступ к организации и состав таблицы"))
+            return
+        selected = [dict(id=key, revision=revision) for key, revision in refs]
+    elif not selected and len(managed_orgs) > 1:
         with ui.dialog() as picker, ui.card():
             ui.label("Табличный ввод").classes("text-lg font-semibold")
             for key, name in managed_orgs.items():
@@ -117,6 +135,8 @@ async def show_shift_grid(journal, call, managed_orgs, refresh, error, selected=
         org = selected[0]["organization_id"] if selected else next(iter(managed_orgs))
     try:
         originals = await call(journal.grid_drafts, [(r["id"], r["revision"]) for r in selected]) if selected else []
+        if any(row["organization_id"] != org for row in originals):
+            raise ValueError("Выберите смены одной организации")
         names = await call(journal.users, organization_id=org)
         refs = await call(journal.references)
     except Exception as exc:
@@ -178,6 +198,11 @@ async def show_shift_grid(journal, call, managed_orgs, refresh, error, selected=
             grid.run_method("failed", {})
             error(exc)
         else:
+            # Delete only the browser snapshot that was acknowledged by the journal.
+            try:
+                await grid.run_method("acknowledge", timeout=5)
+            except TimeoutError:
+                pass  # A disconnected client keeps its copy for manual reconciliation.
             dialog.close()
             ui.notify(f"Сохранено черновиков: {count}", type="positive", position="top")
             await refresh(True)
@@ -186,7 +211,8 @@ async def show_shift_grid(journal, call, managed_orgs, refresh, error, selected=
 
     with ui.dialog().props("maximized persistent") as dialog:
         grid = ShiftGrid()
-        grid.props.update(choices=choices, initial=initial, limit=MAX_ROWS)
+        grid.props.update(choices=choices, initial=initial, limit=MAX_ROWS, owner=username, org=org,
+                          restore=recovery["key"] if recovery else "")
         grid.on("save", save)
         grid.on("history", previous)
         grid.on("cancel", lambda: dialog.close() if not busy else None)

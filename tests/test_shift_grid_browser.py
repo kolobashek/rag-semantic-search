@@ -104,6 +104,11 @@ def test_grid_series_and_save(office, pages, tmp_path):
     page.get_by_text("Не сохранено. Строка 2:", exact=False).wait_for()
     with journal._connection() as conn:
         assert not conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0]
+    page.reload()
+    button("Продолжить").click()
+    expect(cell(1, 4)).to_have_value("27")
+    expect(cell(0, 12)).to_have_value("107")
+    assert page.locator(".sg-scroll tbody tr").count() == 30
     cell(1, 4).fill("10,83")
     expect(page.get_by_text("10,83 → 10:50 (ч:мин)", exact=True)).to_be_visible()
     expect(page.locator(".sg-bottom")).to_contain_text("18:20")
@@ -112,6 +117,7 @@ def test_grid_series_and_save(office, pages, tmp_path):
     assert cell(1, 12).input_value() == "118"
     button("Сохранить черновики: 2").click()
     page.get_by_text("Сохранено черновиков: 2").wait_for()
+    assert not page.evaluate("Object.keys(localStorage).some(k => k.startsWith('waybill-grid:'))")
     with journal._connection() as conn:
         assert [tuple(r) for r in conn.execute(
             "SELECT meter_start,meter_hours,meter_end FROM shifts ORDER BY id"
@@ -141,7 +147,7 @@ def test_grid_series_and_save(office, pages, tmp_path):
     button("Заполнить ниже").click()
     assert cell(2, 1).input_value() == "1" and cell(2, 0).input_value() == "01.03.2028"
     button("Закрыть таблицу").click()
-    button("Не сохранять").click()
+    page.get_by_role("dialog").last.get_by_role("button", name="Удалить локальную копию").click()
     page.locator(".rag-grid").wait_for(state="hidden")
     dates = page.locator('.rag-shift-view input[type="date"]')
     dates.nth(0).fill("2026-12-31")
@@ -153,9 +159,58 @@ def test_grid_series_and_save(office, pages, tmp_path):
     expect(cell(0, 2)).to_have_value("009")
     expect(cell(1, 2)).to_have_value("010")
     cell(1, 4).fill("10")
+    page.reload()
+    button("Продолжить").click()
+    expect(cell(1, 4)).to_have_value("10")
     expect(cell(1, 12)).to_have_value("117")
     button("Сохранить черновики: 1").click()
     page.get_by_text("Сохранено черновиков: 1", exact=True).wait_for()
     assert journal.get(token, 1)["revision"] == 1
     assert journal.get(token, 2)["meter_end"] == "117"
     assert not errors
+
+
+def test_grid_keeps_offline_input_and_separate_copies(office, pages, tmp_path):
+    from playwright.sync_api import expect
+
+    _, url, _, password = office
+    page, _ = pages
+    sign_in(page, url, ADMIN, password)
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    number = page.locator('[data-cell="0-2"]')
+    button("Табличный ввод").click()
+    number.wait_for()
+    page.context.set_offline(True)
+    try:
+        number.fill("001-неполный")
+        expect(page.get_by_text("Сохранено в браузере", exact=True)).to_be_visible()
+    finally:
+        page.context.set_offline(False)
+    page.evaluate("""() => {
+        const key = Object.keys(localStorage).find(k => k.startsWith('waybill-grid:'));
+        const value = JSON.parse(localStorage.getItem(key));
+        localStorage.setItem('waybill-grid:v1:another-user:1', JSON.stringify(value));
+        localStorage.setItem(key + '-other-org', JSON.stringify({...value, org:'another-org'}));
+    }""")
+    page.reload()
+    expect(button("Продолжить")).to_have_count(1)
+    with page.expect_download() as downloaded:
+        button("Скачать таблицу").click()
+    downloaded.value.save_as(tmp_path / "copy.tsv")
+    assert "001-неполный" in (tmp_path / "copy.tsv").read_text("utf-8-sig")
+    button("Продолжить").click()
+    expect(number).to_have_value("001-неполный")
+    button("Закрыть таблицу").click()
+    button("Оставить в браузере").click()
+    button("Табличный ввод").click()
+    number.fill("Вторая")
+    page.reload()
+    expect(button("Продолжить")).to_have_count(2)
+    button("Продолжить").first.click()
+    expect(number).to_have_value("Вторая")
+    page.evaluate("""() => {Storage.prototype.setItem = () => { throw new Error('full'); };}""")
+    number.fill("Третья")
+    expect(page.get_by_text("Нет локальной копии последних правок.", exact=False)).to_be_visible()
+    expect(number).to_have_value("Третья")

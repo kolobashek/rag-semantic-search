@@ -66,12 +66,22 @@ function blank(common) {
   return {...Object.fromEntries(columns.map(([key]) => [key, ''])), shift_number: '1', ...common};
 }
 
+const draftEvent = 'waybill-drafts-changed';
+const draftPrefix = owner => 'waybill-grid:v1:' + encodeURIComponent(owner) + ':';
+const refs = initial => initial.map(row => [row.id, row.revision]);
+const cellData = row => Object.fromEntries(columns.map(([k]) => [k, row[k]]));
+const validCells = (row, keys) => row && keys.every(k => typeof row[k] === 'string');
+
 export default {
-  props: {choices: Object, initial: Array, limit: Number, id: String},
-  emits: ['save', 'cancel', 'history'],
+  props: {choices: Object, initial: Array, limit: Number, id: String, owner: String, org: String,
+          inbox: Boolean, organizations: Object, restore: String},
+  emits: ['save', 'cancel', 'history', 'resume'],
   data() {
+    if (this.inbox) return {drafts: [], storageError: false};
     const common = Object.fromEntries(commonKeys.map(k => [k, this.choices[k].length === 1 ? this.choices[k][0] : '']));
     return {
+      lastSnapshot: null, baseline: null,
+      draftKey: '', lastCopy: '', restored: false, storageError: false, stopped: false, uncertain: false,
       common, commonKeys, columns, titles: Object.fromEntries(columns),
       options: {...this.choices}, editing: this.initial.length > 0,
       rows: this.initial.length ? this.initial.map(row => ({...row})) : Array.from({length: 20}, () => blank(common)),
@@ -81,7 +91,13 @@ export default {
     };
   },
   computed: {
+    snapshot() {
+      if (this.inbox) return '';
+      return JSON.stringify({org:this.org, refs:refs(this.initial), common:this.common,
+                             rows:this.rows.map(cellData), perDay:this.perDay, uncertain:this.uncertain});
+    },
     queries() {
+      if (this.inbox) return [];
       const queries = [];
       this.rows.forEach((row, i) => {
         const date = day(row.work_date);
@@ -141,11 +157,129 @@ export default {
     firstIssue() { return Number(Object.keys(this.issues)[0]); },
   },
   watch: {
-    queryKey() { this.requestPrevious(); },
+    queryKey() { if (!this.inbox) this.requestPrevious(); },
+    organizations() { if (this.inbox) this.listCopies(); },
+    snapshot() { this.persist(); },
   },
-  mounted() { this.requestPrevious(); },
-  beforeUnmount() { clearTimeout(this.timer); },
+  mounted() {
+    if (this.inbox) {
+      this.listCopies();
+      window.addEventListener(draftEvent, this.listCopies);
+      window.addEventListener('storage', this.listCopies);
+      return;
+    }
+    this.baseline = this.snapshot;
+    if (this.restore) this.recover();
+    window.addEventListener('pagehide', this.persist);
+    this.requestPrevious();
+  },
+  beforeUnmount() {
+    if (this.inbox) {
+      window.removeEventListener(draftEvent, this.listCopies);
+      window.removeEventListener('storage', this.listCopies);
+    } else {
+      this.persist();
+      window.removeEventListener('pagehide', this.persist);
+      clearTimeout(this.timer);
+    }
+  },
   methods: {
+    listCopies() {
+      const prefix = draftPrefix(this.owner), drafts = [];
+      this.storageError = false;
+      try {
+        for (const key of Object.keys(localStorage)) {
+          if (!key.startsWith(prefix)) continue;
+          try {
+            const raw = localStorage.getItem(key), copy = JSON.parse(raw);
+            if (!Object.hasOwn(this.organizations, copy.org)) continue;
+            const first = copy.rows.find(row => row.work_date);
+            drafts.push({key, raw, org:copy.org, refs:copy.refs, uncertain:copy.uncertain,
+                         date:first?.work_date, count:copy.rows.length, time:copy.time});
+          } catch { this.storageError = true; }
+        }
+      } catch { this.storageError = true; }
+      this.drafts = drafts.sort((a,b) => b.time - a.time);
+    },
+    downloadCopy(copy) {
+      // A stale journal revision must still be readable without submitting it again.
+      const quote = value => {
+        const text = String(value ?? '').replace(/[\r\n\t]/g, ' ');
+        return /^\s*[=+@-]/.test(text) ? "'" + text : text;
+      };
+      const lines = [columns.map(([,title]) => title).join('\t'),
+                     ...copy.rows.map(row => columns.map(([k]) => quote(row[k])).join('\t'))];
+      const url = URL.createObjectURL(new Blob(['\uFEFF', lines.join('\r\n')], {type:'text/tab-separated-values'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'putevye-' + Date.now() + '.tsv';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    },
+    removeCopy(draft) {
+      if (!window.confirm('Удалить эту копию из браузера? Восстановить её будет нельзя.')) return;
+      try {
+        if (localStorage.getItem(draft.key) === draft.raw) localStorage.removeItem(draft.key);
+        this.listCopies();
+      } catch { this.storageError = true; }
+    },
+    recover() {
+      try {
+        if (!this.restore.startsWith(draftPrefix(this.owner))) throw Error();
+        const raw = localStorage.getItem(this.restore), copy = JSON.parse(raw);
+        if (copy.org !== this.org || JSON.stringify(copy.refs) !== JSON.stringify(refs(this.initial)) ||
+            !Array.isArray(copy.rows) || !copy.rows.length || copy.rows.length > this.limit ||
+            (this.editing && copy.rows.length !== this.initial.length) ||
+            !validCells(copy.common, commonKeys) || ![1,2,3].includes(copy.perDay) ||
+            !copy.rows.every(row => validCells(row, columns.map(([k]) => k)))) throw Error();
+        this.rows = copy.rows.map((row,i) => ({...this.initial[i], ...cellData(row)}));
+        this.common = Object.fromEntries(commonKeys.map(k => [k, copy.common[k]]));
+        this.perDay = copy.perDay;
+        this.uncertain = !!copy.uncertain;
+        this.draftKey = this.restore;
+        this.lastCopy = raw;
+        this.lastSnapshot = this.snapshot;
+        this.restored = true;
+      } catch {
+        this.stopped = true;
+        this.notice = 'Копию не удалось открыть. Закройте таблицу и проверьте список копий.';
+      }
+    },
+    persist() {
+      if (this.inbox || this.stopped || (!this.draftKey && this.snapshot === this.baseline)) return;
+      try {
+        if (!this.owner || !this.org) throw Error();
+        if (!this.storageError && this.lastCopy && this.snapshot === this.lastSnapshot) return;
+        // A second tab may have edited or saved this copy. Fork instead of overwriting it.
+        if (!this.draftKey || localStorage.getItem(this.draftKey) !== this.lastCopy) {
+          this.draftKey = draftPrefix(this.owner) + crypto.getRandomValues(new Uint32Array(4)).join('-');
+        }
+        const raw = JSON.stringify({...JSON.parse(this.snapshot), time:Date.now()});
+        localStorage.setItem(this.draftKey, raw);
+        this.lastCopy = raw;
+        this.lastSnapshot = this.snapshot;
+        this.storageError = false;
+      } catch { this.storageError = true; }
+    },
+    acknowledge() {
+      this.stopped = true;
+      try {
+        if (this.draftKey && localStorage.getItem(this.draftKey) === this.lastCopy)
+          localStorage.removeItem(this.draftKey);
+      } catch { this.storageError = true; }
+      window.dispatchEvent(new Event(draftEvent));
+      return true;
+    },
+    leave(discard) {
+      if (discard) this.acknowledge();
+      else {
+        this.persist();
+        if (this.storageError) return;
+        window.dispatchEvent(new Event(draftEvent));
+      }
+      this.closing = false;
+      this.$emit('cancel');
+    },
     durationHint() {
       const value = this.rows[this.activeRow]?.[this.activeKey];
       if (['hours','repair_hours','breaks'].includes(this.activeKey) && value?.trim()) {
@@ -365,27 +499,46 @@ export default {
       if (j < 2) this.offer(i + block.length - 1);
     },
     submit() {
-      if (!this.changed.length || this.saving || this.pending || this.failedRead) return;
+      if (this.stopped || !this.changed.length || this.saving || this.pending || this.failedRead) return;
+      if (this.uncertain && !window.confirm('Проверьте журнал. Предыдущая отправка могла пройти. Отправить снова?')) return;
       this.saving = true;
+      this.uncertain = true;
+      this.persist();
       this.$emit('save', {rows: this.changed});
     },
     failed(issues) {
       this.saving = false;
+      this.uncertain = false;
       this.issues = issues;
       if (this.firstIssue) this.$nextTick(() => this.focus(this.firstIssue - 1, 0));
     },
     dismiss() {
-      if (this.changed.length || (!this.editing && this.rows.some(row => row.work_date))) this.closing = true;
+      if (this.lastCopy || this.storageError || this.snapshot !== this.baseline) this.closing = true;
       else this.$emit('cancel');
     },
   },
   template: `
-  <div class="rag-grid" :aria-busy="saving">
+  <div v-if="inbox" v-show="drafts.length || storageError" class="w-full">
+    <div v-if="storageError" class="text-negative">Не удалось прочитать все локальные копии таблиц.</div>
+    <div v-for="d in drafts" :key="d.key" class="row items-center gap-2 q-pa-xs">
+      <q-icon name="restore" color="primary" size="20px" />
+      <strong>{{d.refs.length ? 'Правка черновиков' : 'Незавершённая таблица'}}</strong>
+      <span>{{organizations[d.org]}} · {{d.date || 'без даты'}} · {{d.count}} стр. · {{new Date(d.time).toLocaleString('ru-RU')}}</span>
+      <span v-if="d.uncertain" class="text-warning">Нет подтверждения записи. Сверьте с журналом.</span>
+      <q-btn flat dense no-caps color="primary" label="Продолжить" @click="$emit('resume',{key:d.key,org:d.org,refs:d.refs})" />
+      <q-btn flat dense no-caps label="Скачать таблицу" @click="downloadCopy(JSON.parse(d.raw))" />
+      <q-btn flat dense icon="delete_outline" aria-label="Удалить локальную копию" @click="removeCopy(d)" />
+    </div>
+  </div>
+  <div v-else class="rag-grid" :aria-busy="saving">
     <div class="sg-bar">
       <q-icon name="table_chart" size="24px" color="primary" />
       <strong>{{editing ? 'Правка черновиков' : 'Табличный ввод путевых'}}</strong>
       <span class="sg-dim">{{rows.length}} стр.</span>
       <q-btn dense flat no-caps icon="speed" label="Моточасы" @click="showMeters" />
+      <span v-if="storageError" class="text-negative" role="alert">Нет локальной копии последних правок. Не закрывайте таблицу!</span>
+      <q-btn v-if="storageError" flat dense no-caps label="Скачать таблицу" @click="downloadCopy({rows})" />
+      <span v-else-if="lastCopy" class="sg-dim">{{restored ? 'Восстановлено · ' : ''}}Сохранено в браузере</span>
       <q-spinner v-if="pending" size="18px" />
       <q-btn v-if="failedRead" dense flat no-caps color="negative" label="Повторить запрос показаний" @click="requestPrevious" />
       <q-space />
@@ -394,7 +547,7 @@ export default {
       <q-btn v-if="undo" flat dense no-caps icon="undo" :label="'Отменить: '+undo.title" :disable="saving" @click="revert" />
       <q-btn flat round dense icon="close" aria-label="Закрыть таблицу" :disable="saving" @click="dismiss" />
     </div>
-    <div v-if="!editing" class="sg-common" :inert="saving">
+    <div v-if="!editing" class="sg-common" :inert="saving || stopped">
       <q-select v-for="k in commonKeys" :key="k" dense outlined clearable use-input fill-input hide-selected
         :model-value="common[k] || null" @update:model-value="v => commonValue(k, v)"
         :label="titles[k]" :options="options[k]" :input-debounce="80"
@@ -406,7 +559,7 @@ export default {
           @change="e => { resize(Number(e.target.value)); e.target.value = rows.length }" @keydown.enter="$event.target.blur()" />
       </label>
     </div>
-    <div v-if="anchor !== null" class="sg-plan" role="region" aria-label="Продолжение дат" :inert="saving">
+    <div v-if="anchor !== null" class="sg-plan" role="region" aria-label="Продолжение дат" :inert="saving || stopped">
       <strong>Заполнить даты и смены ниже? Строки {{anchor+2}}–{{rows.length}}</strong>
       <label>Смен в сутки
         <select v-model.number="perDay" aria-label="Смен в сутки">
@@ -421,7 +574,7 @@ export default {
     <div v-if="notice || firstIssue" class="sg-alert" role="alert">
       {{notice || ('Не сохранено. Строка ' + firstIssue + ': ' + issues[firstIssue])}}
     </div>
-    <div class="sg-scroll" :inert="saving">
+    <div class="sg-scroll" :inert="saving || stopped">
       <table aria-label="Путевые листы">
         <thead><tr>
           <th><label class="sg-pick"><input type="checkbox" aria-label="Выбрать все строки"
@@ -482,7 +635,7 @@ export default {
       <q-space />
       <q-btn flat no-caps label="Отмена" :disable="saving" @click="dismiss" />
       <q-btn color="primary" unelevated no-caps icon="save" :label="'Сохранить черновики: '+changed.length"
-        :loading="saving" :disable="!changed.length || pending || failedRead" @click="submit" />
+        :loading="saving" :disable="stopped || !changed.length || pending || failedRead" @click="submit" />
     </div>
     <q-dialog v-model="bulkOpen">
       <q-card class="q-pa-md" style="width:430px;max-width:95vw">
@@ -504,10 +657,11 @@ export default {
     </q-dialog>
     <q-dialog v-model="closing">
       <q-card class="q-pa-md">
-        <q-card-section>Закрыть таблицу без сохранения изменений?</q-card-section>
+        <q-card-section>Закрыть таблицу? Данные ещё не записаны в журнал.</q-card-section>
         <q-card-actions align="right">
           <q-btn flat no-caps label="Вернуться" @click="closing=false" />
-          <q-btn flat no-caps color="negative" label="Не сохранять" @click="closing=false; $emit('cancel')" />
+          <q-btn flat no-caps color="primary" label="Оставить в браузере" :disable="storageError" @click="leave(false)" />
+          <q-btn flat no-caps color="negative" label="Удалить локальную копию" @click="leave(true)" />
         </q-card-actions>
       </q-card>
     </q-dialog>

@@ -23,7 +23,7 @@ from .shift_batch_dialog import show_batch_edit
 from .shift_column_filters import active_filters, column_menu, journal_choices, restored_filters
 from .shift_comments import comment_button, show_comments
 from .shift_crew_view import show_crew_rental
-from .shift_grid_view import GRID_CSS, show_shift_grid
+from .shift_grid_view import GRID_CSS, grid_recovery, show_shift_grid
 from .shift_payroll_view import open_payroll
 from .shift_trash_view import show_shift_trash
 from .state import PageState, _get_auth_db, _log_app_event, _username
@@ -1454,8 +1454,13 @@ def render_work_shifts(state: PageState) -> None:
             new_button.disable()
             if admin:
                 grid_button = ui.button("Табличный ввод", icon="table_chart",
-                    on_click=lambda: show_shift_grid(journal, call, managed_orgs, refresh, error)).props("outline no-caps")
+                    on_click=lambda: show_shift_grid(journal, call, managed_orgs, refresh, error, username)).props("outline no-caps")
                 grid_button.disable()
+        if admin:
+            async def resume_grid(event):
+                await show_shift_grid(journal, call, managed_orgs, refresh, error, username, recovery=event.args)
+
+            recovery = grid_recovery(username, resume_grid)
         with ui.expansion("Фильтры и действия", icon="tune").props("dense").classes("w-full") as tools:
             with ui.row().classes("w-full items-center gap-1"):
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
@@ -1578,7 +1583,7 @@ def render_work_shifts(state: PageState) -> None:
                 action_buttons["batch"] = ui.button("Изменить выбранные", icon="edit",
                     on_click=lambda: show_batch_edit(journal, call, selection(), refresh, error)).props("no-caps")
                 action_buttons["grid"] = ui.button("Изменить таблицей", icon="table_chart", on_click=lambda:
-                    show_shift_grid(journal, call, managed_orgs, refresh, error, selection())).props("outline no-caps")
+                    show_shift_grid(journal, call, managed_orgs, refresh, error, username, selection())).props("outline no-caps")
                 action_buttons["rental"] = ui.button("Привязать аренду", icon="handshake", on_click=lambda:
                     show_crew_rental(journal, call, selection(), refresh, error)).props("outline no-caps")
                 action_buttons["delete"] = ui.button("Удалить смену", icon="delete_outline", color="negative",
@@ -1613,6 +1618,8 @@ def render_work_shifts(state: PageState) -> None:
             if admin:
                 registers_button.set_enabled(bool(managed_orgs))
                 grid_button.set_enabled(bool(managed_orgs))
+                recovery.props.update(organizations=managed_orgs)
+                recovery.update()
                 trash_button.set_enabled(bool(managed_orgs))
                 manage_button.set_enabled(bool(managed_orgs))
                 sheet_button.set_enabled(bool(managed_orgs))
