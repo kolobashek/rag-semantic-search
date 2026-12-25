@@ -35,6 +35,8 @@ from rag_catalog.core.user_auth_db import UserAuthDB
 from rag_catalog.integrations.employee_onboarding import OnboardingContact, OnboardingFlow
 from rag_catalog.integrations.employee_portal import dispatch_notice, employee_office_url
 
+from . import feedback_inbox
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 install_env_log_handler()
 logger = logging.getLogger(__name__)
@@ -276,18 +278,33 @@ def get_file_info(token: str, file_id: str) -> Dict[str, Any]:
     return result
 
 
-def download_file(token: str, file_path: str, destination: Path) -> int:
+def download_file(token: str, file_path: str, destination: Path, *, max_bytes: int | None = None) -> int:
+    if max_bytes is not None and (
+        not re.fullmatch(r"[a-zA-Z0-9_./-]+", file_path)
+        or any(part in {"", ".", ".."} for part in file_path.split("/"))
+    ):
+        raise TelegramAPIError("Invalid Telegram file path")
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://api.telegram.org/file/bot{token}/{file_path}"
-    with _telegram_errors("downloadFile"), requests.get(url, stream=True, timeout=API_TIMEOUT) as resp:
+    with _telegram_errors("downloadFile"), requests.get(
+        url, stream=True, timeout=API_TIMEOUT, allow_redirects=max_bytes is None,
+    ) as resp:
         resp.raise_for_status()
+        if max_bytes is not None:
+            if resp.status_code != 200:
+                raise TelegramAPIError("Unexpected Telegram file response")
+            length = resp.headers.get("Content-Length", "")
+            if length.isdecimal() and int(length) > max_bytes:
+                raise ValueError("File too large")
         total = 0
         with destination.open("wb") as fh:
             for chunk in resp.iter_content(chunk_size=1024 * 256):
                 if not chunk:
                     continue
-                fh.write(chunk)
                 total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise ValueError("File too large")
+                fh.write(chunk)
     return total
 
 
@@ -472,6 +489,89 @@ def _message_file_info(msg: Dict[str, Any]) -> Dict[str, Any] | None:
                 "kind": "photo",
             }
     return None
+
+
+def _feedback_author(msg: dict) -> tuple[bool, str]:
+    """Keep author labels separate from the verified private sender, including anonymous forwards."""
+    origin = msg.get("forward_origin") or {}
+    forwarded = bool(origin) or any(key.startswith("forward_") for key in msg)
+    if forwarded:
+        person = origin.get("sender_user") or msg.get("forward_from") or {}
+        chat = origin.get("sender_chat") or origin.get("chat") or msg.get("forward_from_chat") or {}
+        label = (origin.get("sender_user_name") or msg.get("forward_sender_name")
+                 or origin.get("author_signature") or msg.get("forward_signature") or chat.get("title"))
+    else:
+        person = msg.get("from") or {}
+        label = None
+    name = " ".join(str(person[k]) for k in ("first_name", "last_name") if person.get(k))
+    return forwarded, _clean_tg_text(str(label or name or person.get("username") or ""), 200)
+
+
+def _feedback_media(msg: dict) -> tuple[str, str, dict] | None:
+    for field, fallback in (("voice", "voice.ogg"), ("audio", "audio"), ("document", "document"), ("photo", "photo.jpg")):
+        media = msg.get(field)
+        if field == "photo" and isinstance(media, list):
+            # Telegram may omit byte counts. Pick the best resolution first.
+            media = max(
+                (p for p in media if isinstance(p, dict) and p.get("file_id")),
+                key=lambda p: ((p.get("width") or 0) * (p.get("height") or 0), p.get("file_size") or 0),
+                default=None,
+            )
+        if not isinstance(media, dict):
+            continue
+        name = _safe_filename(str(media.get("file_name") or ""), fallback)
+        source = (media.get("mime_type") or "file") if field == "document" else field
+        kind = feedback_inbox.media_kind(source, name)
+        if not kind and field == "document":
+            kind = feedback_inbox.media_kind("file", name)
+        if kind:
+            return kind, name, media
+    return None
+
+
+def _receive_feedback(token: str, cfg: dict, user: dict, chat_id: str, msg: dict, update_id: str) -> bool:
+    caption = str(msg.get("caption") or "").strip()
+    if caption.startswith(("/", "ob:")):
+        return False
+    try:
+        if not feedback_inbox.is_owner(cfg, user, "telegram", chat_id):
+            return False
+        info = _feedback_media(msg)
+        if not info:
+            return False
+        if re.search(r"[?#&](?:token|start|verifier)=", caption, re.IGNORECASE):
+            raise ValueError("Private link in caption")
+        kind, filename, media = info
+        forwarded, author = _feedback_author(msg)
+        size = media.get("file_size")
+        message_id = msg.get("message_id")
+        if not (message_id or update_id) or not media.get("file_id"):
+            raise ValueError("Missing media identifier")
+        event_id = f"message:{chat_id}:{message_id}" if message_id else f"update:{update_id}"
+
+        def download(path: Path, limit: int) -> int:
+            # Only ask for a temporary file URL after the inbox has checked for duplicates.
+            remote = get_file_info(token, media["file_id"])
+            expected = remote.get("file_size", size)
+            if expected is not None and (type(expected) is not int or expected < 0 or expected > limit):
+                raise ValueError("Invalid file size")
+            count = download_file(token, remote["file_path"], path, max_bytes=limit)
+            if expected is not None and expected != count:
+                raise TelegramAPIError("Incomplete Telegram download")
+            return count
+
+        number = feedback_inbox.enqueue(
+            cfg, user=user, provider="telegram", sender_id=chat_id, event_id=event_id, item=0,
+            kind=kind, filename=filename, size=size, forwarded=forwarded, author=author,
+            caption=caption, timestamp=msg.get("date"), download=download,
+        )
+        answer = f"Принято для Codex №{number}."
+    except Exception as exc:
+        # A failed private submission must not fall through to the indexed upload directory.
+        logger.warning("telegram_feedback_failed error=%s", type(exc).__name__)
+        answer = "Не удалось принять файл для Codex. Проверьте формат и размер или отправьте ещё раз."
+    send_message(token, chat_id, answer)
+    return True
 
 
 def save_telegram_upload(
@@ -1755,6 +1855,9 @@ def handle_update(token: str, auth_db: UserAuthDB, cfg: dict, update: dict) -> N
     if contact:
         send_message(token, chat_id, "Контакт можно использовать для приглашения сотрудника через /add_user.", _main_menu(user))
         return
+    if user and not text and any(k in msg for k in ("voice", "audio", "photo", "document")):
+        if _receive_feedback(token, cfg, user, chat_id, msg, event_id):
+            return
     if _message_file_info(msg):
         if not can_use_catalog(user):
             answer = (_portal_text(cfg, user, "/waybill") if can_use_shifts(user)

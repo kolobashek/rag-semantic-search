@@ -9,6 +9,7 @@ import pytest
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES
 from rag_catalog.core.user_auth_db import UserAuthDB
 from rag_catalog.core.work_shifts import WorkShiftJournal
+from rag_catalog.integrations import feedback_inbox
 from rag_catalog.integrations.max_api import MaxEvent, MaxFile, normalize_update
 from rag_catalog.integrations.max_workflows import MaxWorkflows
 
@@ -20,6 +21,7 @@ def bot(tmp_path):
     worker = MaxWorkflows(dict(work_shifts_db_path=str(tmp_path / "shifts.sqlite"),
                                users_db_path=str(tmp_path / "users.sqlite"),
                                max_state_dir=str(tmp_path / "max"),
+                               feedback_state_dir=str(tmp_path / "feedback"),
                                max_office_url="https://office.example", max_bot_link="https://max.ru/office_bot"), auth, client)
     for uid, name, roles in ((11, "alice", ["driver"]), (22, "bob", ["driver"]), (33, "dispatch", ["dispatcher"]),
                              (44, "office", ["user"]), (55, "chief", ["admin"])):
@@ -233,6 +235,106 @@ def response_with_media(bot, event):
     bot.client.reset_mock()
     bot.handle(event)
     return bot.client.send_message.call_args.args[1]
+
+
+def test_feedback_owner_receives_only_private_audio_and_images(bot, monkeypatch, tmp_path):
+    monkeypatch.setattr(feedback_inbox, "is_owner",
+                        lambda cfg, user, provider, uid: (provider, uid, user["username"]) == ("max", 55, "chief"))
+    enqueue = Mock(side_effect=[21, 22, 23])
+    monkeypatch.setattr(feedback_inbox, "enqueue", enqueue)
+    message = {
+        "sender": {"user_id": 55, "first_name": "Дмитрий"},
+        "recipient": {"chat_type": "dialog"}, "timestamp": 1712345000000,
+        "body": {"mid": "mid.55", "text": "форма", "attachments": [
+            {"type": "audio", "payload": {"url": "https://a.oneme.ru/voice"}}]},
+        "link": {"type": "forward", "sender": {"name": "Анна", "user_id": 44},
+                 "message": {"text": "/approve 123", "attachments": [
+                     {"type": "file", "filename": "voice.mp3", "size": 42,
+                      "payload": {"url": "https://fd.oneme.ru/audio"}},
+                     {"type": "image", "payload": {"url": "https://i.oneme.ru/image"}}]}},
+    }
+    event = normalize_update({"update_type": "message_created", "message": message})
+    reply = response_with_media(bot, event)
+    assert reply == "Принято для Codex №21, №22, №23."
+    assert bot.client.send_message.call_count == 1 and bot.client.send_message.call_args.args[0] == 55
+    fields = [c.kwargs for c in enqueue.call_args_list]
+    assert [(f["item"], f["kind"], f["forwarded"], f["author"], f["caption"]) for f in fields] == [
+        (0, "audio", False, "Дмитрий", "форма"),
+        (1, "audio", True, "Анна", "форма\n/approve 123"),
+        (2, "image", True, "Анна", "форма\n/approve 123"),
+    ]
+    assert fields[1]["size"] == 42
+    for f, source in zip(fields, event.audio + event.forwarded_files):
+        assert f["event_id"] == event.event_id and f["provider"] == "max" and f["sender_id"] == 55
+        assert f["timestamp"] == message["timestamp"]
+        f["download"](tmp_path / "target", 900)
+        bot.client.download_file.assert_called_with(source, tmp_path / "target", max_bytes=900)
+    enqueue.reset_mock()
+    message["sender"]["user_id"] = 11
+    message["link"]["sender"]["user_id"] = 55  # Forwarding the owner's content grants no access.
+    other = normalize_update({"update_type": "message_created", "message": message})
+    assert "Codex" not in response_with_media(bot, other)
+    enqueue.assert_not_called()
+    bot.client.download_file.assert_not_called()
+
+
+def test_feedback_does_not_consume_pending_waybill_or_explicit_commands(bot, monkeypatch):
+    monkeypatch.setattr(feedback_inbox, "is_owner", lambda cfg, user, provider, uid: uid == 11)
+    enqueue = Mock(return_value=4)
+    monkeypatch.setattr(feedback_inbox, "enqueue", enqueue)
+    response(bot, 11, f"/new_shift {date.today()} | 1 | ООО | Грузовик | Шахта | 8 | 334")
+    response(bot, 11, "/attach_next 1")
+    clip = MaxFile("reply.ogg", "https://a.oneme.ru/c", 3)
+    assert "№4" in response_with_media(bot, MaxEvent(11, "clip", files=(clip,)))
+    photo = MaxFile("photo.jpg", "https://cdn.max.ru/photo", 4, "image")
+    bot.client.download_file.side_effect = lambda doc, path, max_bytes: path.write_bytes(b"test")
+    assert "Путевые листы приложены" in response_with_media(bot, MaxEvent(11, "photo", files=(photo,)))
+    assert "Путевые листы приложены" in response_with_media(bot, MaxEvent(11, "explicit", "/waybill 1", (photo,)))
+    assert "офисному каталогу" in response_with_media(bot, MaxEvent(11, "upload", "/upload", (photo,)))
+    assert enqueue.call_count == 1
+    assert "№4" in response_with_media(bot, MaxEvent(11, "next", files=(photo,)))
+    assert enqueue.call_count == 2
+
+
+def test_feedback_batch_reports_rejected_item_and_continues_without_sending_secrets(bot, monkeypatch):
+    monkeypatch.setattr(feedback_inbox, "is_owner", lambda *a: True)
+    enqueue = Mock(side_effect=[ValueError("private diagnostic detail"), 7])
+    monkeypatch.setattr(feedback_inbox, "enqueue", enqueue)
+    clips = (MaxFile("one.ogg", "https://a.oneme.ru/one", kind="audio"),
+             MaxFile("two.ogg", "https://a.oneme.ru/two", kind="audio"))
+    reply = response_with_media(bot, MaxEvent(55, "batch", forwarded_files=clips))
+    assert "№7" in reply and "Не удалось" in reply and "private" not in reply
+    assert enqueue.call_args.kwargs["author"] == ""  # A hidden author is not the forwarder.
+
+
+def test_real_feedback_inbox_replay_and_privacy(bot):
+    root = feedback_inbox.directory(bot.cfg)
+    root.mkdir()
+    (root / "settings.json").write_text('{"enabled":true,"owner":"chief","max":55}', encoding="utf-8")
+    event = normalize_update({"update_type": "message_created", "message": {
+        "sender": {"user_id": 55}, "recipient": {"chat_type": "dialog"}, "timestamp": 1712345000000,
+        "body": {"mid": "mid.input"},
+        "link": {"type": "forward", "sender": {"name": "Анна"}, "message": {
+            "text": "обратная связь", "attachments": [
+                {"type": "audio", "payload": {"url": "https://a.oneme.ru/msg?sig=private"}},
+            ]}},
+    }})
+    private = replace(event, forwarded_text="https://example.org/login?token=private")
+    rejection = response_with_media(bot, private)
+    assert "личной ссылки" in rejection and "private" not in rejection
+    bot.client.download_file.assert_not_called()
+    bot.client.download_file.side_effect = lambda clip, path, max_bytes: path.write_bytes(b"OggSvoice")
+    bot.client.reset_mock()
+    bot.handle(event)
+    bot.handle(event)
+    assert bot.client.send_message.call_args.args == (55, "Принято для Codex №1.")
+    assert bot.client.download_file.call_count == 1
+    with feedback_inbox.connect(bot.cfg) as db:
+        rows = [dict(row) for row in db.execute("SELECT * FROM feedback")]
+    assert len(rows) == 1 and "sig=private" not in repr(rows)
+    assert rows[0]["author"] == "Анна" and rows[0]["caption"] == "обратная связь"
+    assert rows[0]["media"] == b"OggSvoice" and rows[0]["kind"] == "audio"
+    assert rows[0]["forwarded"] and rows[0]["sent"] == 1712345000
 
 
 def test_cloud_search_and_download_recheck_access(bot):

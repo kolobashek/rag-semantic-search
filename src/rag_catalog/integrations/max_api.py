@@ -51,6 +51,13 @@ class MaxEvent:
     callback_id: str | None = None
     display_name: str = ""
     contact: OnboardingContact | None = field(default=None, repr=False)
+    # Keep audio and forwarded content out of the ordinary upload/waybill path.
+    # A linked author's text is data, never a command or a source of authority.
+    audio: tuple[MaxFile, ...] = field(default=(), repr=False)
+    forwarded_files: tuple[MaxFile, ...] = field(default=(), repr=False)
+    forwarded_author: str = field(default="", repr=False)
+    forwarded_text: str = field(default="", repr=False)
+    timestamp: int | None = None
 
 
 def _object(value: Any) -> dict:
@@ -70,10 +77,12 @@ def _message_files(body: dict) -> tuple[MaxFile, ...]:
         attachment = _object(raw)
         kind = attachment.get("type")
         url = _string(_object(attachment.get("payload")).get("url"))
-        if kind not in ("image", "file") or not url:
+        if kind not in ("image", "file", "audio") or not url:
             continue
         filename = PureWindowsPath(_string(attachment.get("filename"))).name
-        name = filename if filename not in ("", ".", "..") else ("photo.jpg" if kind == "image" else "document")
+        name = filename if filename not in ("", ".", "..") else {
+            "image": "photo.jpg", "file": "document", "audio": "voice.ogg",
+        }[kind]
         size = attachment.get("size")
         result.append(MaxFile(name, url, size if type(size) is int and size >= 0 else None, kind))
     return tuple(result)
@@ -109,7 +118,9 @@ def normalize_update(update: dict) -> MaxEvent | None:
     kind = _object(update).get("update_type")
     if kind not in UPDATE_TYPES:
         return None
-    files = ()
+    files = audio = forwarded_files = ()
+    forwarded_author = forwarded_text = ""
+    timestamp = None
     contact = None
     callback_id = None
     if kind == "bot_started":
@@ -133,21 +144,34 @@ def normalize_update(update: dict) -> MaxEvent | None:
             body = _object(message.get("body"))
             identifier = _string(body.get("mid"))
             text = _string(body.get("text"))
-            files = _message_files(body)
+            timestamp = message.get("timestamp", update.get("timestamp"))
+            if type(timestamp) is not int:
+                timestamp = None
+            attachments = _message_files(body)
+            files = tuple(f for f in attachments if f.kind != "audio")
+            audio = tuple(f for f in attachments if f.kind == "audio")
             contact = _message_contact(body)
             link = _object(message.get("link"))
             if contact is None and link.get("type") == "forward":
                 forwarded = _object(link.get("message"))
                 contact = _message_contact(forwarded)
+                forwarded_files = _message_files(forwarded)
+                if forwarded_files:
+                    author = _object(link.get("sender"))
+                    forwarded_author = _string(author.get("name")).strip() or " ".join(
+                        filter(None, (_string(author.get("first_name")), _string(author.get("last_name")))))
+                    forwarded_text = _string(forwarded.get("text"))
                 # MAX can omit the wrapper body when the message is only a forward.
                 # Keep the actor from message.sender; the forwarded sender is unrelated.
-                if not identifier and contact and type(message.get("timestamp")) is int and forwarded.get("mid"):
-                    identifier = f"forward:{message['timestamp']}:{_string(forwarded['mid'])}"
+                original_id = _string(forwarded.get("mid"))
+                if not identifier and (contact or forwarded_files) and original_id and timestamp is not None:
+                    identifier = f"forward:{timestamp}:{original_id}"
     uid = user.get("user_id")
     if not identifier or type(uid) is not int or not 0 < uid < 2**63 or user.get("is_bot"):
         return None
     name = " ".join(filter(None, (_string(user.get("first_name")), _string(user.get("last_name")))))
-    return MaxEvent(uid, f"{kind}:{uid}:{identifier}", text, files, callback_id, name, contact)
+    return MaxEvent(uid, f"{kind}:{uid}:{identifier}", text, files, callback_id, name or _string(user.get("name")),
+                    contact, audio, forwarded_files, forwarded_author, forwarded_text, timestamp)
 
 
 def _media_url(url: str) -> str:

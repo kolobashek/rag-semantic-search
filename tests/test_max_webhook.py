@@ -110,6 +110,25 @@ def test_inbox_retries_do_not_reorder_an_employee_or_block_other_employees(tmp_p
     assert seen == ["first", "other", "first", "second", "different bot"]
 
 
+def test_media_survives_inbox_roundtrip_and_is_erased_after_delivery(tmp_path):
+    inbox = hook.MaxInbox(str(tmp_path / "inbox.db"))
+    item = update(text="пояснение")
+    item["message"]["body"]["attachments"] = [
+        {"type": "audio", "payload": {"url": "https://a.oneme.ru/voice"}}]
+    item["message"]["link"] = {
+        "type": "forward", "sender": {"name": "Анна"}, "message": {
+            "text": "скриншот", "attachments": [
+                {"type": "file", "filename": "shot.png", "payload": {"url": "https://i.oneme.ru/shot"}}]}}
+    event = hook.normalize_update(item)
+    for _ in range(2):
+        inbox.enqueue("bot", event)
+    delivered = []
+    assert inbox.deliver_one("bot", delivered.append)
+    assert delivered == [event] and delivered[0].forwarded_files[0].name == "shot.png"
+    with sqlite3.connect(inbox.path) as db:
+        assert db.execute("SELECT payload FROM max_inbox").fetchall() == [(None,)]
+
+
 def test_worker_lost_mid_delivery_and_concurrent_worker_do_not_lose_event(tmp_path):
     path = str(tmp_path / "inbox.db")
     inbox = hook.MaxInbox(path)

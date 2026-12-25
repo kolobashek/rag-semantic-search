@@ -310,6 +310,165 @@ def test_message_file_info_picks_largest_photo() -> None:
     assert info["kind"] == "photo"
 
 
+@pytest.fixture
+def feedback_chat(monkeypatch, tmp_path):
+    from rag_catalog.integrations import feedback_inbox
+
+    calls, answers, fetched = [], [], []
+    auth = _FakeAuthDB(user={"username": "owner", "status": "active", "telegram_chat_id": "71"})
+    monkeypatch.setattr(feedback_inbox, "is_owner",
+                        lambda cfg, user, provider, actor: provider == "telegram" and actor == "71" and user == auth.user)
+    monkeypatch.setattr(telegram_bot, "send_message",
+                        lambda token, chat, text, *args: answers.append((chat, text)))
+    monkeypatch.setattr(telegram_bot, "get_file_info",
+                        lambda token, file_id: fetched.append(file_id) or {"file_path": "media/a.bin", "file_size": 3})
+
+    def enqueue(cfg, **params):
+        destination = tmp_path / "source"
+        assert params["download"](destination, 4) == 3
+        assert destination.read_bytes() == b"abc"
+        calls.append(params)
+        return 12
+
+    def get(url, **kwargs):
+        assert url == "https://api.telegram.org/file/bottest/media/a.bin"
+        assert kwargs["stream"] and not kwargs["allow_redirects"]
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"abc"
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(feedback_inbox, "enqueue", enqueue)
+    monkeypatch.setattr(telegram_bot.requests, "get", get)
+    monkeypatch.setattr(telegram_bot, "save_telegram_upload",
+                        lambda **kw: pytest.fail("Private media must not go into the indexed catalog"))
+    monkeypatch.setattr(telegram_bot, "send_chat_action", lambda *args: None)
+
+    def send(*, actor=71, chat=None, **fields):
+        message = {"message_id": 45, "date": 1700000000, "from": {"id": actor, "first_name": "Владелец"},
+                   "chat": chat or {"id": actor, "type": "private"}, **fields}
+        telegram_bot.handle_update("test", auth, {}, {"update_id": 321, "message": message})
+
+    return send, calls, answers, fetched
+
+
+@pytest.mark.parametrize(("media", "kind", "name"), [
+    ({"voice": {"file_id": "item"}}, "audio", "voice.ogg"),
+    ({"audio": {"file_id": "item", "file_name": "recording.mp3"}}, "audio", "recording.mp3"),
+    ({"document": {"file_id": "item", "file_name": "recording", "mime_type": "audio/ogg"}}, "audio", "recording"),
+    ({"document": {"file_id": "item", "mime_type": "application/ogg"}}, "audio", "document"),
+    ({"document": {"file_id": "item", "file_name": "../photo.PNG", "mime_type": "application/octet-stream"}},
+     "image", "photo.PNG"),
+    ({"photo": [{"file_id": "item", "width": 1200, "height": 900},
+                {"file_id": "preview", "width": 64, "height": 48, "file_size": 3}]}, "image", "photo.jpg"),
+])
+def test_private_feedback_media(feedback_chat, media, kind, name):
+    send, calls, answers, fetched = feedback_chat
+    send(**media, caption="Моё замечание")
+    assert fetched == ["item"]
+    assert answers == [("71", "Принято для Codex №12.")]
+    (item,) = calls
+    assert item["provider"] == "telegram" and item["sender_id"] == "71"
+    assert (item["event_id"], item["item"]) == ("message:71:45", 0)
+    assert (item["kind"], item["filename"]) == (kind, name)
+    assert item["timestamp"] == 1700000000 and item["caption"] == "Моё замечание"
+    assert not item["forwarded"] and item["author"] == "Владелец"
+
+
+@pytest.mark.parametrize(("forward", "author"), [
+    ({"forward_origin": {"type": "user", "sender_user": {"id": 91, "first_name": "Анна", "last_name": "И."}}}, "Анна И."),
+    ({"forward_origin": {"type": "hidden_user", "sender_user_name": "Мария"}}, "Мария"),
+    ({"forward_origin": {"type": "channel", "chat": {"title": "Смены"}}}, "Смены"),
+    ({"forward_from": {"first_name": "Ирина"}}, "Ирина"),
+    ({"forward_sender_name": "Нина"}, "Нина"),
+    ({"forward_date": 1699999999}, ""),
+])
+def test_telegram_feedback_forward_origin_is_not_the_actor(feedback_chat, forward, author):
+    send, calls, answers, _ = feedback_chat
+    send(voice={"file_id": "voice"}, **forward)
+    assert calls[0]["forwarded"] and calls[0]["author"] == author
+    assert calls[0]["sender_id"] == answers[0][0] == "71"
+
+
+def test_telegram_feedback_redelivery_is_not_downloaded_or_queued_twice(tmp_path, monkeypatch):
+    from rag_catalog.integrations import feedback_inbox
+
+    cfg = {"feedback_state_dir": str(tmp_path)}
+    (tmp_path / "settings.json").write_text('{"enabled":true,"owner":"owner","telegram":"71"}')
+    auth = _FakeAuthDB(user={"username": "owner", "status": "active", "telegram_chat_id": "71"})
+    msg = {"chat": {"id": 71, "type": "private"}, "from": {"id": 71}, "message_id": 45,
+           "voice": {"file_id": "file1"}, "forward_sender_name": "Мария", "caption": "Замечание"}
+    replies, fetched = [], []
+    monkeypatch.setattr(telegram_bot, "send_message", lambda token, chat, text: replies.append(text))
+    monkeypatch.setattr(telegram_bot, "get_file_info",
+                        lambda token, file_id: fetched.append(file_id) or {"file_path": "voice/a.oga"})
+    monkeypatch.setattr(telegram_bot, "download_file", lambda token, path, dest, **kw: dest.write_bytes(b"test"))
+    for update in (111, 112):
+        telegram_bot.handle_update("test", auth, cfg, {"update_id": update, "message": msg})
+    assert replies == ["Принято для Codex №1."] * 2 and fetched == ["file1"]
+    with feedback_inbox.connect(cfg) as db:
+        rows = db.execute("SELECT provider, kind, author, caption, media FROM feedback").fetchall()
+    assert [tuple(row) for row in rows] == [("telegram", "audio", "Мария", "Замечание", b"test")]
+
+
+def test_telegram_feedback_access_and_existing_routes(feedback_chat, monkeypatch):
+    send, calls, answers, fetched = feedback_chat
+    send(actor=91, voice={"file_id": "other"}, forward_from={"id": 71})
+    send(chat={"id": 71, "type": "group"}, voice={"file_id": "group"})
+    send(chat={"id": 91, "type": "private"}, voice={"file_id": "wrong"})
+    assert not answers
+    uploads = []
+    monkeypatch.setattr(telegram_bot, "save_telegram_upload",
+                        lambda **kw: uploads.append(kw["msg"]) or {"ok": True})
+    send(photo=[{"file_id": "upload"}], caption="/upload")
+    send(photo=[{"file_id": "waybill"}], caption="  /waybill 3")
+    send(document={"file_id": "normal", "file_name": "doc.pdf"})
+    send(actor=91, photo=[{"file_id": "other"}])
+    assert len(uploads) == 4 and len(answers) == 4
+    assert not calls and not fetched
+
+
+def test_telegram_feedback_failure_does_not_expose_secrets_or_index_media(feedback_chat, monkeypatch, caplog):
+    send, calls, answers, _ = feedback_chat
+
+    def fail(*args):
+        raise telegram_bot.TelegramAPIError("private-token/private-path")
+
+    monkeypatch.setattr(telegram_bot, "get_file_info", fail)
+    send(photo=[{"file_id": "private-file"}], caption="private-caption")
+    assert not calls
+    assert answers[0][0] == "71" and "Не удалось" in answers[0][1]
+    assert "private-" not in caplog.text + answers[0][1]
+
+
+def test_telegram_feedback_never_forwards_login_link_or_invalid_download(feedback_chat, monkeypatch):
+    send, calls, answers, fetched = feedback_chat
+    send(voice={"file_id": "id"}, caption="https://t.me/bot?start=login_secret")
+    assert "secret" not in answers[0][1] and "Не удалось" in answers[0][1]
+    monkeypatch.setattr(telegram_bot.requests, "get", lambda *a, **k: pytest.fail("unexpected download"))
+    for path, size in (("../getMe", 3), ("https://outside.test/audio", 3), ("large.ogg", 5)):
+        monkeypatch.setattr(telegram_bot, "get_file_info",
+                            lambda *a, p=path, n=size: {"file_path": p, "file_size": n})
+        send(voice={"file_id": "id"})
+        assert "Не удалось" in answers[-1][1]
+    assert not calls and not fetched
+
+
+@pytest.mark.parametrize(("status", "length"), [(200, "5"), (200, ""), (302, "")])
+def test_telegram_feedback_download_rejects_oversize_or_redirect(monkeypatch, tmp_path, status, length):
+    response = requests.Response()
+    response.status_code = status
+    response.headers["Content-Length"] = length
+    response._content = b"abcde"
+    response._content_consumed = True
+    monkeypatch.setattr(telegram_bot.requests, "get", lambda *args, **kwargs: response)
+    destination = tmp_path / "file"
+    with pytest.raises((ValueError, telegram_bot.TelegramAPIError)):
+        telegram_bot.download_file("test", "media/a.bin", destination, max_bytes=4)
+    assert not destination.exists() or not destination.stat().st_size
+
+
 def test_process_message_verify_success() -> None:
     s = _FakeSearcher(fact_result={"ok": False}, search_result=[])
     auth = _FakeAuthDB({"ok": True, "username": "ivan"})

@@ -88,6 +88,34 @@ def test_callbacks_and_deeplinks_use_authenticated_actor():
     assert api.normalize_update(update) is None
 
 
+def test_audio_forward_without_wrapper_keeps_actor_and_caption_separate():
+    msg = private_update()["message"]
+    msg.pop("body")
+    msg.update(timestamp=102030, link={
+        "type": "forward", "sender": {"user_id": 88, "first_name": "Анна", "last_name": "Первая"},
+        "message": {"mid": "mid.original", "text": "/logout confirm alice", "attachments": [
+            {"type": "audio", "payload": {"url": "https://a.oneme.ru/get?sig=sensitive", "token": "secret"}},
+            {"type": "image", "payload": {"url": "https://i.oneme.ru/photo"}},
+        ]},
+    })
+    update = {"update_type": "message_created", "message": msg}
+    event = api.normalize_update(update)
+    assert event.user_id == 17 and event.display_name == "Вера Иванова" and not event.text
+    assert event.event_id == "message_created:17:forward:102030:mid.original"
+    assert event.timestamp == 102030 and not event.files and not event.audio
+    assert event.forwarded_text == "/logout confirm alice" and event.forwarded_author == "Анна Первая"
+    assert [f.kind for f in event.forwarded_files] == ["audio", "image"]
+    assert all(value not in repr(event) for value in ("sensitive", "secret", "alice", "Анна"))
+    msg["body"] = {"mid": "mid.new", "attachments": [
+        {"type": "audio", "payload": {"url": "https://a.oneme.ru/voice"}}]}
+    msg["link"]["type"] = "reply"
+    reply = api.normalize_update(update)
+    assert not reply.forwarded_files and not reply.forwarded_text and not reply.forwarded_author
+    assert not reply.files and len(reply.audio) == 1 and reply.audio[0].kind == "audio"
+    msg["recipient"]["chat_type"] = "chat"
+    assert api.normalize_update(update) is None
+
+
 def test_messages_and_callbacks_use_private_address_and_correct_payload(monkeypatch):
     sent = {"message": {"body": {"mid": "mid.11"}}}
     calls = scripted(monkeypatch, response(sent), response(sent), response({"success": True}))

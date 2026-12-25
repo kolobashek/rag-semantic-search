@@ -26,6 +26,7 @@ from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments,
 from rag_catalog.core.user_auth_db import UserAuthDB
 from rag_catalog.core.work_shifts import STATUS_LABELS, WorkShiftJournal
 
+from . import feedback_inbox
 from .employee_onboarding import OnboardingFlow
 from .max_api import MaxAPIError
 from .max_waybill import MaxWaybillRequests
@@ -40,6 +41,10 @@ def _button(text: str, payload: str) -> dict:
 
 def _link(text: str, url: str) -> dict:
     return {"type": "link", "text": text, "url": url}
+
+
+def _feedback_receipt(numbers: list[int]) -> str:
+    return "Принято для Codex " + ", ".join(f"№{number}" for number in numbers) + "."
 
 
 def _role_labels(user: dict) -> str:
@@ -121,6 +126,53 @@ class MaxWorkflows:
         except (ValueError, PermissionError) as exc:
             self._reply(event.user_id, str(exc))
 
+    def _feedback_owner(self, event: MaxEvent, user: dict | None) -> bool:
+        return bool(
+            user and (event.audio or any(feedback_inbox.media_kind(f.kind, f.name)
+                                         for f in event.files + event.forwarded_files))
+            and not event.callback_id and not event.contact
+            and not event.text.lstrip().startswith(("/", "ob:"))
+            and feedback_inbox.is_owner(self.cfg, user, "max", event.user_id)
+        )
+
+    def enqueue_feedback(self, event: MaxEvent, user: dict) -> list[int]:
+        """Queue private media without sending a bot response or running a caption."""
+        if not self._feedback_owner(event, user):
+            return []
+        if re.search(r"[?#&](?:token|start|verifier)=|/start\s+(?:login|link|invite)_",
+                     event.text + "\n" + event.forwarded_text, re.IGNORECASE):
+            raise ValueError("Отправьте вложение без личной ссылки для входа.")
+        numbers = []
+        failed = 0
+        direct = event.files + event.audio
+        for index, file in enumerate(direct + event.forwarded_files):
+            kind = feedback_inbox.media_kind(file.kind, file.name)
+            if not kind:
+                continue
+            forwarded = index >= len(direct)
+            caption = event.text
+            if forwarded and event.forwarded_text:
+                caption = "\n".join(filter(None, (caption, event.forwarded_text)))
+            try:
+                number = feedback_inbox.enqueue(
+                    self.cfg, user=user, provider="max", sender_id=event.user_id, event_id=event.event_id,
+                    item=index, kind=kind, filename=file.name, size=file.size, forwarded=forwarded,
+                    author=event.forwarded_author if forwarded else event.display_name, caption=caption,
+                    timestamp=event.timestamp,
+                    download=lambda path, limit, attachment=file: self._receive_file(attachment, path, limit),
+                )
+            except ValueError:
+                # Reject only the unusable item. Transient errors propagate so the
+                # durable webhook retries the event with the same per-item IDs.
+                failed += 1
+            else:
+                numbers.append(number)
+        if failed:
+            accepted = _feedback_receipt(numbers) + " " if numbers else ""
+            raise ValueError(f"{accepted}Не удалось принять вложений для Codex — {failed}. "
+                             "Проверьте размер и формат и отправьте их заново.")
+        return numbers
+
     def _handle(self, event: MaxEvent) -> None:
         text = event.text.strip()
         if text.casefold() in {"/menu", "/help", "/start menu", "меню", "главное меню"}:
@@ -142,11 +194,12 @@ class MaxWorkflows:
                 raise ValueError("Привязка не удалась. В кабинете нажмите «MAX» вверху → «Открыть бота MAX».")
             self.client.send_message(uid, "MAX привязан к учётной записи сотрудника.")
         user = self._active(uid)
+        feedback = self._feedback_owner(event, user)
         reply = OnboardingFlow(self.auth, provider="max", bot_link=self.cfg.get("max_bot_link", ""),
                                office_url=self.office_url).handle(
-            sender_id=uid, text=text, display_name=event.display_name, user=user,
+            sender_id=uid, text="" if feedback else text, display_name=event.display_name, user=user,
             is_callback=bool(event.callback_id), event_id=event.event_id, contact=event.contact,
-            has_files=bool(event.files))
+            has_files=bool(event.files) or feedback)
         if reply is not None:
             if reply.notice:
                 from .employee_portal import dispatch_notice
@@ -176,10 +229,16 @@ class MaxWorkflows:
                         else "Запрос уже использован или истёк. Начните вход заново.")
             return
         binding = json.dumps([uid, user["username"], user["max_linked_at"]], separators=(",", ":"))
-        if event.files and not command and can_use_shifts(user):
+        if (event.files and not command and can_use_shifts(user)
+                and not (feedback and all(feedback_inbox.media_kind(f.kind, f.name) == "audio" for f in event.files))):
             selected_shift = self.waybill_requests.claim(binding, event.event_id)
             if selected_shift is not None:
                 self._waybill(event, binding, str(selected_shift))
+                return
+        if feedback:
+            numbers = self.enqueue_feedback(event, user)
+            if numbers:
+                self._reply(uid, _feedback_receipt(numbers))
                 return
         if event.files and command not in ("/waybill", "/upload"):
             hints = []
@@ -420,7 +479,7 @@ class MaxWorkflows:
 
     def _receive_file(self, attachment, path, limit):
         try:
-            self.client.download_file(attachment, path, max_bytes=limit)
+            return self.client.download_file(attachment, path, max_bytes=limit)
         except MaxAPIError as exc:
             if exc.code in {"media.invalid", "media.too_large", "media.size_mismatch", "media.expired"}:
                 raise ValueError(f"{exc}. Прикрепите файл заново (лимит {limit // 1048576} МБ).") from None

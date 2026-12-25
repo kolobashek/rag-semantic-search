@@ -81,7 +81,8 @@ class MaxInbox:
             seq, payload, attempts = row
             try:
                 fields = json.loads(payload)
-                fields["files"] = tuple(MaxFile(**item) for item in fields["files"])
+                for key in ("files", "audio", "forwarded_files"):
+                    fields[key] = tuple(MaxFile(**item) for item in fields.get(key, ()))
                 if fields.get("contact"):
                     fields["contact"] = OnboardingContact(**fields["contact"])
                 handle(MaxEvent(**fields))
