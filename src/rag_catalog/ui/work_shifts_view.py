@@ -22,6 +22,7 @@ from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_is
 from .shift_batch_dialog import show_batch_edit
 from .shift_column_filters import active_filters, column_menu, journal_choices, restored_filters
 from .shift_comments import comment_button, show_comments
+from .shift_grid_view import GRID_CSS, show_shift_grid
 from .shift_payroll_view import open_payroll
 from .shift_trash_view import show_shift_trash
 from .state import PageState, _get_auth_db, _log_app_event, _username
@@ -214,6 +215,7 @@ def _site_editor(row, org, references, primary, clock):
 
 
 def render_work_shifts(state: PageState) -> None:
+    ui.add_css(GRID_CSS)
     journal = None
     users = {}
     username = _username(state)
@@ -248,6 +250,8 @@ def render_work_shifts(state: PageState) -> None:
         allowed = {
             "open": status is not None, "edit": status is not None, "copy": manager and status is not None,
             "batch": multiple and can_change and same_scope,
+            "grid": can_change and same_scope and states == {"draft"}
+                    and all(r.get("entry_type") == "vehicle" for r in rows),
             "submitted": can_change and states == {"draft"}, "delete": can_change and same_scope,
             "approved": can_change and states <= {"draft", "submitted"}, "history": status is not None,
             "attachments": status is not None, "comments": manager and status is not None,
@@ -258,6 +262,8 @@ def render_work_shifts(state: PageState) -> None:
         for key, button in action_buttons.items():
             if key == "batch":
                 button.set_visibility(multiple)
+            elif key == "grid":
+                button.set_visibility(allowed[key])
             elif key in ("open", "edit", "copy", "history", "attachments", "comments", "waybill", "print"):
                 button.set_visibility(not multiple)
             button.set_enabled(not busy and allowed[key])
@@ -1401,6 +1407,10 @@ def render_work_shifts(state: PageState) -> None:
             new_button = ui.button("Новая смена", icon="add", on_click=lambda: edit(new=True)).props(
                 "no-caps data-rag-usage=shifts.create")
             new_button.disable()
+            if admin:
+                grid_button = ui.button("Табличный ввод", icon="table_chart",
+                    on_click=lambda: show_shift_grid(journal, call, managed_orgs, refresh, error)).props("outline no-caps")
+                grid_button.disable()
         with ui.expansion("Фильтры и действия", icon="tune").props("dense").classes("w-full") as tools:
             with ui.row().classes("w-full items-center gap-1"):
                 library_button = ui.button("Бланки путевых листов", icon="library_books",
@@ -1523,6 +1533,8 @@ def render_work_shifts(state: PageState) -> None:
                     on_click=lambda: edit(new=True, copying=True)).props("outline no-caps")
                 action_buttons["batch"] = ui.button("Изменить выбранные", icon="edit",
                     on_click=lambda: show_batch_edit(journal, call, selection(), refresh, error)).props("no-caps")
+                action_buttons["grid"] = ui.button("Изменить таблицей", icon="table_chart", on_click=lambda:
+                    show_shift_grid(journal, call, managed_orgs, refresh, error, selection())).props("outline no-caps")
                 action_buttons["delete"] = ui.button("Удалить смену", icon="delete_outline", color="negative",
                     on_click=lambda: change("delete")).props("outline no-caps")
                 action_buttons["comments"] = ui.button("Комментарии", icon="forum", on_click=comments).props(
@@ -1556,6 +1568,7 @@ def render_work_shifts(state: PageState) -> None:
             export_button.enable()
             if admin:
                 registers_button.set_enabled(bool(managed_orgs))
+                grid_button.set_enabled(bool(managed_orgs))
                 trash_button.set_enabled(bool(managed_orgs))
                 manage_button.set_enabled(bool(managed_orgs))
                 sheet_button.set_enabled(bool(managed_orgs))

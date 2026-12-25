@@ -6,15 +6,15 @@ import calendar
 import json
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from . import shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
 from . import shift_operations as ops
-from . import shift_payroll, shift_time, shift_workplaces
 from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
@@ -907,6 +907,11 @@ class WorkShiftJournal:
     def save(self, token: str, data: dict, *, shift_id: int | None = None, revision: int | None = None,
              source_event_id: str = "", require_equipment_category=False, copy_from: tuple[int, int] | None = None) -> dict:
         user = self._user(token)
+        return self._write_shift(user, data, shift_id=shift_id, revision=revision, source_event_id=source_event_id,
+                                 require_equipment_category=require_equipment_category, copy_from=copy_from)
+
+    def _write_shift(self, user, data, *, shift_id, revision, source_event_id="", require_equipment_category=False,
+                     copy_from=None, transaction=None):
         if copy_from is not None and (shift_id is not None or revision is not None or source_event_id):
             raise ValueError("Копия создаётся только как новая смена")
         if source_event_id and (shift_id is not None or len(source_event_id) > 256):
@@ -914,8 +919,9 @@ class WorkShiftJournal:
         values = _payload(data)
         employee = str(data.get("employee") or user["username"]).strip().lower()
         try:
-            with self._connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with (nullcontext(transaction) if transaction is not None else self._connection()) as conn:
+                if transaction is None:
+                    conn.execute("BEGIN IMMEDIATE")
                 if source_event_id:
                     previous = conn.execute(
                         "SELECT actor, shift_id FROM shift_create_requests WHERE source_event_id=?", (source_event_id,)
@@ -977,6 +983,10 @@ class WorkShiftJournal:
                         raise PermissionError("Назначение изменяет диспетчер")
                     values[key] = value
                 self._prepare_assignment(conn, user, values, old, strict=require_equipment_category or copy_from is not None)
+                if transaction is not None:
+                    values.update({k: data[k] for k in shift_meters.FIELDS})
+                elif old and old["equipment"] != values["equipment"] and old["meter_start"]:
+                    raise ValueError("У смены есть моточасы. Измените технику и показания в таблице черновиков.")
                 values["time_from"], values["time_to"] = ops.shift_times(
                     data.get("time_from",old.get("time_from")), data.get("time_to",old.get("time_to")))
                 if copy_from is not None:
@@ -1028,6 +1038,138 @@ class WorkShiftJournal:
                 return self._event(conn, shift_id, user, "create", reason)
         except sqlite3.IntegrityError:
             raise ValueError("Для сотрудника, даты, номера смены и техники уже существует запись") from None
+
+    def grid_drafts(self, token, selections):
+        user = self._user(token)
+        with self._connection() as conn:
+            rows = self._batch_rows(conn, user, selections)
+            for row in rows:
+                self._grid_editable(row)
+                manual = shift_meters.overrides(conn, row["organization_id"], row["id"])
+                if manual:
+                    row.update(manual, meter_locked=True)
+            return [_journal_row(row) for row in rows]
+
+    def grid_previous(self, token, org, queries, exclude):
+        if org not in self.organizations(token, manage=True):
+            raise PermissionError("Табличный ввод доступен диспетчеру журнала")
+        if not isinstance(queries, list) or len(queries) > shift_grid.MAX_ROWS:
+            raise ValueError("Слишком много запросов показаний")
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            return [shift_meters.previous(conn, org, q["equipment"], _day(q["day"]), q["shift"], exclude)
+                    for q in queries]
+
+    @staticmethod
+    def _grid_editable(row):
+        if row["entry_type"] != "vehicle" or row["status"] != "draft":
+            raise ValueError(f'Смена №{row["id"]}: выберите только черновики с техникой')
+
+    def save_grid(self, token, organization_id, rows):
+        """A grid submission and its audit events either all commit or all roll back."""
+        user = self._user(token)
+        org = organization_id
+        directories = self.organizations(token, manage=True)
+        if org not in directories or not _manager(user, org):
+            raise PermissionError("Табличный ввод доступен диспетчеру журнала")
+        if not isinstance(rows, list) or not 1 <= len(rows) <= shift_grid.MAX_ROWS:
+            raise ValueError(f"Заполните от 1 до {shift_grid.MAX_ROWS} строк")
+        issues, positions, changed, check_time, check_number = {}, {}, [], [], set()
+        seen, carry, prepared = set(), [], []
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            references = {k: set() for k in shift_grid.DIRECTORIES}
+            for kind, name in conn.execute("""SELECT kind,name FROM shift_references
+                    WHERE organization_id=? AND archived=0""", (org,)):
+                references[kind].add(name)
+            if not references["organization"]:
+                references["organization"].add(directories[org])
+            for i, line in enumerate(rows, 1):
+                if not isinstance(line, dict):
+                    raise ValueError("Некорректная строка таблицы")
+                position = line.get("position", i)
+                if type(position) is not int or not 1 <= position <= shift_grid.MAX_ROWS or position in seen:
+                    raise ValueError("Некорректный номер строки")
+                seen.add(position)
+                try:
+                    key, revision = line.get("id"), line.get("revision")
+                    old = {}
+                    if key is not None:
+                        _shift_versions([(key, revision)])
+                        old = self._row(conn, user, key, revision)
+                        if old["organization_id"] != org:
+                            raise PermissionError("Выберите смены одного журнала")
+                        self._grid_editable(old)
+                        if message := self.register_lock(conn, old):
+                            raise ValueError(message)
+                        if key in positions:
+                            raise ValueError("Смена уже есть в таблице")
+                        positions[key] = position
+                    manual = shift_meters.overrides(conn, org, key) if old else {}
+                    if manual:
+                        if any(line.get(k, manual.get(k, old[k])) != manual.get(k, old[k]) for k in shift_meters.FIELDS):
+                            raise ValueError("Показания введены в бланке. Исправьте их в самом путевом листе.")
+                        if line.get("equipment") != old["equipment"]:
+                            raise ValueError("Сначала проверьте показания в оформленном путевом листе")
+                        line = dict(line, **{k: old[k] for k in shift_meters.FIELDS})
+                    values = shift_grid.normalize(line, org, old, references)
+                    prepared.append((position, old, values, line.get("carry") and not manual))
+                except ValueError as exc:
+                    issues[position] = str(exc)
+            if issues:
+                raise shift_grid.GridIssues(issues)
+
+            # SQLite checks the unique time slot immediately, even during a swap.
+            # Release only the moving drafts' lookup keys inside this transaction.
+            # _edit rewrites them from the actual equipment before recording events.
+            if len(prepared) > 1:
+                for _, old, values, _ in prepared:
+                    if old and any(old[k] != values[k] for k in ("work_date", "shift_number", "employee", "equipment")):
+                        conn.execute("UPDATE shifts SET equipment_key=? WHERE id=?", (uuid4().hex, old["id"]))
+            for position, old, values, auto_start in prepared:
+                try:
+                    key, revision = old.get("id"), old.get("revision")
+                    result = self._write_shift(user, values, shift_id=key, revision=revision,
+                                               require_equipment_category=True, transaction=conn)
+                    changed.append(result)
+                    if auto_start:
+                        carry.append(result)
+                    positions[result["id"]] = position
+                    if any(old.get(k) != result[k] for k in ("organization", "work_date", "waybill_number")):
+                        check_number.add(result["id"])
+                    if any(old.get(k) != result[k] for k in ("work_date", "shift_number", "employee", "equipment",
+                                                              "time_from", "time_to")):
+                        check_time.append(result)
+                except ValueError as exc:
+                    issues[position] = str(exc)
+            # Inspect the final grid, not the intermediate state between edits.
+            for row in carry:
+                before = shift_meters.previous(conn, org, row["equipment"], row["work_date"], row["shift_number"])
+                if not before or before["end"] != row["meter_start"]:
+                    issues[positions[row["id"]]] = "Изменились предыдущие показания. Проверьте начало смены."
+            if check_number:
+                days = list({r["work_date"] for r in changed if r["id"] in check_number})
+                by_number = {}
+                for r in conn.execute("""SELECT id,work_date,organization,waybill_number FROM shifts
+                        WHERE organization_id=? AND deleted=0 AND waybill_number<>''
+                        AND work_date IN (SELECT value FROM json_each(?))""", (org, json.dumps(days))):
+                    group = (r["work_date"], r["organization"].casefold(), r["waybill_number"].casefold())
+                    by_number.setdefault(group, []).append(r["id"])
+                for ids in by_number.values():
+                    if len(ids) > 1:
+                        for key in check_number.intersection(ids):
+                            other = next(k for k in ids if k != key)
+                            where = f"строке {positions[other]}" if other in positions else f"смене №{other}"
+                            issues[positions[key]] = f"Такой путевой на эту дату уже есть в {where}"
+            overlaps = {}
+            ops.conflicts(conn, check_time, *_scope_sql(user, management=True), matches=overlaps)
+            for other, matches in overlaps.items():
+                where = f"строкой {positions[other]}" if other in positions else f"сменой №{other}"
+                for key, fields in matches.items():
+                    issues.setdefault(positions[key], f"Пересечение со {where}: {', '.join(sorted(fields))}")
+            if issues:
+                raise shift_grid.GridIssues(issues)
+        return len(changed)
 
     def transition(self, token: str, shift_id: int, revision: int, status: str, reason: str = "") -> dict:
         return self.transition_many(token, [(shift_id, revision)], status, reason)[0]
@@ -1107,6 +1249,8 @@ class WorkShiftJournal:
                         values["employee_name"] = self._employee_name(
                             conn, user, old["organization_id"], values["employee"])
                     if values["equipment"] != old["equipment"]:
+                        if old["meter_start"] or shift_meters.overrides(conn, old["organization_id"], old["id"]):
+                            raise ValueError("Сначала проверьте моточасы при смене техники в таблице черновиков")
                         values["equipment_key"] = values["equipment"].casefold()
                     self._prepare_assignment(conn, user, values, old, strict=True)
                     if any(values[key] != old[key] for key in ("equipment", "workplace")):

@@ -102,6 +102,9 @@ NEW_FIELDS = {
     "work_lines": "[]",
     "cargo_lines": "[]",
     "entry_type": "vehicle",
+    "meter_start": "",
+    "meter_hours": "",
+    "meter_end": "",
 }
 
 
@@ -118,6 +121,8 @@ def migrate(conn):
     for key, default in NEW_FIELDS.items():
         if key not in cols:
             conn.execute(f"ALTER TABLE shifts ADD COLUMN {key} TEXT NOT NULL DEFAULT '{default}'")
+    conn.execute("""CREATE INDEX IF NOT EXISTS shifts_previous_machine
+                    ON shifts(equipment_key,work_date,shift_number) WHERE deleted=0""")
     conn.execute("""CREATE TABLE IF NOT EXISTS shift_rates (
         id INTEGER PRIMARY KEY, organization_id TEXT NOT NULL, work TEXT NOT NULL, work_key TEXT NOT NULL,
         unit TEXT NOT NULL, equipment TEXT NOT NULL, workplace TEXT NOT NULL, since TEXT NOT NULL,

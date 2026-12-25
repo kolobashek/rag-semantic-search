@@ -139,10 +139,13 @@ def equipment_parts(label, registration_number):
     return model, fleet if separator else ""
 
 
-def _suggestions(shift):
+def _suggestions(shift, fields):
     _, fleet = equipment_parts(shift["equipment"], shift["registration_number"])
     lines = json.loads(shift["work_lines"])
     result = {"fleet_number": fleet, "work_description": describe_work_lines(lines)}
+    if "meter_hours" in fields:
+        from .shift_meters import FIELDS
+        result.update({k: shift.get(k, "") for k in FIELDS})
     if shift.get("trip_count"):
         # On form 4-S "trips" is the dispatch assignment, not the completed quantity.
         result["actual_trips"] = str(shift["trip_count"])
@@ -167,7 +170,7 @@ def _document_state(conn, shift, template_id):
     snapshot = {key: shift.get(key, "") for key in WAYBILL_SHIFT_FIELDS}
     snapshot["workplace"] = label(shift)
     snapshot["equipment"], _ = equipment_parts(shift["equipment"], shift["registration_number"])
-    defaults = _suggestions(shift)
+    defaults = _suggestions(shift, fields)
     snapshot.update(hours=f"{shift['work_minutes'] / 60:.4f}".rstrip("0").rstrip("."),
                     breaks=f"{shift['break_minutes'] / 60:.4f}".rstrip("0").rstrip("."))
     values = {key: str(snapshot.get(key, manual.get(key, defaults.get(key, "")))) for key in fields}
@@ -508,7 +511,7 @@ class WaybillDocuments:
             if state.get("register_locked"):
                 raise ValueError(state["register_locked"])
             now = datetime.now(timezone.utc).isoformat()
-            defaults = _suggestions(shift)
+            defaults = _suggestions(shift, state["values"])
             overrides = {k: v for k, v in manual.items() if v != defaults.get(k, "")}
             conn.execute("INSERT INTO shift_waybill_documents VALUES(?,?,?,?,?,?)",
                          (shift_id, template_id, revision + 1, json.dumps(overrides, ensure_ascii=False),
