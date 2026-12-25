@@ -165,21 +165,25 @@ class FleetRegister:
 
     def machines(self, token):
         user = self._actor(token)
-        result = []
         with self.journal._connection() as conn:
             conn.execute("BEGIN")
-            equipment = list(conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number
-                                              FROM shift_references WHERE kind='equipment' ORDER BY name_key"""))
-            history = defaultdict(list)
-            for row in conn.execute("""SELECT e.* FROM fleet_entries e WHERE NOT EXISTS
-                        (SELECT 1 FROM fleet_entries n WHERE n.previous=e.id) ORDER BY day DESC,id DESC"""):
-                history[row["equipment_id"]].append(dict(row))
-            for row in equipment:
-                try:
-                    private = self._access(user, row["organization_id"])
-                except PermissionError:
-                    continue
-                result.append(_summary(dict(row, private=private), history[row["id"]], private))
+            return self._machines_for(conn, user)
+
+    @classmethod
+    def _machines_for(cls, conn, user):
+        result = []
+        equipment = conn.execute("""SELECT id,name,organization_id,archived,registration_number,fleet_number
+                                    FROM shift_references WHERE kind='equipment' ORDER BY name_key""")
+        history = defaultdict(list)
+        for row in conn.execute("""SELECT e.* FROM fleet_entries e WHERE NOT EXISTS
+                    (SELECT 1 FROM fleet_entries n WHERE n.previous=e.id) ORDER BY day DESC,id DESC"""):
+            history[row["equipment_id"]].append(dict(row))
+        for row in equipment:
+            try:
+                private = cls._access(user, row["organization_id"])
+            except PermissionError:
+                continue
+            result.append(_summary(dict(row, private=private), history[row["id"]], private))
         return result
 
     def detail(self, token, machine_id):
