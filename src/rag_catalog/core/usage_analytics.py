@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-SCREENS = {"search", "explorer", "shifts", "payroll", "jobs", "index", "settings", "stats"}
+SCREENS = {"search", "explorer", "shifts", "fleet", "payroll", "jobs", "index", "settings", "stats"}
 KINDS = {"click", "page_view", "timing", "error", "operation"}
 CONTROL_ACTIONS = {
     "search.submit", "files.open_file", "files.open_folder", "files.download", "files.share",

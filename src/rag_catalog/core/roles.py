@@ -2,7 +2,8 @@
 
 import json
 
-ROLE_LABELS = {"user": "Пользователь облака", "driver": "Водитель", "dispatcher": "Диспетчер", "admin": "Администратор"}
+ROLE_LABELS = {"user": "Пользователь облака", "driver": "Водитель", "dispatcher": "Диспетчер",
+               "fleet": "Оформление техники", "admin": "Администратор"}
 DEFAULT_EMPLOYEE_ROLE = "driver"
 
 
@@ -38,7 +39,7 @@ def user_roles(user):
 
 
 def primary_role(roles):
-    return next(role for role in ("admin", "user", "dispatcher", "driver") if role in roles)
+    return next(role for role in ("admin", "user", "dispatcher", "driver", "fleet") if role in roles)
 
 
 def can_manage_shifts(user):
@@ -64,6 +65,10 @@ def can_use_payroll(user, organization_id=None):
 
 
 def can_open_screen(user, screen):
+    if screen == "fleet":
+        return bool(user and (manages_employees(user) or any(
+            set(roles) & {"fleet", "dispatcher"} for roles in user.get("organization_roles", {}).values()
+        )))
     if screen == "shifts":
         return can_use_shifts(user)
     if screen == "payroll":

@@ -1,0 +1,82 @@
+"""Use an isolated journal to exercise private and dispatch views of one machine."""
+
+from pathlib import Path
+
+from test_employee_access_browser import ADMIN, sign_in
+from test_employee_access_browser import office as office
+from test_employee_access_browser import pages as pages
+
+from rag_catalog.core.fleet import FleetRegister
+from rag_catalog.core.work_shifts import WorkShiftJournal
+
+
+def test_fleet_registration_and_scans_are_separate_from_dispatch(office, pages, tmp_path):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    clerk, dispatcher = pages
+    for login, role in (("registrar", "fleet"), ("operator", "dispatcher")):
+        assert auth.admin_create_user(username=login, password=password, roles=[role], organization_id="north",
+                                      platform_admin=False, must_change_password=False)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    token = auth.create_session(username=ADMIN)
+    journal.save_reference(token, "equipment", "Грейдер", registration_number="1234 ХХ 54", organization_id="north")
+    store = FleetRegister(journal)
+    mid = store.machines(token)[0]["id"]
+    store.record(token, mid, dict(kind="inspection", party="Испытатель", day="2023-01-03", due="2024-01-03"))
+    sign_in(clerk, url, "registrar", password)
+    clerk.wait_for_url(url + "/fleet", timeout=12000)
+    for page in pages:
+        page.set_default_timeout(10000)
+    button = clerk.get_by_role("button", name="Грейдер", exact=False)
+    expect(button).to_be_visible(timeout=10000)
+    expect(clerk.get_by_role("button", name="Зарплата", exact=True)).not_to_be_visible()
+    expect(clerk.get_by_role("button", name="Диспетчерская", exact=True)).not_to_be_visible()
+    button.click()
+    clerk.get_by_role("button", name="Новая запись").click()
+    clerk.get_by_label("На кого зарегистрирована", exact=True).fill("Владелец Альфа")
+    clerk.get_by_label("Серия и номер документа", exact=True).fill("СТС 456")
+    clerk.get_by_role("button", name="Сохранить и приложить скан").click()
+    data = b"%PDF-1.6\nscan"
+    clerk.locator('input[type="file"]').set_input_files(
+        {"name": "scan.pdf", "mimeType": "application/pdf", "buffer": data})
+    download = clerk.get_by_role("button", name="Скачать скан")
+    with clerk.expect_download() as downloaded:
+        download.click()
+    assert downloaded.value.path().read_bytes() == data
+    assert store.detail(token, mid)["registered_to"] == "Владелец Альфа"
+    clerk.get_by_role("tab", name="История").click()
+    expect(clerk.get_by_text("Испытатель", exact=False)).to_be_visible()
+    clerk.get_by_role("button", name="Проверить продажу").click()
+    expect(clerk.get_by_text("Запрет регистрационных действий", exact=True)).to_be_visible()
+    clerk.get_by_role("button", name="Отмена").click()
+    sign_in(dispatcher, url, "operator", password)
+    dispatcher.get_by_role("button", name="Техника", exact=True).filter(visible=True).click()
+    expect(dispatcher.get_by_text("Просрочено", exact=True)).to_be_visible()
+    expect(dispatcher.get_by_text("На учёте", exact=True)).to_be_visible()
+    for secret in ("Владелец Альфа", "Испытатель", "СТС 456", "scan.pdf"):
+        assert secret not in dispatcher.content()
+    expect(dispatcher.get_by_role("button", name="Грейдер", exact=False)).to_have_count(0)
+    dispatcher.get_by_label("Техника или номер").fill("9999")
+    expect(dispatcher.get_by_text("Нет техники по этому отбору")).to_be_visible()
+    dispatcher.get_by_label("Техника или номер").fill("1234ХХ")
+    expect(dispatcher.get_by_text("На учёте", exact=True)).to_be_visible()
+    dispatcher.set_viewport_size({"width": 390, "height": 844})
+    expect(dispatcher.locator(".fleet-key")).to_have_count(4)
+    expect(dispatcher.locator(".fleet-key").first).to_be_visible()
+    dispatcher.evaluate("document.fonts.ready")
+    dispatcher.evaluate("""Promise.all(document.getAnimations().filter(a =>
+        a.effect.getTiming().iterations === 1).map(a => a.finished.catch(() => {})))""")
+    expect(dispatcher.get_by_text("Просрочено", exact=True)).to_be_visible()
+    assert dispatcher.evaluate("document.documentElement.scrollWidth <= innerWidth + 2")
+    assert dispatcher.locator(".rag-fleet .q-table__middle").evaluate("el => el.scrollWidth <= el.clientWidth + 2")
+    assert dispatcher.locator(".fleet-key").evaluate_all("""labels => labels.length === 4 && labels.every(
+        el => el.getBoundingClientRect().height > 0 &&
+        el.getBoundingClientRect().bottom <= el.nextElementSibling.getBoundingClientRect().top + 1)""")
+    dispatcher.screenshot(path=tmp_path / "dispatcher-phone.png")
+    clerk.screenshot(path=tmp_path / "fleet-desk.png")
+    clerk.get_by_role("tab", name="Сканы").click()
+    assert auth.set_employee_org_roles(admin_username=ADMIN, username="registrar",
+                                       organization_id="north", roles=["user"])["ok"]
+    download.click()
+    expect(clerk.get_by_text("Нет доступа к оформлению техники этой организации")).to_be_visible()

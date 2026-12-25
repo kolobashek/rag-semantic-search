@@ -417,7 +417,7 @@ _BROWSER_ACTIONS = frozenset("""
     search_loading_visible search_loading_hidden preparing_error_visible preparing_error_hidden
     search_run_start search_render_final search_run_done search_schedule search_loading_render
 """.split())
-_BROWSER_ROUTES = frozenset(("/", "/search", "/explorer", "/cloud", "/shifts", "/payroll", "/settings",
+_BROWSER_ROUTES = frozenset(("/", "/search", "/explorer", "/cloud", "/shifts", "/fleet", "/payroll", "/settings",
                             "/index", "/stats", "/jobs", "/auth/device"))
 
 

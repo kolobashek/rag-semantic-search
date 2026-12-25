@@ -3095,6 +3095,23 @@ def _install_css(initial_theme: str = "light") -> None:
           text-transform: uppercase;
         }
         .q-table tbody tr:hover { background: var(--rag-hover); }
+        .rag-fleet .q-btn__content { text-align: left; overflow-wrap: anywhere; }
+        .rag-fleet .q-table td { overflow-wrap: anywhere; }
+        .rag-fleet .fleet-key, .rag-fleet-tabs .q-tabs__arrow { display: none; }
+        @media (max-width: 760px) {
+          .rag-fleet .q-table thead { display: none; }
+          .rag-fleet .q-table, .rag-fleet .q-table tbody { display: block; }
+          .rag-fleet .q-table tbody tr {
+            display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); height: auto;
+            border-bottom: 1px solid var(--rag-border); padding: 8px 0;
+          }
+          .rag-fleet .q-table tbody tr td {
+            height: auto; min-width: 0 !important; max-width: none !important;
+            padding: 6px 12px; border: 0; white-space: normal;
+          }
+          .rag-fleet .q-table tbody td:first-child { grid-column: 1 / -1; font-weight: 600; }
+          .rag-fleet .fleet-key { display: block; font-size: 12px; color: var(--rag-muted); }
+        }
         .rag-shift-journal .q-table > thead {
           position: relative; z-index: 2;
           background: var(--rag-surface-strong);

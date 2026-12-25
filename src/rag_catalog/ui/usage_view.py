@@ -12,7 +12,7 @@ from rag_catalog.core.usage_analytics import UsageAnalyticsDB, analytics_path, c
 
 from .usage_api import require_user
 
-SCREEN_LABELS = {"search": "Поиск", "explorer": "Файлы", "shifts": "Диспетчерская", "payroll": "Зарплата", "jobs": "Задачи",
+SCREEN_LABELS = {"search": "Поиск", "explorer": "Файлы", "shifts": "Диспетчерская", "fleet": "Техника", "payroll": "Зарплата", "jobs": "Задачи",
                  "index": "Индекс", "settings": "Настройки", "stats": "Статистика"}
 KIND_LABELS = {"click": "Нажатие", "page_view": "Переход", "operation": "Операция",
                "timing": "Замер", "error": "Ошибка"}

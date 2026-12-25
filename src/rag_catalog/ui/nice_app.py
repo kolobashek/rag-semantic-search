@@ -363,6 +363,7 @@ APP_SCREEN_SPECS = (
     {"key": "search", "route": "/search", "title": "Поиск", "label": "Поиск", "icon": "search", "header": True, "drawer": True},
     {"key": "explorer", "route": "/explorer", "title": "Проводник", "label": "Файлы", "icon": "folder", "header": True, "drawer": True},
     {"key": "shifts", "route": "/shifts", "title": "Диспетчерская", "label": "Диспетчерская", "icon": "event_note", "header": True, "drawer": True},
+    {"key": "fleet", "route": "/fleet", "title": "Техника", "label": "Техника", "icon": "local_shipping", "header": True, "drawer": True},
     {"key": "payroll", "route": "/payroll", "title": "Зарплата", "label": "Зарплата", "icon": "payments", "header": True, "drawer": True},
     {"key": "jobs", "route": "/jobs", "title": "Задачи", "label": "Задачи", "icon": "queue", "header": True, "drawer": True, "admin_only": True},
     {"key": "index", "route": "/index", "title": "Индекс", "label": "Индекс", "icon": "filter_center_focus", "drawer_icon": "analytics", "header": True, "drawer": True, "admin_only": True},
@@ -3245,6 +3246,9 @@ def _build_page(
         if state.current_user and not can_open_screen(state.current_user, state.screen):
             if state.screen == "shifts" and can_open_screen(state.current_user, "payroll"):
                 state.screen = "payroll"
+            elif (not can_use_catalog(state.current_user) and not can_open_screen(state.current_user, "shifts")
+                  and can_open_screen(state.current_user, "fleet")):
+                state.screen = "fleet"
             else:
                 state.screen = "search" if can_use_catalog(state.current_user) else "shifts"
             ui.run_javascript(f"window.ragReplaceScreen('/{state.screen}')")
@@ -3403,6 +3407,9 @@ def _build_page(
                     render_jobs_screen()
                 elif state.screen == "shifts":
                     _work_shifts_view.render_work_shifts(state)
+                elif state.screen == "fleet":
+                    from .fleet_view import render_fleet
+                    render_fleet(state)
                 elif state.screen == "payroll":
                     _work_shifts_view.render_payroll(state)
                 else:
@@ -3527,6 +3534,11 @@ def stats_page() -> None:
 @ui.page("/jobs")
 def jobs_page() -> None:
     _build_page("jobs")
+
+
+@ui.page("/fleet")
+def fleet_page() -> None:
+    _build_page("fleet")
 
 
 @ui.page("/payroll")
