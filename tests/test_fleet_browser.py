@@ -10,6 +10,52 @@ from rag_catalog.core.fleet import FleetRegister
 from rag_catalog.core.work_shifts import WorkShiftJournal
 
 
+def test_fleet_specifications_on_new_card_and_phone(office, pages, tmp_path):
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    clerk, _ = pages
+    assert auth.admin_create_user(username="techclerk", password=password, roles=["fleet"], organization_id="north",
+                                  platform_admin=False, must_change_password=False)
+    sign_in(clerk, url, "techclerk", password)
+    clerk.wait_for_url(url + "/fleet", timeout=12000)
+    clerk.set_default_timeout(10000)
+    clerk.get_by_role("button", name="Добавить машину").click()
+    clerk.get_by_label("Марка и модель").fill("Погрузчик")
+    clerk.get_by_role("tab", name="Характеристики").click()
+    clerk.get_by_label("Длина", exact=True).fill("6 250")
+    clerk.get_by_label("Разрешённая максимальная масса", exact=True).fill("12 500")
+    clerk.get_by_label("Объём ковша", exact=True).fill("2,75")
+    clerk.get_by_role("button", name="Добавить характеристику").click()
+    clerk.get_by_label("Название", exact=True).fill("Размер шин")
+    clerk.get_by_label("Значение", exact=True).fill("20.5 R25")
+    clerk.get_by_role("button", name="Сохранить", exact=True).click()
+    clerk.get_by_role("button", name="Погрузчик", exact=True).click()
+    clerk.get_by_text("Характеристики", exact=True).click()
+    expect(clerk.get_by_text("2,75 м³", exact=True)).to_be_visible()
+    expect(clerk.get_by_text("12500 кг", exact=True)).to_be_visible()
+    expect(clerk.get_by_text("20.5 R25", exact=True)).to_be_visible()
+    clerk.get_by_role("button", name="Изменить характеристики").click()
+    expect(clerk.get_by_label("Длина", exact=True)).to_have_value("6250")
+    clerk.evaluate("document.fonts.ready")
+    clerk.evaluate("""Promise.all(document.getAnimations().filter(a =>
+        a.effect.getTiming().iterations === 1).map(a => a.finished.catch(() => {})))""")
+    clerk.screenshot(path=tmp_path / "specs-desktop.png")
+    clerk.set_viewport_size({"width": 390, "height": 844})
+    dialog = clerk.get_by_role("dialog").last
+    expect(dialog.get_by_label("Объём ковша", exact=True)).to_have_value("2,75")
+    dialog.get_by_label("Название", exact=True).scroll_into_view_if_needed()
+    clerk.screenshot(path=tmp_path / "specs-phone.png")
+    assert dialog.locator(".q-tab-panel").filter(visible=True).evaluate("el => el.scrollWidth <= el.clientWidth + 2")
+    dialog.get_by_role("button", name="Убрать характеристику").click()
+    dialog.get_by_label("Объём ковша", exact=True).fill("3.5")
+    dialog.get_by_role("button", name="Сохранить", exact=True).click()
+    expect(clerk.get_by_role("dialog")).to_have_count(1)
+    clerk.get_by_text("Характеристики", exact=True).click()
+    expect(clerk.get_by_text("3,5 м³", exact=True)).to_be_visible()
+    expect(clerk.get_by_text("Размер шин", exact=True)).to_have_count(0)
+
+
 def test_fleet_registration_and_scans_are_separate_from_dispatch(office, pages, tmp_path):
     from playwright.sync_api import expect
 

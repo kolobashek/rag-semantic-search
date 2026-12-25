@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from nicegui import run, ui
 
+from rag_catalog.core import fleet_specs
 from rag_catalog.core.fleet import ANSWERS, DEADLINES, DEALS, KINDS, RISKS, SCAN_TYPES, FleetRegister
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES
 
@@ -133,28 +134,126 @@ def _editor(machine, save, row=None, kind="register"):
     dialog.open()
 
 
-def _machine_editor(store, token, organizations, on_saved, row=None):
+def _specification_fields(source):
+    values = source.get("specifications", {})
+    fields, custom = {}, []
+    if source.get("passport_identifier"):
+        ui.label(f'{fleet_specs.PASSPORT_LABEL}: {source["passport_identifier"]}').classes("break-all")
+    for group, definitions in fleet_specs.GROUPS.items():
+        ui.label(group).classes("font-semibold")
+        with ui.element("div").classes("grid w-full gap-3").style(
+                "grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))"):
+            for key, label, unit in definitions:
+                value = values.get(key, "")
+                field = ui.input(label, value=value.replace(".", ",") if unit else value).classes(
+                    "min-w-0 w-full").props("outlined dense stack-label")
+                if unit:
+                    field.props(f'inputmode=decimal suffix="{unit}"')
+                elif key == "year":
+                    field.props("inputmode=numeric maxlength=4")
+                else:
+                    field.props("maxlength=120")
+                fields[key] = field
+
+    ui.label("Свои характеристики").classes("font-semibold")
+    area = ui.column().classes("w-full gap-3")
+
+    def add(item=None):
+        if len(custom) >= fleet_specs.MAX_CUSTOM:
+            ui.notify(f"Можно добавить до {fleet_specs.MAX_CUSTOM} характеристик", type="warning")
+            return
+        item = item or {}
+        with area, ui.row().classes("w-full items-center gap-2") as line:
+            inputs = {}
+            for key, label, length, size in (("name", "Название", 80, "200px"), ("value", "Значение", 200, "128px"),
+                                             ("unit", "Ед. изм.", 24, "86px")):
+                inputs[key] = ui.input(label, value=item.get(key, "")).props(
+                    f"outlined dense stack-label maxlength={length}").classes("min-w-0").style(f"flex:1 1 {size}")
+
+            def remove():
+                custom.remove(inputs)
+                line.delete()
+
+            ui.button(icon="delete_outline", on_click=remove).props(
+                'flat round dense aria-label="Убрать характеристику"').tooltip("Убрать характеристику")
+            custom.append(inputs)
+        if not item:
+            inputs["name"].run_method("focus")
+
+    for item in values.get("custom", []):
+        add(item)
+    ui.button("Добавить характеристику", icon="add", on_click=lambda: add()).props("flat no-caps")
+
+    def read():
+        return {**{k: field.value for k, field in fields.items()},
+                "custom": [{k: field.value for k, field in row.items()} for row in custom]}
+    return read
+
+
+def _show_specifications(data, edit):
+    specs = data["specifications"]
+    with ui.expansion("Характеристики", icon="straighten").classes("w-full"):
+        if data["passport_identifier"]:
+            ui.label(f'{fleet_specs.PASSPORT_LABEL}: {data["passport_identifier"]}').classes("break-all")
+        groups = {title: [(label, specs[k].replace(".", ",") if unit else specs[k], unit)
+                          for k, label, unit in definitions if k in specs]
+                  for title, definitions in fleet_specs.GROUPS.items()}
+        groups["Свои характеристики"] = [(r["name"], r["value"], r["unit"]) for r in specs.get("custom", [])]
+        for title, items in groups.items():
+            if not items:
+                continue
+            ui.label(title).classes("font-semibold")
+            with ui.element("div").classes("grid grid-cols-2 w-full gap-x-3 gap-y-1").style("overflow-wrap:anywhere"):
+                for label, value, unit in items:
+                    ui.label(label).classes("rag-meta")
+                    ui.label(f"{value} {unit}".strip()).classes("font-medium")
+        if data["specifications_stamp"]:
+            ui.label(_stamp(data["specifications_stamp"])).classes("rag-meta text-xs")
+        ui.button("Изменить характеристики" if specs else "Заполнить характеристики",
+                  icon="edit", on_click=edit).props("flat no-caps")
+
+
+def _machine_editor(store, token, organizations, on_saved, row=None, *, show_specs=False):
     source = row or {}
-    with ui.dialog() as dialog, ui.card().classes("w-full gap-3").style(_CARD_STYLE + "max-width:560px"):
-        ui.label("Карточка машины" if row else "Новая машина").classes("text-lg font-semibold")
+    with ui.dialog() as dialog, ui.card().classes("w-full gap-3").style(
+            _CARD_STYLE + "max-width:650px;max-height:90dvh;flex-wrap:nowrap"):
+        ui.label(source.get("name") or "Новая машина").classes("text-lg font-semibold break-words")
         scope = source.get("organization_id") or next(iter(organizations), None)
         org = None
-        if not row and len(organizations) > 1:
-            org = ui.select(organizations, label="Журнал").classes("w-full")
-        name = ui.input("Марка и модель", value=source.get("equipment_name") or source.get("name", "")).props(
-            "maxlength=200").classes("w-full")
-        read_equipment = equipment_fields(source)
+        with ui.tabs().props("dense no-caps").classes("w-full shrink-0 rag-fleet-tabs") as tabs:
+            main = ui.tab("Основное")
+            specs = ui.tab("Характеристики")
+        with ui.tab_panels(tabs, value=specs if show_specs else main).classes(
+                "w-full bg-transparent min-h-0 overflow-y-auto").props("keep-alive"):
+            with ui.tab_panel(main).classes("px-1 gap-3"):
+                if not row and len(organizations) > 1:
+                    org = ui.select(organizations, label="Журнал").classes("w-full")
+                name = ui.input("Марка и модель", value=source.get("equipment_name") or source.get("name", "")).props(
+                    "maxlength=200").classes("w-full")
+                read_equipment = equipment_fields(source)
+            with ui.tab_panel(specs).classes("px-1 gap-3"):
+                read_specs = _specification_fields(source)
 
         async def submit():
             button.disable()
             try:
                 organization = org.value if org is not None else scope
                 if not organization:
+                    tabs.set_value(main)
                     raise ValueError("Выберите журнал.")
+                if not (name.value or "").strip():
+                    tabs.set_value(main)
+                    raise ValueError("Укажите марку и модель техники.")
+                try:
+                    values = fleet_specs.normalize(read_specs())
+                except ValueError:
+                    tabs.set_value(specs)
+                    raise
                 await run.io_bound(store.save_machine, token, organization_id=organization, name=name.value,
-                                   record_id=source.get("id"), revision=source.get("revision"), **read_equipment())
+                                   record_id=source.get("id"), revision=source.get("revision"),
+                                   specifications=values, **read_equipment())
                 dialog.close()
-                ui.notify("Карточка сохранена", type="positive")
+                ui.notify("Карточка сохранена", type="positive", position="top", timeout=1800)
                 await on_saved()
             except Exception as exc:
                 _error(exc)
@@ -162,7 +261,7 @@ def _machine_editor(store, token, organizations, on_saved, row=None):
                 if not button.is_deleted:
                     button.enable()
 
-        with ui.row().classes("w-full justify-end items-center"):
+        with ui.row().classes("w-full justify-end items-center shrink-0 gap-2"):
             ui.button("Отмена", on_click=dialog.close).props("flat no-caps")
             button = ui.button("Сохранить", icon="save", on_click=submit).props("no-caps")
     dialog.on("hide", dialog.delete)
@@ -206,6 +305,7 @@ async def _card(store, token, mid, refresh):
                 ui.space()
                 ui.button("Изменить карточку", icon="edit",
                           on_click=lambda: _machine_editor(store, token, {}, reload_card, data)).props("outline no-caps")
+            _show_specifications(data, lambda: _machine_editor(store, token, {}, reload_card, data, show_specs=True))
             if data["former_names"]:
                 with ui.expansion("Прежние наименования и номера", icon="history").classes("w-full"):
                     for item in data["former_names"]:

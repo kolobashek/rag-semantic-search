@@ -1,12 +1,14 @@
 """Dated equipment records. Never expose the private ledger to the shift journal."""
 
 import hashlib
+import json
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import PurePath
 
+from . import fleet_specs
 from .shift_attachments import MAX_FILE_BYTES, safe_filename
 
 KINDS = {
@@ -134,6 +136,11 @@ class FleetRegister:
                     note TEXT NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS fleet_chronology ON fleet_entries(equipment_id,day,id);
+                CREATE TABLE IF NOT EXISTS fleet_specifications (
+                    equipment_id INTEGER NOT NULL REFERENCES shift_references(id),
+                    revision INTEGER NOT NULL, payload TEXT NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL,
+                    PRIMARY KEY(equipment_id,revision)
+                );
                 CREATE TABLE IF NOT EXISTS fleet_scans (
                     id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL REFERENCES fleet_entries(id),
                     filename TEXT NOT NULL, content BLOB NOT NULL, digest TEXT NOT NULL,
@@ -173,7 +180,7 @@ class FleetRegister:
 
     def save_machine(self, token, *, organization_id, name, registration_number="", fleet_number="",
                      equipment_category="", licence_kind="", licence_mark="", record_id=None, revision=None,
-                     working_name=None):
+                     working_name=None, specifications=None):
         user = self._actor(token)
         self._access(user, organization_id, write=True)
         if organization_id not in {row["id"] for row in self.journal._directory(user)}:
@@ -182,10 +189,30 @@ class FleetRegister:
             raise ValueError("Откройте карточку заново")
         if not name or not name.strip():
             raise ValueError("Укажите марку и модель техники.")
-        return self.journal._write_reference(
-            user, "equipment", name, organization_id=organization_id, record_id=record_id, revision=revision,
-            registration_number=registration_number, fleet_number=fleet_number, equipment_category=equipment_category,
-            licence_kind=licence_kind, licence_mark=licence_mark, working_name=working_name, fleet_card=True)
+        specs = fleet_specs.normalize(specifications) if specifications is not None else None
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            caption = self.journal._write_reference(
+                user, "equipment", name, organization_id=organization_id, record_id=record_id, revision=revision,
+                registration_number=registration_number, fleet_number=fleet_number, equipment_category=equipment_category,
+                licence_kind=licence_kind, licence_mark=licence_mark, working_name=working_name, fleet_card=True,
+                transaction=conn)
+            if specs is not None:
+                mid, version = conn.execute("""SELECT id,revision FROM shift_references
+                    WHERE organization_id=? AND kind='equipment' AND name_key=?""",
+                    (organization_id, caption.casefold())).fetchone()
+                if specs != self._specifications(conn, mid)["specifications"]:
+                    conn.execute("""INSERT INTO fleet_specifications(equipment_id,revision,payload,author,created_at)
+                                    VALUES(?,?,?,?,?)""", (mid, version, json.dumps(specs, ensure_ascii=False),
+                                    user["username"], datetime.now(timezone.utc).isoformat()))
+            return caption
+
+    @staticmethod
+    def _specifications(conn, mid):
+        row = conn.execute("""SELECT payload,author,created_at FROM fleet_specifications
+                              WHERE equipment_id=? ORDER BY revision DESC LIMIT 1""", (mid,)).fetchone()
+        return dict(specifications=json.loads(row["payload"]) if row else {},
+                    specifications_stamp=dict(author=row["author"], created_at=row["created_at"]) if row else None)
 
     def machines(self, token):
         user = self._actor(token)
@@ -216,6 +243,7 @@ class FleetRegister:
             conn.execute("BEGIN")
             machine = self._machine(conn, machine_id)
             self._access(user, machine["organization_id"], write=True)
+            machine.update(self._specifications(conn, machine_id))
             machine["former_names"] = [dict(r) for r in conn.execute("""
                 SELECT name,actor,changed_at FROM shift_equipment_names
                 WHERE equipment_id=? ORDER BY id DESC""", (machine_id,))]
@@ -223,6 +251,7 @@ class FleetRegister:
                        WHERE equipment_id=? ORDER BY day DESC,id DESC""", (machine_id,))]
             replaced = {r["previous"] for r in entries}
             current = [r for r in entries if r["id"] not in replaced]
+            machine["passport_identifier"] = next((r["party"] for r in current if r["kind"] == "passport"), "")
             scans = [dict(r) for r in conn.execute("""SELECT s.id,entry_id,filename,s.author,s.created_at
                 FROM fleet_scans s JOIN fleet_entries e ON e.id=s.entry_id
                 WHERE e.equipment_id=? ORDER BY s.id DESC""", (machine_id,))]

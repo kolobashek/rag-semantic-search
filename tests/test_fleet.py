@@ -81,6 +81,50 @@ def test_rename_keeps_history_and_prevents_reuse(fleet):
     assert store.detail("fleet", mid)["name"] == "Новая модель · гос. 345"
 
 
+def test_private_specs_follow_card_and_latest_passport_without_duplicate_entry(fleet):
+    store, mid, _ = fleet
+    fields = dict(organization_id="north", record_id=mid, name="Машина")
+    passport = store.record("fleet", mid, dict(kind="passport", day=DAY, party="Первый"))
+    assert store.detail("fleet", mid)["passport_identifier"] == "Первый"
+    store.record("fleet", mid, dict(kind="passport", day=DAY, party="Новый"), previous=passport)
+    details = store.detail("fleet", mid)
+    assert details["passport_identifier"] == "Новый" and details["specifications"] == {}
+    custom = [dict(name="Тип кабины", value="Утеплённая", unit=""), dict(name="Давление", value="220", unit="бар")]
+    store.save_machine("fleet", **fields, revision=details["revision"],
+                       specifications=dict(length_mm="6 570", bucket_m3="1,250", maximum_kg=20000,
+                                           unladen_kg="12 800", custom=custom))
+    updated = store.detail("admin", mid)
+    assert updated["specifications"] == dict(length_mm="6570", bucket_m3="1.25", maximum_kg="20000",
+                                             unladen_kg="12800", custom=custom)
+    assert updated["specifications_stamp"]["author"] == "fleet"
+    assert "Утеплённая" not in str(store.machines("dispatcher"))
+    assert "Утеплённая" not in str(store.journal.references("admin"))
+    with pytest.raises(ValueError, match="изменилась"):
+        store.save_machine("fleet", **fields, revision=details["revision"], specifications={})
+    store.save_machine("admin", **fields, revision=updated["revision"], registration_number="123")
+    renamed = store.detail("fleet", mid)
+    assert renamed["specifications"] == updated["specifications"]
+    store.save_machine("fleet", **fields, revision=renamed["revision"], specifications={})
+    assert store.detail("admin", mid)["specifications"] == {}
+    with store.journal._connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM fleet_specifications WHERE equipment_id=?", (mid,)).fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("specs", [
+    {"unknown": "a"}, {"width_mm": -2}, {"height_mm": "5,5,0"}, {"bucket_m3": "inf"},
+    {"year": "20200"}, {"power_kw": True}, {"unladen_kg": 100, "maximum_kg": 50},
+    {"custom": [{"name": "Объем ковша", "value": "3"}]}, {"custom": [{"unit": "т"}]},
+    {"custom": [{"name": " Рабочий   ход", "value": 20}, {"name": "рабочий ход", "value": 30}]},
+])
+def test_invalid_specs_do_not_rename_machine(fleet, specs):
+    store, mid, _ = fleet
+    before = store.detail("fleet", mid)
+    with pytest.raises(ValueError):
+        store.save_machine("fleet", organization_id="north", record_id=mid, revision=before["revision"],
+                           name="Другая", specifications=specs)
+    assert store.detail("fleet", mid) == before
+
+
 def test_sale_review_requires_proof_and_recheck_after_transfer(fleet):
     register, mid, _ = fleet
     with pytest.raises(ValueError):

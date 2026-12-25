@@ -1713,7 +1713,7 @@ class WorkShiftJournal:
 
     def _write_reference(self, user, kind, name, *, record_id, revision, organization_id, registration_number,
                          fleet_number, equipment_category, licence_kind, licence_mark, archived=False,
-                         crew_rentals=None, fleet_card=False, working_name=None):
+                         crew_rentals=None, fleet_card=False, working_name=None, transaction=None):
         name = str(name).strip()
         if kind not in REFERENCE_LABELS or not name or len(name) > 200:
             raise ValueError("Укажите тип и название (до 200 символов)")
@@ -1736,8 +1736,9 @@ class WorkShiftJournal:
             if len(name) > 200:
                 raise ValueError("Название техники вместе с номерами должно укладываться в 200 символов")
         try:
-            with self._connection() as conn:
-                conn.execute("BEGIN IMMEDIATE")
+            with (nullcontext(transaction) if transaction is not None else self._connection()) as conn:
+                if transaction is None:
+                    conn.execute("BEGIN IMMEDIATE")
                 if kind == "equipment":
                     if fleet_card and record_id is not None:
                         old = conn.execute("""SELECT * FROM shift_references WHERE id=? AND organization_id=?
