@@ -104,6 +104,10 @@ def test_grid_series_and_save(office, pages, tmp_path):
     page.get_by_text("Не сохранено. Строка 2:", exact=False).wait_for()
     with journal._connection() as conn:
         assert not conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0]
+    cell(1, 4).fill("10,83")
+    expect(page.get_by_text("10,83 → 10:50 (ч:мин)", exact=True)).to_be_visible()
+    expect(page.locator(".sg-bottom")).to_contain_text("18:20")
+    expect(cell(1, 12)).to_have_value("117,8333")
     cell(1, 4).fill("11")
     assert cell(1, 12).input_value() == "118"
     button("Сохранить черновики: 2").click()

@@ -153,3 +153,20 @@ def test_meters_do_not_bridge_missing_reading_or_use_odometer(grid):
     assert journal.grid_previous("dispatcher", "default", [query], [])[0]["end"] == ""
     with pytest.raises(GridIssues, match="Моточасы"):
         journal.save_grid("dispatcher", "default", [dict(row, meter_start="11", meter_hours="7", meter_end="13")])
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("9,42", 565), ("10,83", 650), ("10.42", 625), ("9:42", 582), ("1,025", 62),
+])
+def test_decimal_grid_durations_round_before_saving(grid, value, expected):
+    journal, row, _ = grid
+    journal.save_grid("dispatcher", "default", [dict(row, hours=value, repair_hours="0,42", breaks="0.83")])
+    saved, = journal.grid_drafts("dispatcher", [(1, 1)])
+    assert (saved["work_minutes"], saved["repair_minutes"], saved["break_minutes"]) == (expected, 25, 50)
+
+
+@pytest.mark.parametrize("value", ["24,001", "-0,001", "24:01", "9:60", "NaN", "1,2.3"])
+def test_invalid_grid_duration_cannot_round_into_range(grid, value):
+    journal, row, _ = grid
+    with pytest.raises(GridIssues):
+        journal.save_grid("dispatcher", "default", [dict(row, hours=value, repair_hours="", breaks="")])

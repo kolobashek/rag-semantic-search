@@ -14,9 +14,23 @@ function display(date) {
 }
 
 function minutes(value) {
-  const clock = /^(\d{1,2}):([0-5]\d)$/.exec(value.trim());
-  const n = clock ? 60 * Number(clock[1]) + Number(clock[2]) : Number(value.replace(',', '.')) * 60;
-  return n >= 0 && n <= 1440 && Math.abs(n - Math.round(n)) < 1e-8 ? Math.round(n) : NaN;
+  const raw = value.trim().replace(',', '.');
+  if (!raw) return 0;
+  const clock = /^(\d{1,2}):([0-5]\d)$/.exec(raw);
+  if (clock) {
+    const n = 60 * Number(clock[1]) + Number(clock[2]);
+    return n <= 1440 ? n : NaN;
+  }
+  if (!/^(?:\d+(?:\.\d{0,12})?|\.\d{1,12})$/.test(raw)) return NaN;
+  // Scale before multiplying so half-minute values such as 1.025 round up exactly.
+  const [whole, fraction = ''] = raw.split('.');
+  const scale = 10 ** fraction.length;
+  const ticks = Number(whole) * scale + Number(fraction);
+  return ticks <= 24 * scale ? Math.round(ticks * 60 / scale) : NaN;
+}
+
+function clockText(n) {
+  return isNaN(n) ? '—' : Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
 }
 
 const meterKeys = ['meter_start','meter_hours','meter_end'];
@@ -63,7 +77,7 @@ export default {
       rows: this.initial.length ? this.initial.map(row => ({...row})) : Array.from({length: 20}, () => blank(common)),
       anchor: null, perDay: 2, undo: null, issues: {}, notice: '', closing: false, saving: false,
       selected: new Set(), lastCheck: null, bulkKey: '', bulkValue: '', bulkOpen: false,
-      readings: [], serial: 0, pending: false, timer: null, failedRead: false, activeRow: 0,
+      readings: [], serial: 0, pending: false, timer: null, failedRead: false, activeRow: 0, activeKey: '',
     };
   },
   computed: {
@@ -132,6 +146,14 @@ export default {
   mounted() { this.requestPrevious(); },
   beforeUnmount() { clearTimeout(this.timer); },
   methods: {
+    durationHint() {
+      const value = this.rows[this.activeRow]?.[this.activeKey];
+      if (['hours','repair_hours','breaks'].includes(this.activeKey) && value?.trim()) {
+        const n = minutes(value);
+        if (Number.isFinite(n)) return value + ' → ' + clockText(n) + ' (ч:мин)';
+      }
+      return 'Часы до ближайшей минуты · 9,5 = 9:30';
+    },
     requestPrevious() {
       clearTimeout(this.timer);
       this.serial++;
@@ -175,7 +197,7 @@ export default {
     },
     total(key) {
       const n = this.rows.reduce((s, row) => s + minutes(row[key]), 0);
-      return isNaN(n) ? '—' : Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
+      return clockText(n);
     },
     clearFeedback() { this.issues = {}; this.notice = ''; },
     check(i, e) {
@@ -427,7 +449,7 @@ export default {
                     :title="row.meter_locked && key.startsWith('meter_') ? 'Изменяется в бланке путевого листа' : value(i,key)"
                     :list="choices[key] ? id+'-'+key : null" autocomplete="off" spellcheck="false"
                     :inputmode="['shift_number','trip_count'].includes(key) ? 'numeric' : 'text'"
-                    :placeholder="!i && !j ? 'дд.мм.гггг' : ''" @focus="activeRow=i; $event.target.select()"
+                    :placeholder="!i && !j ? 'дд.мм.гггг' : ''" @focus="activeRow=i; activeKey=key; $event.target.select()"
                     @input="input(i,key,$event.target.value)" @change="commit(i,key)" @keydown="keydown($event,i,j)" @paste="paste($event,i,j)" />
                   <template v-if="key==='work_date'">
                     <label class="sg-date" title="Открыть календарь">
@@ -455,6 +477,7 @@ export default {
     <div class="sg-bar sg-bottom">
       <q-btn v-if="!editing" flat dense no-caps color="primary" icon="add" label="Строка"
         :disable="saving || rows.length===limit" @click="resize(rows.length+1); $nextTick(() => focus(rows.length-1,0))" />
+      <span class="sg-dim">{{durationHint()}}</span>
       <span>Работа: <b>{{total('hours')}}</b></span><span>Ремонт: <b>{{total('repair_hours')}}</b></span>
       <q-space />
       <q-btn flat no-caps label="Отмена" :disable="saving" @click="dismiss" />

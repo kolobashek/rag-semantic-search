@@ -2,6 +2,7 @@
 
 import re
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 
 from . import shift_meters
 
@@ -26,7 +27,15 @@ def duration(value):
             raise ValueError("Укажите часы числом или в формате Ч:ММ")
         hours, minutes = map(int, raw.split(":"))
         return (hours * 60 + minutes) / 60
-    return raw or "0"
+    if not raw:
+        return 0
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{0,12})?|\.[0-9]{1,12}", raw):
+        raise ValueError("Укажите часы от 0 до 24, например 9,5 или 9:30")
+    hours = Decimal(raw)
+    if hours > 24:
+        raise ValueError("Часы должны быть от 0 до 24")
+    # Round once per cell, before checking the shift total. Keep the journal minute-based.
+    return int((hours * 60).to_integral_value(rounding=ROUND_HALF_UP)) / 60
 
 
 def normalize(row, org, old, references):
