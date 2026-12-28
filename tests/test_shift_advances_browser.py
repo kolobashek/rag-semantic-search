@@ -26,11 +26,16 @@ def test_1c_ui_preview_and_commit(office, pages):
     sign_in(page, url, ADMIN, password)
     page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
     desk = page.locator(".rag-payroll-view")
-    child = page.get_by_role("dialog").last
+    # Select the period before the organization. Otherwise a delayed response
+    # for the current month can disable the import button during the click.
+    desk.get_by_label("Расчётный месяц", exact=True).fill("2024-10")
     desk.get_by_label("Организация журнала", exact=True).click()
     page.get_by_role("option", name=ORG, exact=True).click()
-    desk.get_by_label("Расчётный месяц", exact=True).fill("2024-10")
-    desk.get_by_role("button", name="Выплаты из 1С").click()
+    import_payments = desk.get_by_role("button", name="Выплаты из 1С")
+    expect(import_payments).to_be_enabled(timeout=15000)
+    import_payments.click()
+    child = page.get_by_role("dialog").filter(has_text="Выплаты из 1С · 2024-10")
+    expect(child).to_be_visible()
     child.locator("input[type=file]").set_input_files(
         {"name": "1c.xlsx", "buffer": export(), "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})
     expect(child.get_by_text("Выбрано: 2 · вычесть 1100.00 ₽")).to_be_visible()

@@ -28,6 +28,10 @@ RUN apt-get update \
         unar \
     && rm -rf /var/lib/apt/lists/*
 
+ENV VIRTUAL_ENV=/opt/venv
+RUN python -m venv "$VIRTUAL_ENV"
+ENV PATH="/opt/venv/bin:${PATH}"
+
 COPY pyproject.toml README.md ./
 COPY src ./src
 COPY assets ./assets

@@ -40,8 +40,8 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . --no-deps
           python -m pip install -r requirements-ci.lock
+          python -m pip check
 
       - name: Install document converters, speech codecs and OCR languages
         if: matrix.suite == 'documents'
@@ -94,3 +94,6 @@ jobs:
 
       - name: Build image
         run: docker build --pull -t rag-catalog-smoke .
+
+      - name: Verify installed application dependencies
+        run: docker run --rm --network none rag-catalog-smoke python -m pip check

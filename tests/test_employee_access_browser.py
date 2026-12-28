@@ -167,22 +167,29 @@ def test_screen_back_forward_keeps_url_and_active_screen_together(office, pages)
     tabs = admin.locator(".rag-hdr-nav")
     shifts = tabs.locator("[data-rag-usage='navigation.shifts']")
     search = tabs.locator("[data-rag-usage='navigation.search']")
+
+    def wait_for_screen(name):
+        admin.wait_for_url(f"{url}/{name}")
+        tabs.locator(f".active[data-rag-usage='navigation.{name}']").wait_for(timeout=10000)
+        admin.locator(f'[data-rag-screen="{name}"]:visible').wait_for(timeout=10000)
+        # Navigation uses the screen skeleton, not the generic busy overlay.
+        admin.locator('#rag-nav-loading[data-screen]').wait_for(state="detached", timeout=10000)
+
+    wait_for_screen("shifts")
     search.click()
-    admin.wait_for_url(url + "/search")
-    tabs.locator(".active[data-rag-usage='navigation.search']").wait_for()
+    wait_for_screen("search")
     admin.evaluate("window.historyTestMarker = true")
     depth = admin.evaluate("history.length")
     search.click()
-    admin.wait_for_function("!document.querySelector('#rag-global-busy.show')")
+    wait_for_screen("search")
+    assert admin.evaluate("history.length") == depth
     shifts.click()
-    admin.wait_for_url(url + "/shifts")
+    wait_for_screen("shifts")
     assert admin.evaluate("history.length") == depth + 1
     admin.go_back()
-    admin.wait_for_url(url + "/search")
-    tabs.locator(".active[data-rag-usage='navigation.search']").wait_for(timeout=10000)
+    wait_for_screen("search")
     admin.go_forward()
-    admin.wait_for_url(url + "/shifts")
-    tabs.locator(".active[data-rag-usage='navigation.shifts']").wait_for(timeout=10000)
+    wait_for_screen("shifts")
     assert admin.evaluate("window.historyTestMarker") is True
 
 

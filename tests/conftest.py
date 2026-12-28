@@ -22,7 +22,9 @@ def pytest_configure(config):
     """NiceGUI's test reset deletes its storage files. Never point it at the host store."""
     root = tempfile.TemporaryDirectory(prefix="rag-pytest-nicegui-")
     config.add_cleanup(root.cleanup)
-    path = Path(root.name) / "storage"
+    # Windows runners may expose TEMP under an 8.3 alias. NiceGUI resolves
+    # that path before comparing the store used by independent test clients.
+    path = Path(root.name).resolve() / "storage"
     patch = pytest.MonkeyPatch()
     config.add_cleanup(patch.undo)
     patch.setenv("NICEGUI_STORAGE_PATH", str(path))
