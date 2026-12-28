@@ -973,8 +973,6 @@ class WorkShiftJournal:
                         raise ValueError(message)
                 values["repair_minutes"] = (_minutes(data["repair_hours"]) if "repair_hours" in data
                                             else old.get("repair_minutes", 0))
-                if values["repair_minutes"] and values["entry_type"] != "vehicle":
-                    raise ValueError("Ремонт можно указать только в смене с техникой")
                 if values["work_minutes"] + values["repair_minutes"] + values["break_minutes"] > 1440:
                     raise ValueError("Работа, ремонт и перерывы вместе не могут превышать 24 часа")
                 scope = data.get("organization_id", "")

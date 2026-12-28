@@ -73,6 +73,25 @@ def test_payroll_names_are_scoped_versioned_and_do_not_rename_login(payroll):
     assert service.employees(*args)["driver"] == initial["original"]
 
 
+def test_base_repair_with_transfer_without_vehicle_or_freight(payroll):
+    j, service, tokens = payroll
+    dispatch, boss = tokens["dispatch"], tokens["cloud"]
+    payload = dict(data(), entry_type="attendance", equipment="", employee="driver", hours=0,
+                   repair_hours=8, extra_minutes={"transfer": 120}, cargo=[dict(number="  ", kg=None)])
+    for partial in (dict(kg=500), dict(number="123"), dict(unloaded_kg=1)):
+        with pytest.raises(ValueError):
+            j.save(dispatch, dict(payload, cargo=[partial]))
+    row = j.save(dispatch, payload)
+    assert row["trip_count"] == 0 and json.loads(row["cargo_lines"]) == []
+    j.transition(dispatch, row["id"], 1, "approved")
+    for code, price in (("repair", 250), ("transfer", 640)):
+        service.save_time_rate(boss, "default", code=code, target="pay", unit="hour", price=price,
+                               since="2026-10-01", workplace="Site")
+    sheet = service.sheet(boss, "default", "2026-10")
+    assert sheet["people"]["driver"]["estimate"] == (8 * 250 + 2 * 640) * 100
+    assert {r["component"]: r["minutes"] for r in sheet["hourly"]} == {"repair": 480, "transfer": 120}
+
+
 def test_cash_recalculation_with_bank_and_refund(payroll):
     _, service, t = payroll
     period = t["cloud"], "default", "2024-10"
@@ -463,7 +482,7 @@ def test_repair_hours_dated_rates_manual_override_and_privacy(payroll):
     person = j.month_sheet(t, "2026-10")["driver"]
     assert person["days"][7] == 180
     assert person["other"]["repair"]["days"][7] == 480
-    for bad in (dict(repair_hours=-1), dict(repair_hours=21, breaks=1), dict(entry_type="attendance", equipment="")):
+    for bad in (dict(repair_hours=-1), dict(repair_hours=21, breaks=1), dict(entry_type="attendance", equipment="", trip_count=1)):
         with pytest.raises(ValueError):
             j.save(t, {**values, **bad}, shift_id=r["id"], revision=1)
 

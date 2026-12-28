@@ -171,6 +171,11 @@ def trips_in_lines(lines):
     return sum(int(Decimal(line["quantity"])) for line in lines if line["unit"] == "trip")
 
 
+def empty_note(note):
+    return (isinstance(note, dict) and not str(note.get("number") or "").strip()
+            and note.get("kg") in (None, "") and note.get("unloaded_kg") in (None, ""))
+
+
 def cargo_notes(notes):
     """Keep weights in integer kg and prices outside operational shift data."""
     if not isinstance(notes, list) or len(notes) > 100:
@@ -178,6 +183,8 @@ def cargo_notes(notes):
     seen = set()
     result = []
     for note in notes:
+        if empty_note(note):
+            continue
         if not isinstance(note, dict) or not isinstance(note.get("number"), str):
             raise ValueError("Укажите номер ТН")
         key = note["number"].strip()

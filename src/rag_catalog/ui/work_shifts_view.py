@@ -14,7 +14,7 @@ from nicegui import run, ui
 
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
-from rag_catalog.core.shift_operations import CATEGORIES, printable_shift
+from rag_catalog.core.shift_operations import CATEGORIES, empty_note, printable_shift
 from rag_catalog.core.shift_trash import RETENTION_DAYS
 from rag_catalog.core.shift_workplaces import label as workplace_label
 from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_issue
@@ -102,9 +102,20 @@ def _cargo_editor(notes, trips):
             "col-span-full w-full") as panel:
         container = ui.column().classes("w-full gap-2")
 
+        manual = trips.value if not notes else None
+
+        def read():
+            rows = (dict(number=num.value, kg=kg.value, unloaded_kg=unloaded.value)
+                    for num, kg, unloaded in fields)
+            return [row for row in rows if not empty_note(row)]
+
         def sync_count():
-            trips.set_enabled(not fields)
-            trips.value = len(fields) or None
+            nonlocal manual
+            count = len(read())
+            if trips.enabled:
+                manual = trips.value
+            trips.set_enabled(not count)
+            trips.value = count or manual
 
         def add(note=None):
             note = note or {}
@@ -114,6 +125,8 @@ def _cargo_editor(notes, trips):
                 unloaded = ui.number("Выгрузка, кг", value=note.get("unloaded_kg"), min=1, step=1).classes("w-32")
                 entry = (num, kg, unloaded)
                 fields.append(entry)
+                for field in entry:
+                    field.on_value_change(sync_count)
 
                 def remove():
                     fields.remove(entry)
@@ -127,8 +140,6 @@ def _cargo_editor(notes, trips):
             add(item)
         ui.button("Добавить ТН", icon="add", on_click=lambda: add()).props("flat no-caps")
 
-    def read():
-        return [dict(number=num.value, kg=kg.value, unloaded_kg=unloaded.value) for num, kg, unloaded in fields]
     return panel, read
 
 
@@ -780,7 +791,7 @@ def render_work_shifts(state: PageState) -> None:
                 duration("work", "Работа без ремонта и дежурства", row.get("work_minutes", 0))
                 inputs["breaks"] = ui.number("Перерывы, ч", value=row.get("break_minutes", 0) / 60,
                                              min=0, max=24, step=0.25)
-                repair_row = duration("repair", "Ремонт", row.get("repair_minutes", 0))
+                duration("repair", "Ремонт", row.get("repair_minutes", 0))
                 inputs["trip_count"] = ui.number("Рейсы", value=row.get("trip_count") or None,
                                                  min=0, max=9999999, step=1)
                 site_panel, read_sites, refresh_sites = _site_editor(row, org, references, inputs["workplace"], clock["work"])
@@ -866,6 +877,10 @@ def render_work_shifts(state: PageState) -> None:
                         raise ValueError("Выберите технику для заказчика или снимите флажок замены")
                     if org.value in managed_orgs:
                         values["cargo"] = read_cargo()
+                        if values["cargo"] and values["entry_type"] != "vehicle":
+                            raise ValueError("Введены ТН. Вернитесь в смену с техникой и проверьте накладные.")
+                        if values["cargo"]:
+                            values["trip_count"] = len(values["cargo"])
                         values["workplace_parts"] = read_sites() if values["entry_type"] == "vehicle" else []
                     times = read_time()
                     values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
@@ -936,15 +951,12 @@ def render_work_shifts(state: PageState) -> None:
                 vehicle_fields.set_visibility(vehicle)
                 category.set_label("Категория для заказчика" if vehicle else "Категория назначенного сотрудника")
                 inputs["assigned_employee"].set_label("Отражён для заказчика" if vehicle else "Назначенный сотрудник")
-                repair_row.set_visibility(vehicle)
                 inputs["trip_count"].set_visibility(vehicle)
                 cargo_panel.set_visibility(vehicle and org.value in managed_orgs)
                 site_panel.set_visibility(vehicle and manager)
                 refresh_sites()
                 if not vehicle:
                     other_machine.set_value(False)
-                    for field in clock["repair"]:
-                        field.value = 0
                     inputs["trip_count"].value = None
                 split_hours()
                 for key in ("equipment","waybill_number"):
