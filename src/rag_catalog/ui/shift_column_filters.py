@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from nicegui import ui
+from nicegui.element import Element
 
 from rag_catalog.core.work_shifts import REVIEW_LABELS, STATUS_LABELS, _minutes
 
@@ -129,8 +130,25 @@ def active_filters(values, choices, labels):
     return active
 
 
-def _choice_list(key, label, options, current, select):
+def _count_text(data, key, value):
+    if data is None:
+        return "…"
+    if key not in data:
+        return "—"
+    return str(data[key].get(value, 0))
+
+
+def _choice_list(key, label, options, current, select, *, counts=None, owner=None):
     buttons = {}
+    badges = {}
+
+    def update_counts(data):
+        for value, badge in badges.items():
+            badge.set_text(_count_text(data, key, value))
+
+    if counts:
+        counts.watch(owner, update_counts)
+
     limit = 60
 
     def more():
@@ -151,6 +169,11 @@ def _choice_list(key, label, options, current, select):
                     item = ui.button(options[value], on_click=lambda v=value: select(v), color=None).props(
                         'flat no-caps role=option align=left').classes("w-full text-left")
                     item.props["aria-selected"] = "true" if current == value else "false"
+                    if counts:
+                        item.classes("rag-counted-option")
+                        with item:
+                            badges[value] = ui.label(_count_text(counts.data, key, value)).classes(
+                                "rag-filter-count").props("aria-hidden=true")
                     buttons[value] = item
                 buttons[value].style(f"order:{index}")
         empty.set_text("" if matches else ("Сотрудник не найден" if key == "employee_name" else "Нет подходящих значений"))
@@ -235,14 +258,27 @@ def clear_column(key, values):
     return {field: _DEFAULTS[field]}
 
 
-def journal_filter_dialog(values, choices, labels, change, reset, *, admin):
+class _CountedOption(Element, component="static/shift_filter_option.js"):
+    """Update only the slot. Replacing select.options would clear an in-progress search."""
+
+
+def journal_filter_dialog(values, choices, labels, change, reset, *, admin, counts):
     """Edit frequent conditions together. Leave specialised numeric filters intact."""
     controls = {}
+    counted = {}
 
-    async def apply():
+    def show_counts(data):
+        for key, option in counted.items():
+            option.props["counts"] = [_count_text(data, key, value) for value in choices[key]]
+
+    def changes():
         patch = {key: control.value if control.value is not None else _DEFAULTS[key]
                  for key, control in controls.items()}
         patch["waybill_query"] = "" if patch["has_waybill"] is False else (number.value or "").strip()
+        return patch
+
+    async def apply():
+        patch = changes()
         dialog.close()
         await change(patch)
 
@@ -265,6 +301,9 @@ def journal_filter_dialog(values, choices, labels, change, reset, *, admin):
                 controls[field] = ui.select(options, label=labels[key], value=initial, clearable=True,
                                             with_input=key in _EMPTY or key == "employee_name").props(
                     "dense outlined").classes("min-w-0 w-full")
+                if key != "conflict":
+                    with controls[field].add_slot("option"):
+                        counted[key] = _CountedOption().props(":scope=props")
             if admin:
                 controls["review"] = ui.select(REVIEW_LABELS, label="Замечания",
                     value=values["review"] or None, clearable=True).props("dense outlined").classes("min-w-0 w-full")
@@ -276,10 +315,14 @@ def journal_filter_dialog(values, choices, labels, change, reset, *, admin):
         with ui.row().classes("items-center justify-between w-full gap-2"):
             ui.button("Снять все условия", icon="filter_alt_off", on_click=clear).props("flat no-caps")
             ui.button("Применить фильтры", icon="filter_alt", on_click=apply).props("no-caps")
+    preview = counts.preview(dialog, show_counts)
+    for control in (*controls.values(), number):
+        control.on_value_change(lambda: preview({**values, **changes()}))
+    dialog.on("hide", dialog.delete)
     dialog.open()
 
 
-def column_menu(key, title, values, choices, dates, change, *, admin, target=None):
+def column_menu(key, title, values, choices, dates, change, *, admin, counts, target=None):
     """Keep edits local until a choice or Apply. Escape and outside clicks discard them."""
     field = _FIELDS.get(key, key)
 
@@ -312,14 +355,15 @@ def column_menu(key, title, values, choices, dates, change, *, admin, target=Non
             read = None
             if key == "status_label":
                 _choice_list(key, title, {"": "Все статусы", **choices[key]}, values["status"],
-                             lambda v: commit({"status": v}))
+                             lambda v: commit({"status": v}), counts=counts, owner=menu)
                 if admin:
                     ui.separator()
                     ui.label("Замечания").classes("font-semibold")
                     _choice_list("review", "Замечания", {"": "Любые", **REVIEW_LABELS}, values["review"],
                                  lambda v: commit({"review": v}))
             elif key in choices:
-                _choice_list(key, title, choices[key], values[field], lambda v: commit({field: v}))
+                _choice_list(key, title, choices[key], values[field], lambda v: commit({field: v}),
+                             counts=counts if key != "conflict" else None, owner=menu)
             elif key == "work_date":
                 with ui.row().classes("w-full gap-2 flex-nowrap"):
                     first, last = [ui.input(name, value=value).props("type=date outlined stack-label dense").classes(

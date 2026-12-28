@@ -121,21 +121,51 @@ def _journal_text(left, right):
     return (a > b) - (a < b)
 
 
+def _journal_matching(conditions, params, filters, exclude=None):
+    """Drop only the selector being opened, never the date range or access conditions."""
+    active = {k: v for k, v in filters.items() if k != exclude and v is not None}
+    where = " AND ".join([*conditions, *(f"{field}=?" for field in active)])
+    return where, [*params, *active.values()]
+
+
+def _journal_counts(conn, conditions, params, filters, source, sites):
+    counts = {field: {} for field in filters}
+    # Reuse the same restricted rows for all selectors, skipping each condition
+    # only in its own GROUP BY. The list of field names is internal.
+    fields = list(filters)
+    if filters["workplace"] is None:
+        # A site option tests that site's hours. Other selectors must count
+        # whole shifts, not one row for each of their sites.
+        fields.remove("workplace")
+        where, values = _journal_matching(conditions, params, filters, "workplace")
+        counts["workplace"] = dict(conn.execute(
+            f"SELECT workplace, count(*) FROM {sites} WHERE {where} GROUP BY workplace", values))
+    queries = []
+    bindings = list(params)
+    for field in fields:
+        where, values = _journal_matching(["1"], [], filters, field)
+        queries.append(f"SELECT '{field}', {field}, count(*) FROM eligible WHERE {where} GROUP BY {field}")
+        bindings.extend(values)
+    materialize = "MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+    sql = f"WITH eligible AS {materialize} (SELECT {', '.join(fields)} FROM {source} WHERE {' AND '.join(conditions)}) "
+    for field, option, n in conn.execute(sql + " UNION ALL ".join(queries), bindings):
+        counts[field][option] = n
+    counts["employee_name"] = counts.pop("employee", {})
+    statuses = counts["status_label"] = counts.pop("status")
+    statuses[""] = sum(statuses.values())
+    return counts
+
+
 def _journal_selection(conn, conditions, params, filters, breakdown, source, sites):
     """Each selector offers all matching values before pagination, ignoring only itself."""
-    def matching(exclude=None):
-        active = {k: v for k, v in filters.items() if k != exclude and v is not None}
-        where = " AND ".join([*conditions, *(f"{field}=?" for field in active)])
-        return where, [*params, *active.values()]
-
     options = {}
     if breakdown:
         for field in ("workplace", "organization", "partner"):
-            where, values = matching(field)
+            where, values = _journal_matching(conditions, params, filters, field)
             options[field + "s"] = [row[0] for row in conn.execute(
                 f"SELECT DISTINCT {field} FROM {sites if field == 'workplace' else source} WHERE {where} ORDER BY {field} COLLATE journal_text, {field}",
                 values)]
-        where, values = matching("equipment")
+        where, values = _journal_matching(conditions, params, filters, "equipment")
         equipment = {}
         for name, plate in conn.execute(f"""
                 SELECT DISTINCT equipment, registration_number FROM {source} WHERE {where}
@@ -144,7 +174,7 @@ def _journal_selection(conn, conditions, params, filters, breakdown, source, sit
             if plate and plate.casefold() not in label.casefold():
                 equipment[name] = f"{label} · гос. {plate}"
         options["equipment_options"] = equipment
-    where, values = matching()
+    where, values = _journal_matching(conditions, params, filters)
     return where, values, options
 
 
@@ -1783,12 +1813,21 @@ class WorkShiftJournal:
             raise ValueError("Такое название уже есть, в том числе в архиве") from None
         return name
 
-    def list(self, token: str, *, date_from: str, date_to: str, employee: str = "", status: str = "",
-             review: str = "", has_waybill: bool | None = None,
-             workplace: str | None = None, organization: str | None = None, equipment: str | None = None,
-             partner: str | None = None, waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
-             shift_number: int | None = None, has_conflict: bool | None = None, ranges: dict | None = None,
-             sort_by: tuple[str, ...] = (), breakdown: bool = False, offset: int = 0, limit: int = 50) -> dict:
+    def list(self, token: str, *, date_from: str, date_to: str, sort_by: tuple[str, ...] = (),
+             breakdown: bool = False, offset: int = 0, limit: int = 50, **filters) -> dict:
+        return self._read_journal(token, date_from=date_from, date_to=date_to, sort_by=sort_by, breakdown=breakdown,
+                                  offset=offset, limit=limit, counts_only=False, **filters)
+
+    def filter_counts(self, token: str, *, date_from: str, date_to: str, sort_by: tuple[str, ...] = (), **filters) -> dict:
+        """Unpaginated row counts for the seven journal selectors, loaded separately from the page."""
+        return self._read_journal(token, date_from=date_from, date_to=date_to, sort_by=sort_by, counts_only=True, **filters)
+
+    def _read_journal(self, token: str, *, date_from: str, date_to: str, sort_by: tuple[str, ...], counts_only: bool,
+                      breakdown: bool = False, offset: int = 0, limit: int = 50, employee: str = "", status: str = "",
+                      review: str = "", has_waybill: bool | None = None, workplace: str | None = None,
+                      organization: str | None = None, equipment: str | None = None, partner: str | None = None,
+                      waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
+                      shift_number: int | None = None, has_conflict: bool | None = None, ranges: dict | None = None) -> dict:
         user = self._user(token)
         _day(date_from)
         _day(date_to)
@@ -1816,25 +1855,28 @@ class WorkShiftJournal:
         conditions.append(scope)
         params.extend(scope_params)
         if not can_manage_shifts(user):
-            employee = user["username"]
-        if employee:
+            conditions.append("employee=?")
+            params.append(user["username"])
+        elif counts_only:
+            filters["employee"] = employee or None
+        elif employee:
             conditions.append("employee=?")
             params.append(employee)
-        if status:
-            conditions.append("status=?")
-            params.append(status)
+        if counts_only:
+            filters.update(status=status or None, shift_number=shift_number)
+        else:
+            if status:
+                conditions.append("status=?")
+                params.append(status)
+            if shift_number is not None:
+                conditions.append("shift_number=?")
+                params.append(shift_number)
         if has_waybill is not None:
             conditions.append("entry_type='vehicle'")
             conditions.append("waybill_number<>''" if has_waybill else "waybill_number=''")
+        bounds = list(_journal_ranges(ranges))
         if work_hours:
-            conditions.append(f"work_minutes{_WORK_HOURS_SQL[work_hours]}?")
-            params.append(norm_minutes)
-        if shift_number is not None:
-            conditions.append("shift_number=?")
-            params.append(shift_number)
-        for condition, bounds in _journal_ranges(ranges):
-            conditions.append(condition)
-            params.extend(bounds)
+            bounds.append((f"work_minutes{_WORK_HOURS_SQL[work_hours]}?", (norm_minutes,)))
         with self._connection() as conn:
             conn.execute("BEGIN")
             conn.create_collation("journal_text", _journal_text)
@@ -1854,12 +1896,25 @@ class WorkShiftJournal:
                 conn.create_function("journal_casefold", 1, str.casefold, deterministic=True)
                 conditions.append("instr(journal_casefold(waybill_number), ?) > 0")
                 params.append(waybill_query.casefold())
-            sites = shift_workplaces.by_site(conn) if breakdown or workplace is not None else "shifts"
+            need_sites = breakdown or counts_only or workplace is not None
+            sites = shift_workplaces.by_site(conn) if need_sites else "shifts"
             source = sites if workplace is not None else "shifts"
             warnings = None
             if has_conflict is not None:
-                warnings = _journal_conflicts(conn, " AND ".join(conditions), params, scope, scope_params, source)
+                # A split part can pass a range that the whole shift fails. Keep
+                # those candidates, but still narrow the conflict check for unsplit rows.
+                candidates = " AND ".join(conditions)
+                if bounds:
+                    limits = " AND ".join(condition for condition, _ in bounds)
+                    candidates += f" AND (workplace_parts<>'[]' OR ({limits}))" if need_sites else f" AND {limits}"
+                values = [*params, *(v for _, pair in bounds for v in pair)]
+                warnings = _journal_conflicts(conn, candidates, values, scope, scope_params)
                 conditions.append("journal_conflict(id) <> ''" if has_conflict else "journal_conflict(id) = ''")
+            for condition, values in bounds:
+                conditions.append(condition)
+                params.extend(values)
+            if counts_only:
+                return _journal_counts(conn, conditions, params, filters, source, sites)
             where, params, options = _journal_selection(conn, conditions, params, filters, breakdown, source, sites)
             if sort_conflicts and warnings is None:
                 warnings = _journal_conflicts(conn, where, params, scope, scope_params, source)

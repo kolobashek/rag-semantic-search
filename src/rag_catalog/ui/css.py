@@ -3248,6 +3248,25 @@ def _install_css(initial_theme: str = "light") -> None:
           box-shadow: 0 3px 12px rgba(0,0,0,.2); opacity: .95;
         }
         .rag-sort-ghost * { pointer-events: none !important; }
+        .rag-filter-count {
+          display: inline-flex; align-items: center; justify-content: center;
+          flex: none; min-width: 26px; padding: 2px 6px; border-radius: 6px;
+          color: var(--rag-text); background: color-mix(in srgb, var(--rag-muted) 14%, var(--rag-surface-strong));
+          font-size: 12px; line-height: 1.35; font-weight: 500; font-variant-numeric: tabular-nums;
+        }
+        .rag-counted-option .q-btn__content { flex-wrap: nowrap; gap: 6px; width: 100%; }
+        .rag-counted-option .q-btn__content > .block {
+          flex: 1; min-width: 0; white-space: normal; text-align: left; overflow-wrap: anywhere;
+        }
+        .rag-counted-option .q-item__section--main { overflow-wrap: anywhere; }
+        .rag-counted-option[aria-selected="true"] .rag-filter-count {
+          color: var(--rag-action); background: var(--rag-surface-strong);
+        }
+        @media (max-width: 480px) {
+          .q-menu.rag-column-filter:has(.rag-counted-option) {
+            left: 10px !important; width: calc(100vw - 20px); max-width: calc(100vw - 20px) !important;
+          }
+        }
         .q-menu.rag-column-filter {
           width: min(348px, calc(100vw - 20px)); max-height: 85dvh;
           background: var(--rag-surface-strong); color: var(--rag-text);

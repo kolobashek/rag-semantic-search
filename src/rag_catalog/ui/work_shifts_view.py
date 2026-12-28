@@ -30,6 +30,7 @@ from .shift_column_filters import (
 )
 from .shift_comments import comment_button, show_comments
 from .shift_crew_view import show_crew_rental, show_rental_mismatch
+from .shift_filter_counts import FilterCounts
 from .shift_grid_view import GRID_CSS, grid_recovery, show_shift_grid
 from .shift_mobile import install_mobile_journal
 from .shift_payroll_view import open_payroll
@@ -404,11 +405,26 @@ def render_work_shifts(state: PageState) -> None:
             column_values.update(patch)
         await refresh(True)
 
+    async def load_counts(requested):
+        # Automatic reads are not user actions and must not write usage events for each edit.
+        return await run.io_bound(journal.filter_counts, state.auth_token, **requested)
+
+    async def after_paint():
+        # The table update goes out first. Let the browser paint the rows before starting the read.
+        await table.client.run_javascript("""
+            new Promise(resolve => {
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+                setTimeout(() => resolve(false), 1000);
+            })
+        """, timeout=5)
+
+    counts = FilterCounts(load_counts, lambda: not table.is_deleted and username == _username(state))
+
     def open_filter(key, target=None):
         if initializing or key not in column_labels or (key == "employee_name" and not admin):
             return
         column_menu(key, column_labels[key], column_values, choices, (date_from, date_to),
-                    change_filter, admin=admin, target=target)
+                    change_filter, admin=admin, target=target, counts=counts)
 
     async def choose_period(unit, previous):
         nonlocal period, previous_period, date_from, date_to
@@ -524,6 +540,7 @@ def render_work_shifts(state: PageState) -> None:
         if journal is None or busy or initializing:
             return
         busy = True
+        counts.invalidate()
         size_select.disable()
         quick.disable()
         report_button.disable()
@@ -604,6 +621,8 @@ def render_work_shifts(state: PageState) -> None:
             date_state()
             progress.set_visibility(False)
             update_actions()
+        if displayed is not None:
+            counts.request(displayed, after_paint=after_paint)
 
     def selected():
         rows = selection()
@@ -1567,7 +1586,8 @@ def render_work_shifts(state: PageState) -> None:
 
     def quick_filters():
         if not initializing and not busy and choices:
-            journal_filter_dialog(column_values, choices, column_labels, change_filter, reset_filters, admin=admin)
+            journal_filter_dialog(displayed, choices, column_labels, change_filter, reset_filters, admin=admin,
+                                  counts=counts)
 
     with ui.column().classes("rag-shift-view w-full min-w-0 gap-3") as shift_view:
         with ui.row().classes("rag-shift-title w-full items-center gap-2"):
