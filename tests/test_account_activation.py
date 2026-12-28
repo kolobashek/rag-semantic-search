@@ -71,7 +71,9 @@ def test_invalid_password_does_not_consume_token(db, password):
     assert db.activate_account(token=result["token"], new_password="valid-password")["ok"]
 
 
-@pytest.mark.parametrize("token", [None, "", "invalid", "x" * 44, "я" * 43, [], secrets.token_urlsafe(32)])
+@pytest.mark.parametrize("token", [
+    None, "", "invalid", "x" * 44, "я" * 43, [], pytest.param(secrets.token_urlsafe(32), id="unknown-token"),
+])
 def test_invalid_token_denied(db, token):
     invite(db)
     assert db.activate_account(token=token, new_password="valid-password")["reason"] == "invalid_activation"

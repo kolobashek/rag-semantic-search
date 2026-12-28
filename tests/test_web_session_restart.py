@@ -138,8 +138,11 @@ def test_cookie_restores_login_after_simulation_and_restart(tmp_path):
                 logout.wait_for()
                 assert_renewed(response)
                 assert not page.get_by_label("Пароль", exact=True).count()
-                # The logout button arrives in HTML before the new NiceGUI socket is ready.
-                page.wait_for_function("window.did_handshake && typeof window.ragSessionActivity === 'function'")
+                # The handshake can finish before NiceGUI delivers ragSessionActivity('active').
+                # Keyboard setup runs on the same socket after that initial render command.
+                page.wait_for_function(
+                    "window.did_handshake && window._ragKbInit && typeof window.ragSessionActivity === 'function'"
+                )
                 page.get_by_role("button", name="Применить фильтры", exact=True).wait_for(timeout=8000)
                 activity = []
                 page.on("request", lambda req: activity.append(req.method) if req.url == refresh else None)

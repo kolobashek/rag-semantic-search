@@ -46,11 +46,14 @@ def test_org_shift_editor_uses_local_references_and_employee(office, pages):
 
 
 def test_changing_shift_company_rechecks_mixed_role_and_reference_options(office, pages):
+    from playwright.sync_api import expect
+
     _, url, auth, password = office
     page, _ = pages
     root = next(u["username"] for u in auth.list_users() if u["is_platform_admin"])
     assert auth.create_employee_organization(admin_username=root, organization_id="south", name="Южный филиал")["ok"]
-    assert auth.admin_create_user(username="two-offices", password=password, roles=["dispatcher"],
+    assert auth.admin_create_user(username="two-offices", display_name="Сотрудник двух филиалов",
+                                  password=password, roles=["dispatcher"],
                                   organization_id="north", must_change_password=False)
     assert auth.set_employee_org_roles(admin_username=root, username="two-offices", organization_id="south",
                                        roles=["driver"])["ok"]
@@ -73,7 +76,11 @@ def test_changing_shift_company_rechecks_mixed_role_and_reference_options(office
     ]:
         org.click()
         page.get_by_role("option", name=name).click()
-        dialog.get_by_role("button", name=save_label, exact=True).wait_for()
+        if manages:
+            expect(dialog.get_by_role("button", name="Сохранить черновик", exact=True)).to_be_visible()
+            dialog.get_by_label("Фактически отработал", exact=True).click()
+            page.get_by_role("option", name="Сотрудник двух филиалов", exact=True).click()
+        expect(dialog.get_by_role("button", name=save_label, exact=True)).to_be_visible()
         assert ("q-field--disabled" not in employee.get_attribute("class")) == manages
         equipment.click()
         page.get_by_role("option", name=reference, exact=True).wait_for()

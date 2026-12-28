@@ -1769,7 +1769,13 @@ def test_cloud_drive_download_requires_session(monkeypatch, tmp_path) -> None:
     assert preview.filename == "hello.txt"
 
 
-def test_cloud_drive_upload_api(monkeypatch, tmp_path) -> None:
+@pytest.fixture
+def upload_buffer():
+    with SpooledTemporaryFile() as stream:
+        yield stream
+
+
+def test_cloud_drive_upload_api(monkeypatch, tmp_path, upload_buffer) -> None:
     cfg = {
         "cloud_drive_db_path": str(tmp_path / "cloud_drive.db"),
         "cloud_drive_storage": "local",
@@ -1786,10 +1792,9 @@ def test_cloud_drive_upload_api(monkeypatch, tmp_path) -> None:
     )
     monkeypatch.setattr(cloud_api, "load_config", lambda: dict(cfg))
 
-    buffer = SpooledTemporaryFile()
-    buffer.write(b"hello")
-    buffer.seek(0)
-    upload = UploadFile(file=buffer, filename="hello.txt", headers={"content-type": "text/plain"})
+    upload_buffer.write(b"hello")
+    upload_buffer.seek(0)
+    upload = UploadFile(file=upload_buffer, filename="hello.txt", headers={"content-type": "text/plain"})
 
     import asyncio
 
@@ -1805,7 +1810,7 @@ def test_cloud_drive_upload_api(monkeypatch, tmp_path) -> None:
     assert service.registry.get_file_by_path("Folder A/hello.txt") is not None
 
 
-def test_cloud_drive_upload_api_decodes_dotnet_unicode_filename(monkeypatch, tmp_path) -> None:
+def test_cloud_drive_upload_api_decodes_dotnet_unicode_filename(monkeypatch, tmp_path, upload_buffer) -> None:
     cfg = {
         "cloud_drive_db_path": str(tmp_path / "cloud_drive.db"),
         "cloud_drive_storage": "local",
@@ -1827,10 +1832,9 @@ def test_cloud_drive_upload_api_decodes_dotnet_unicode_filename(monkeypatch, tmp
         lambda *_args, **_kwargs: {"username": "user", "role": "user", "status": "active"},
     )
     encoded_name = "=?utf-8?B?0J3QvtCy0YvQuSDRgtC10LrRgdGC0L7QstGL0Lkg0LTQvtC60YPQvNC10L3Rgi50eHQ=?="
-    buffer = SpooledTemporaryFile()
-    buffer.write("данные".encode())
-    buffer.seek(0)
-    upload = UploadFile(file=buffer, filename=encoded_name, headers={"content-type": "text/plain"})
+    upload_buffer.write("данные".encode())
+    upload_buffer.seek(0)
+    upload = UploadFile(file=upload_buffer, filename=encoded_name, headers={"content-type": "text/plain"})
 
     import asyncio
 
@@ -1842,7 +1846,7 @@ def test_cloud_drive_upload_api_decodes_dotnet_unicode_filename(monkeypatch, tmp
     assert service.registry.get_file_by_path(f"kris/{encoded_name}") is None
 
 
-def test_cloud_drive_upload_api_rejects_file_over_configured_limit(monkeypatch, tmp_path) -> None:
+def test_cloud_drive_upload_api_rejects_file_over_configured_limit(monkeypatch, tmp_path, upload_buffer) -> None:
     cfg = {
         "cloud_drive_db_path": str(tmp_path / "cloud_drive.db"),
         "cloud_drive_storage": "local",
@@ -1857,10 +1861,9 @@ def test_cloud_drive_upload_api_rejects_file_over_configured_limit(monkeypatch, 
         "_require_cloud_drive_api_user",
         lambda *_args, **_kwargs: {"username": "admin", "role": "admin", "status": "active"},
     )
-    buffer = SpooledTemporaryFile()
-    buffer.write(b"x" * (1024 * 1024 + 1))
-    buffer.seek(0)
-    upload = UploadFile(file=buffer, filename="large.bin")
+    upload_buffer.write(b"x" * (1024 * 1024 + 1))
+    upload_buffer.seek(0)
+    upload = UploadFile(file=upload_buffer, filename="large.bin")
 
     import asyncio
 

@@ -33,6 +33,8 @@ def test_resolve_ocr_runtime_uses_config_paths(tmp_path: Path) -> None:
 
 
 def test_resolve_ocr_runtime_uses_tools_layout(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("RAG_TESSERACT_CMD", raising=False)
+    monkeypatch.delenv("RAG_POPPLER_BIN", raising=False)
     tools = tmp_path / "tools"
     tess = tools / "tesseract" / "tesseract.exe"
     poppler = tools / "poppler" / "Library" / "bin"

@@ -92,6 +92,7 @@ def office(tmp_path_factory):
 
 def sign_in(page, url, username, password):
     page.goto(url + "/shifts")
+    page.wait_for_function("window.did_handshake")
     page.get_by_label("Логин или email", exact=True).fill(username)
     page.get_by_label("Пароль", exact=True).fill(password)
     page.get_by_role("button", name="Войти", exact=True).click()

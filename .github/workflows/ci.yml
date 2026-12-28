@@ -5,11 +5,23 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    name: Python tests
-    runs-on: windows-latest
-    timeout-minutes: 25
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: core, name: Python tests, os: windows-latest}
+          - {suite: access, name: Sign-in and employee access, os: windows-latest}
+          - {suite: journal, name: Shift journal, os: windows-latest}
+          - {suite: editor, name: Shift editor, os: windows-latest}
+          - {suite: documents, name: Documents and media, os: ubuntu-24.04}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     env:
       PYTHONUTF8: "1"
 
@@ -25,47 +37,55 @@ jobs:
           cache-dependency-path: requirements-ci.lock
 
       - name: Install test dependencies
-        shell: pwsh
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e . --no-deps
           python -m pip install -r requirements-ci.lock
+
+      - name: Install document converters, speech codecs and OCR languages
+        if: matrix.suite == 'documents'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-calc libreoffice-writer \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus fonts-dejavu-core fonts-liberation ffmpeg
+          soffice --version
+          tesseract --list-langs
+          python -m playwright install --with-deps chromium
+
+      - name: Check Windows browser
+        if: runner.os == 'Windows' && matrix.suite != 'core'
+        shell: pwsh
+        run: |
+          $chrome = "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
+          if (Test-Path -LiteralPath $chrome) {
+            "RAG_PLAYWRIGHT_BROWSER=$chrome" >> $env:GITHUB_ENV
+          } else {
+            python -m playwright install chromium
+          }
 
       - name: Compile package
         id: compile
         shell: pwsh
         run: |
           $files = Get-ChildItem src -Recurse -Filter *.py | ForEach-Object { $_.FullName }
-          python -m py_compile $files
+          python -m py_compile scripts/ci_tests.py $files
 
       - name: Lint package
-        shell: pwsh
-        run: python -m ruff check src tests --output-format=github
+        if: matrix.suite == 'core'
+        run: python -m ruff check src tests scripts/ci_tests.py --output-format=github
 
       - name: Launcher smoke
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        shell: pwsh
+        if: ${{ !cancelled() && matrix.suite == 'core' && steps.compile.outcome == 'success' }}
         run: python -m rag_catalog.cli.launcher --help
 
       - name: Run tests
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          python -m pytest -q -rs --tb=short --junitxml="$env:RUNNER_TEMP/pytest.xml"
-          $status = $LASTEXITCODE
-          if (Test-Path -LiteralPath "$env:RUNNER_TEMP/pytest.xml") {
-            [xml]$report = Get-Content -Raw -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/pytest.xml"
-            $suite = $report.testsuites.testsuite
-            $passed = [int]$suite.tests - [int]$suite.failures - [int]$suite.errors - [int]$suite.skipped
-            "### Python — результаты тестов" >> $env:GITHUB_STEP_SUMMARY
-            "Пройдено $passed · Провалов $($suite.failures) · Ошибок $($suite.errors) · Пропущено $($suite.skipped)" >> $env:GITHUB_STEP_SUMMARY
-          }
-          exit $status
+        run: python scripts/ci_tests.py ${{ matrix.suite }}
 
   docker-smoke:
     name: Docker build smoke
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 35
 
     steps:

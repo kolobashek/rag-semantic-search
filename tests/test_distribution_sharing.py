@@ -6,7 +6,7 @@ from urllib.parse import unquote
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from nicegui import Client, app, ui
+from nicegui import Client, app, core, ui
 
 from rag_catalog.core.cloud_drive import registry
 from rag_catalog.core.cloud_drive.service import CloudDriveService
@@ -185,7 +185,7 @@ def test_distribution_explorer_search_upload_and_admin_menu(cloud, tmp_path, mon
 
     monkeypatch.setattr(ui.button, "on_click", capture_click)
 
-    async def exercise(client):
+    async def check_explorer(client):
         with client:
             explorer_view.render_explorer_screen(
                 state, directory=directory, render_fn=None, go_explorer_fn=None,
@@ -206,8 +206,15 @@ def test_distribution_explorer_search_upload_and_admin_menu(cloud, tmp_path, mon
             assert uploader.props["max-file-size"] == (10_737_418_240 if distribution else 512 * 1024**2)
             assert ("публичную ссылку" in text) is (distribution and public_links)
 
-    client = Client(ui.page("/test-distribution"))
-    try:
-        asyncio.run(exercise(client))
-    finally:
-        client.delete()
+    async def exercise():
+        # Client starts its outbox on NiceGUI's loop. Without one it defers
+        # the coroutine to app startup, which this in-memory test never runs.
+        with monkeypatch.context() as local:
+            local.setattr(core, "loop", asyncio.get_running_loop())
+            client = Client(ui.page("/test-distribution"))
+            try:
+                await check_explorer(client)
+            finally:
+                client.delete()
+
+    asyncio.run(exercise())
