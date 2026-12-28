@@ -1533,7 +1533,7 @@ def _build_page(
 .rag-sh-t th{text-align:left;padding:5px 10px;border-bottom:1px solid rgba(128,128,128,.25);font-size:11px;text-transform:uppercase;letter-spacing:.05em;opacity:.55;font-weight:600}
 .rag-sh-t td{padding:4px 10px;border-bottom:1px solid rgba(128,128,128,.1);vertical-align:top}
 .rag-sh-t tr:last-child td{border-bottom:none}
-.rag-sh-t td:first-child{font-family:ui-monospace,monospace;font-weight:600;white-space:nowrap;color:var(--rag-accent,#6366f1)}
+.rag-sh-t td:first-child{font-family:ui-monospace,monospace;font-weight:600;white-space:nowrap;color:var(--rag-accent,#3375ba)}
 .rag-sh-t td:last-child{opacity:.65;font-family:ui-monospace,monospace;font-size:12px}
 .rag-sh-sec{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;opacity:.45;padding:14px 10px 4px;display:block}
 </style>
@@ -2249,7 +2249,7 @@ def _build_page(
                     chip_text += f" · {score:.3f}"
                     ui.label(chip_text).classes("rag-chip")
                     if is_rrf:
-                        rrf_badge = ui.label("RRF").classes("rag-chip text-xs bg-indigo-50 text-indigo-600 dark:bg-indigo-900 dark:text-indigo-300")
+                        rrf_badge = ui.label("RRF").classes("rag-chip text-xs rag-info-tint rag-info-text")
                         rrf_badge.tooltip("Результат получен методом Reciprocal Rank Fusion")
 
             with ui.row().classes("w-full items-center justify-between gap-2"):
@@ -2312,7 +2312,7 @@ def _build_page(
                                 else:
                                     await ask_explain(r)
                             _explain_label = "Скрыть" if (is_explaining and state.doc_explain_text) else "Пояснить"
-                            ui.button(_explain_label, icon="psychology", on_click=_explain_click).props("flat dense no-caps").classes("text-indigo-600")
+                            ui.button(_explain_label, icon="psychology", on_click=_explain_click).props("flat dense no-caps").classes("rag-info-text")
                 with ui.row().classes("items-center justify-end gap-1"):
                     _copy_src = cloud_path or full_path or path
                     if _copy_src:
@@ -2363,15 +2363,15 @@ def _build_page(
                 # Inline explain result
                 if is_explaining:
                     if state.doc_explain_loading:
-                        with ui.row().classes("items-center gap-2 bg-indigo-50 border border-indigo-200 rounded p-2 w-full"):
+                        with ui.row().classes("items-center gap-2 rag-info-tint border rag-info-line rounded p-2 w-full"):
                             ui.spinner(size="xs")
                             ui.label("Анализирую документ…").classes("rag-meta text-xs")
                     elif state.doc_explain_text:
                         _exp_body, _exp_sources = _parse_rag_answer(state.doc_explain_text)
-                        with ui.column().classes("bg-indigo-50 border border-indigo-200 rounded p-3 gap-1 w-full"):
+                        with ui.column().classes("rag-info-tint border rag-info-line rounded p-3 gap-1 w-full"):
                             with ui.row().classes("items-center gap-1"):
-                                ui.icon("psychology", size="16px").classes("text-indigo-500")
-                                ui.label("Пояснение по документу").classes("text-xs font-semibold text-indigo-700")
+                                ui.icon("psychology", size="16px").classes("rag-info-text")
+                                ui.label("Пояснение по документу").classes("text-xs font-semibold rag-info-text")
                             ui.label(_exp_body).classes("text-sm whitespace-pre-wrap")
 
     def _render_cd_search_hints(query: str) -> None:
@@ -2402,8 +2402,8 @@ def _build_page(
 
             with ui.column().classes("rag-card w-full p-3 gap-2"):
                 with ui.row().classes("items-center gap-2"):
-                    ui.icon("cloud", size="16px").classes("text-indigo-400")
-                    ui.label("Cloud Drive").classes("font-semibold text-sm text-indigo-700")
+                    ui.icon("cloud", size="16px").classes("rag-info-text")
+                    ui.label("Cloud Drive").classes("font-semibold text-sm rag-info-text")
                     ui.label("— совпадения в реестре").classes("rag-meta text-xs")
                 if matched_folders:
                     with ui.row().classes("w-full gap-2 flex-wrap"):
@@ -2562,16 +2562,16 @@ def _build_page(
 
         # Сводка по выбранным
         if state.selection_summary_loading:
-            with ui.row().classes("rag-card w-full p-3 gap-2 items-center bg-violet-50 border border-violet-200"):
+            with ui.row().classes("rag-card w-full p-3 gap-2 items-center rag-info-tint border rag-info-line"):
                 ui.spinner(size="sm")
                 ui.label("Формирую сводку по выбранным документам…").classes("rag-meta")
         elif state.selection_summary_text:
             _sel_body, _sel_sources = _parse_rag_answer(state.selection_summary_text)
-            with ui.column().classes("rag-card w-full p-3 gap-2 bg-violet-50 border border-violet-200"):
+            with ui.column().classes("rag-card w-full p-3 gap-2 rag-info-tint border rag-info-line"):
                 with ui.row().classes("items-center justify-between w-full"):
                     with ui.row().classes("items-center gap-1"):
-                        ui.icon("summarize", size="18px").classes("text-violet-600")
-                        ui.label("Сводка по выбранным").classes("font-semibold text-sm text-violet-700")
+                        ui.icon("summarize", size="18px").classes("rag-info-text")
+                        ui.label("Сводка по выбранным").classes("font-semibold text-sm rag-info-text")
                     ui.button(icon="close", on_click=lambda: (
                         state.__setattr__("selection_summary_text", ""),
                         render(),
@@ -2645,11 +2645,11 @@ def _build_page(
         llm_enabled_for_select = bool(state.cfg.get("llm_enabled"))
         if llm_enabled_for_select and state.selected_result_paths:
             n_sel = len(state.selected_result_paths)
-            with ui.row().classes("w-full items-center gap-2 bg-violet-50 border border-violet-200 rounded p-2"):
-                ui.icon("checklist").classes("text-violet-500")
-                ui.label(f"Выбрано: {n_sel}").classes("text-violet-700 text-sm font-medium flex-1")
+            with ui.row().classes("w-full items-center gap-2 rag-info-tint border rag-info-line rounded p-2"):
+                ui.icon("checklist").classes("rag-info-text")
+                ui.label(f"Выбрано: {n_sel}").classes("rag-info-text text-sm font-medium flex-1")
                 if n_sel >= 2:
-                    ui.button("Сводка", icon="summarize", on_click=summarize_selection).props("unelevated dense no-caps").classes("bg-violet-600 text-white")
+                    ui.button("Сводка", icon="summarize", on_click=summarize_selection).props("unelevated dense no-caps").classes("bg-primary text-white")
                 def clear_selection() -> None:
                     state.selected_result_paths = []
                     state.selection_summary_text = ""
@@ -3580,7 +3580,7 @@ def device_auth_page(request: Request) -> None:
     with ui.column().classes("items-center justify-center min-h-screen gap-4 p-4"):
         with ui.card().classes("p-8 gap-4 w-full max-w-sm"):
             with ui.row().classes("items-center gap-3 mb-1"):
-                ui.icon("sync", size="28px").classes("text-indigo-400")
+                ui.icon("sync", size="28px").classes("rag-info-text")
                 ui.label("Подключение устройства").classes("text-xl font-semibold")
 
             if state.current_user is None:

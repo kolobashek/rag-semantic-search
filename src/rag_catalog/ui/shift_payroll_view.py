@@ -24,12 +24,24 @@ from rag_catalog.core.shift_payroll import (
 )
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .list_table import ListTable
 from .shift_pay_import_view import payment_import
-from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, trip_label
+from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, short_month, trip_label
 
 
 def columns(labels):
-    return [dict(name=key, field=key, label=label, align="left") for key, label in labels]
+    return [dict(name=key, field=key, label=label, align="right" if label.endswith("₽") else "left")
+            for key, label in labels]
+
+
+def rate_source(row):
+    if row.get("manual"):
+        return "Вручную"
+    if not row["since"]:
+        return "Нет тарифа"
+    if row["personal"]:
+        return "Личная с " + short_month(row["since"])
+    return "С " + short_date(row["since"])
 
 
 async def open_payroll(journal, call, report):
@@ -49,36 +61,42 @@ async def open_payroll(journal, call, report):
         record.set_text("Записать возврат" if person and person["debt"] else
                         "Записать доплату" if person and person["paid"] and person["due"] else "Записать выдачу")
 
-    rate_rows = []
+    def summarize_cash():
+        paid = returned = 0
+        for row in payments.filtered_rows:
+            if row["voided"]:
+                continue
+            if row["refund"]:
+                returned += row["cents"]
+            else:
+                paid += row["cents"]
+        cash_summary.set_text(f"За {short_month(month.value)} · выдано наличными: {rub(paid)} ₽ · возвращено: {rub(returned)} ₽")
 
-    def filter_tariffs():
-        def normalized(value):
-            return "".join((value or "").casefold().split())
+    def summarize_advances():
+        amount = sum(row["cents"] for row in issued.filtered_rows if not row["stopped"])
+        issued_summary.set_text(f"Выдано за {short_month(month.value)}: {rub(amount)} ₽")
 
-        machine = normalized(machine_search.value)
-        site = normalized(site_search.value)
-        tariffs.selected = []
-        update_rate.disable()
-        tariffs.rows = [r for r in rate_rows if machine in normalized(r["equipment"])
-                        and site in normalized(r["workplace"])]
-        tariffs.pagination = {**tariffs.pagination, "page": 1}
-        tariffs.update()
+    def summarize_people():
+        if not data:
+            balance_summary.set_text("")
+            return
+        group = [data["people"][r["employee"]] for r in totals.filtered_rows]
+        print_scope.set_visibility(len(group) != len(totals.rows))
+        due = sum(p["due"] or 0 for p in group)
+        debt = sum(p["debt"] or 0 for p in group)
+        count = sum(p["due"] is None for p in group)
+        balance_summary.set_text(f"Осталось выдать: {rub(due)} ₽ · Долг сотрудников: {rub(debt)} ₽"
+                                 + (f" · Не рассчитано: {count}" if count else ""))
 
     def filter_day():
         totals.selected = []
         select_person()
         totals.rows = [row for row in all_rows if report_day.value == -1 or row["day"] == report_day.value]
         totals.update()
+        summarize_people()
         changed.clear()
-        balance_summary.set_text("")
         if not data:
             return
-        group = [data["people"][r["employee"]] for r in totals.rows]
-        due = sum(p["due"] or 0 for p in group)
-        debt = sum(p["debt"] or 0 for p in group)
-        count = sum(p["due"] is None for p in group)
-        balance_summary.set_text(f"Осталось выдать: {rub(due)} ₽ · Долг сотрудников: {rub(debt)} ₽"
-                                 + (f" · Не рассчитано: {count}" if count else ""))
         unresolved = sum(not r["day"] for r in all_rows)
         if unresolved and report_day.value in PAY_DAYS:
             with changed:
@@ -118,7 +136,7 @@ async def open_payroll(journal, call, report):
             title = "Квиток" if employee is not None else {
                 "statement": "Ведомость", "slips": "Все квитки", "bundle": "Комплект на утверждение",
             }[mode]
-            name = f"{title} · {when}"
+            name = f"{title} · {short_month(when)}"
 
             async def deliver(download=False):
                 try:
@@ -150,6 +168,24 @@ async def open_payroll(journal, call, report):
         except Exception as exc:
             report(exc)
 
+    def summarize_hours():
+        unpaid = {}
+        incomplete = missing_rate = 0
+        for row in hourly.filtered_rows:
+            if row.get("unpaid_minutes"):
+                unpaid[row["kind"]] = unpaid.get(row["kind"], 0) + row["unpaid_minutes"]
+            incomplete += row.get("incomplete", 0)
+            missing_rate += row.get("unpaid_trips") or 0
+        warnings = []
+        if unpaid:
+            warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k, v in unpaid.items()))
+        if incomplete:
+            warnings.append(f"Смен без числа рейсов: {incomplete}")
+        if missing_rate:
+            warnings.append(f"Рейсов без тарифа: {missing_rate}")
+        missing.set_text(" · ".join(warnings + ["включая черновики"]) if warnings else "")
+        missing.set_visibility(bool(warnings))
+
     async def refresh():
         nonlocal data, version, all_rows
         version += 1
@@ -177,7 +213,7 @@ async def open_payroll(journal, call, report):
         hourly.update()
         edit_price.disable()
         missing.set_text("")
-        rate_rows.clear()
+        print_scope.set_visibility(False)
         tariffs.rows = []
         tariffs.selected = []
         update_rate.disable()
@@ -198,30 +234,31 @@ async def open_payroll(journal, call, report):
             data = result
             names_button.set_visibility(data["can_name"])
             payments.rows = [
-                dict(id=r["id"], name=r["name"], day=short_date(r["paid_on"]), kind=CASH_KINDS[r["kind"]],
-                     amount=rub(r["cents"]), actor=r["actor"], basis=r["basis"],
+                dict(id=r["id"], name=r["name"], day=r["paid_on"], kind=CASH_KINDS[r["kind"]],
+                     amount=rub(r["cents"]), cents=r["cents"], refund=r["kind"] == "refund",
+                     actor=r["actor"], basis=r["basis"],
                      before=rub(r["before_cents"]), voided=bool(r["void_stamp"]),
                      status="Отменено" if r["void_stamp"] else "Учтено", reason=r["void_reason"] or "",
                      void_actor=r["void_actor"] or "", void_stamp=r["void_stamp"] or "", stamp=r["stamp"])
                 for r in data["cash"]
             ]
             payments.update()
-            paid = sum(p["paid"] for p in data["people"].values())
-            returned = sum(p["returned"] for p in data["people"].values())
-            cash_summary.set_text(f"За {month.value} · выдано наличными: {rub(paid)} ₽ · возвращено: {rub(returned)} ₽")
+            summarize_cash()
             issued.rows = [
-                dict(id=r["id"], name=r["name"], label=r["label"], issued=short_date(r["issued_on"]),
-                     amount=rub(r["cents"]), since=r["since"], payday=short_date(payday(r["since"], r["pay_day"])),
+                dict(id=r["id"], name=r["name"], label=r["label"], issued=r["issued_on"],
+                     amount=rub(r["cents"]), cents=r["cents"], since=r["since"],
+                     salary_month=short_month(r["since"]), payday=payday(r["since"], r["pay_day"]),
                      basis=r["basis"], actor=r["actor"], state="Отменён" if r["stopped"] else "Записан",
                      stopped=r["stopped"]) for r in data["advances"]
             ]
             issued.update()
-            issued_total = sum(r["cents"] for r in data["advances"] if not r["stopped"])
-            issued_summary.set_text(f"Выдано за {month.value}: {rub(issued_total)} ₽")
-            rate_rows[:] = [dict(id=-r["id"], work=r["work"], target="Сотрудник",
-                                 unit=trip_label(r) if r["formula"] != "trip" else UNITS[r["unit"]], price=rub(r["kopecks"]),
-                                 since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
-                            for r in data["rates"]]
+            summarize_advances()
+            rate_rows = [
+                dict(id=-r["id"], work=r["work"], target="Сотрудник",
+                     unit=trip_label(r) if r["formula"] != "trip" else UNITS[r["unit"]], price=rub(r["kopecks"]),
+                     since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
+                for r in data["rates"]
+            ]
             rate_rows.extend([
                 dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
                      target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
@@ -232,16 +269,15 @@ async def open_payroll(journal, call, report):
                 rate["equipment"] = rate["equipment"] or "Вся техника"
                 rate["workplace"] = rate["workplace"] or "Все объекты"
             rate_rows.sort(key=lambda r: r["since"], reverse=True)
-            rate_rows.sort(key=lambda r: (r["equipment"].casefold(), r["workplace"].casefold(), r["work"], r["target"]))
-            filter_tariffs()
+            tariffs.rows = rate_rows
+            tariffs.update()
             details = [
                 dict(id=f"{r['shift_id']}:{r['component']}", day=r["day"], bill=r["bill"],
                      name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
                      kind=r["label"], quantity=f"{r['minutes']} мин" if r["per_minute"] else f"{r['minutes'] / 60:g} ч",
                      status=STATUS_LABELS[r["status"]],
                      price=rub(r["price"] // 60 if r["per_minute"] else r["price"]), amount=rub(r["amount"]),
-                     source="Вручную" if r["manual"] else "Личная с " + r["since"] if r["personal"]
-                     else "С " + r["since"] if r["since"] else "Нет тарифа")
+                     source=rate_source(r), unpaid_minutes=r["minutes"] if r["price"] is None else 0)
                 for r in data["hourly"]
             ]
             for r in data["by_trip"]:
@@ -250,24 +286,12 @@ async def open_payroll(journal, call, report):
                                     kind=trip_label(r), quantity="1 смена" if r.get("formula") == "shift" else
                                     str(r["trips"]) if r["trips"] else "Не указаны",
                                     status=STATUS_LABELS[r["status"]], price=rub(r["price"]), amount=rub(r["amount"]),
-                                    source=(("Личная с " if r["personal"] else "С ") + r["since"])
-                                    if r["price"] else "Нет тарифа за рейс"))
+                                    source=rate_source(r) if r["price"] else "Нет тарифа за рейс",
+                                    incomplete=not r["trips"] and r.get("formula") != "shift",
+                                    unpaid_trips=r["trips"] if not r["price"] else 0))
             hourly.rows = sorted(details, key=lambda row: (row["day"], row["name"], row["bill"]))
             hourly.update()
-            unpaid = {}
-            for r in data["hourly"]:
-                if r["price"] is None:
-                    unpaid[r["label"]] = unpaid.get(r["label"], 0) + r["minutes"]
-            incomplete = sum(not r["trips"] and r.get("formula") != "shift" for r in data["by_trip"])
-            warnings = []
-            if unpaid:
-                warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k,v in unpaid.items()))
-            if incomplete:
-                warnings.append(f"Смен без числа рейсов: {incomplete}")
-            missing_rate = sum(r["trips"] for r in data["by_trip"] if not r["price"])
-            if missing_rate:
-                warnings.append(f"Рейсов без тарифа: {missing_rate}")
-            missing.set_text(" · ".join(warnings + ["включая черновики"]) if warnings else "")
+            summarize_hours()
             n = sum(data["days"])
             norm_text.set_text(
                 f"Норма: {sum(bool(v) for v in data['days'])} раб. дн. · {n / 60:g} ч"
@@ -279,7 +303,7 @@ async def open_payroll(journal, call, report):
                     employee=k,
                     day=p["pay_day"] or 0,
                     name=p["name"],
-                    payday=short_date(p["pay_date"]) if p["pay_date"] else "Проверить даты" if p["day_conflict"] else "Уточнить",
+                    payday=p["pay_date"] if p["pay_date"] else "Проверить даты" if p["day_conflict"] else "Уточнить",
                     approved=f"{p['minutes'] / 60:g}",
                     pending=f"{p['pending'] / 60:g}",
                     repairs=f"{(p['repair_minutes'] + p['pending_repair']) / 60:g}",
@@ -313,10 +337,10 @@ async def open_payroll(journal, call, report):
                     amount=rub(r["calculated"]),
                     rate=f"{r['basis_points'] / 100:g}%" if r["basis_points"] else "—",
                     earnings=rub(r["earnings"]),
-                    issued=short_date(r["issued_on"]) if r["issued_on"] else "",
-                    period=r["since"]
+                    issued=r["issued_on"] or "",
+                    period=short_month(r["since"])
                     if r["until_month"] == r["since"]
-                    else f"{r['since']} → {r['until_month'] or 'далее'}",
+                    else f"{short_month(r['since'])} → {short_month(r['until_month']) or 'далее'}",
                     basis=f'{r["basis"]} · строка {r["import_row"]}' if r["import_row"] else r["basis"],
                     actor=r["actor"],
                     state="Отменена" if r["stopped"] else "Действует",
@@ -360,7 +384,7 @@ async def open_payroll(journal, call, report):
         receipt_key = uuid4().hex
         limit = abs(person["balance"])
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label(f"{'Возврат от сотрудника' if refund else 'Выдача наличными'} · за {when}").classes("text-lg")
+            ui.label(f"{'Возврат от сотрудника' if refund else 'Выдача наличными'} · за {short_month(when)}").classes("text-lg")
             ui.label(person["name"]).classes("font-medium")
             ui.label(f"Выдано: {rub(person['paid'])} ₽ · Возвращено: {rub(person['returned'])} ₽")
             ui.label(f"{settlement_status(person)}: {rub(limit)} ₽").classes("font-medium")
@@ -400,8 +424,8 @@ async def open_payroll(journal, call, report):
         row = payments.selected[0]
         scope, when = org.value, month.value
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label(f"Отменить запись №{row['id']} за {when}?").classes("text-lg")
-            ui.label(f"{row['name']} · {row['kind']} · {row['day']} · {row['amount']} ₽")
+            ui.label(f"Отменить запись №{row['id']} за {short_month(when)}?").classes("text-lg")
+            ui.label(f"{row['name']} · {row['kind']} · {short_date(row['day'])} · {row['amount']} ₽")
             reason = ui.input("Причина отмены").props("maxlength=300").classes("w-full")
             save_buttons(modal, lambda: call(service.void_cash, scope, when, row["id"], reason.value),
                          "Подтвердить отмену")
@@ -437,7 +461,7 @@ async def open_payroll(journal, call, report):
                 repeat.set_visibility(False)
                 try:
                     target = advance_period(issued_on.value, day.value)
-                    preview.set_text(f"Вычесть из зарплаты за {target} · выплата {short_date(payday(target, day.value))}")
+                    preview.set_text(f"Вычесть из зарплаты за {short_month(target)} · выплата {short_date(payday(target, day.value))}")
                 except ValueError as exc:
                     preview.set_text(str(exc) if employee.value else "")
 
@@ -462,7 +486,7 @@ async def open_payroll(journal, call, report):
                 except DuplicateAdvance:
                     repeat.set_visibility(True)
                     raise
-                ui.notify(f"Аванс записан · зарплата за {target}", type="positive")
+                ui.notify(f"Аванс записан · зарплата за {short_month(target)}", type="positive")
                 month.set_value(issued_on.value[:7])
                 tabs.set_value(advances_tab)
 
@@ -472,7 +496,7 @@ async def open_payroll(journal, call, report):
     def calendar_editor():
         scope, when, revision = org.value, month.value, data["norm_id"]
         with ui.dialog() as modal, ui.card().classes("w-full max-w-lg"):
-            ui.label(f"Норма рабочего времени · {when}").classes("text-lg")
+            ui.label(f"Норма рабочего времени · {short_month(when)}").classes("text-lg")
             ui.label("Плановые часы по дням. Выходные и праздники: 0.").classes("text-sm")
             with ui.element("div").classes("grid grid-cols-4 sm:grid-cols-7 gap-2 w-full"):
                 fields = [
@@ -502,7 +526,7 @@ async def open_payroll(journal, call, report):
         modal.open()
 
     def can_edit_price():
-        return bool(hourly.selected and not hourly.selected[0]["id"].endswith(":trip"))
+        return bool(data and hourly.selected and not hourly.selected[0]["id"].endswith(":trip"))
 
     def price_editor():
         if not can_edit_price():
@@ -511,7 +535,7 @@ async def open_payroll(journal, call, report):
         row = next(r for r in data["hourly"] if f"{r['shift_id']}:{r['component']}" == key)
         scope = org.value
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label(f"{row['label']} · {row['day']} · смена {row['shift_number']}").classes("text-lg")
+            ui.label(f"{row['label']} · {short_date(row['day'])} · смена {row['shift_number']}").classes("text-lg")
             ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
             ui.label(row["equipment"])
             mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
@@ -560,6 +584,9 @@ async def open_payroll(journal, call, report):
                 sheet=sheet.value, pay=pay.value, bill=bill.value, archived=archived.value))
         modal.open()
 
+    other_rate_hint = ("Тариф «Другой вид» нельзя редактировать. "
+                       "Для изменения ставки добавьте новый тариф с другой датой начала.")
+
     async def rate_editor(previous=None):
         scope, when = org.value, month.value
         initial = previous or {}
@@ -598,7 +625,8 @@ async def open_payroll(journal, call, report):
             time_options.bind_visibility_from(mode, "value", value="time")
             work = ui.input("Вид работы").props("maxlength=200")
             unit = ui.select(UNITS, value="hour", label="Единица расчёта")
-            for field in (work, unit):
+            explanation = ui.label(other_rate_hint).classes("text-sm")
+            for field in (work, unit, explanation):
                 field.bind_visibility_from(mode, "value", value="other")
             price = ui.number("Ставка, ₽ за единицу", min=0, step=0.01, value=initial.get("kopecks", 0)/100 or None)
             with ui.column().classes("w-full gap-1") as conditions:
@@ -653,14 +681,23 @@ async def open_payroll(journal, call, report):
             save_buttons(modal, submit, "Сохранить тариф")
         modal.open()
 
+    def selected_rate():
+        if not data or not tariffs.selected:
+            return None
+        key = tariffs.selected[0]["id"]
+        if key < 0:
+            return next((r for r in data["rates"] if -r["id"] == key
+                         and r["unit"] == "trip" and r["work"] == TRIP_WORK), None)
+        return next((r for r in data["time_rates"] if r["id"] == key), None)
+
+    def select_rate():
+        editable = selected_rate() is not None
+        update_rate.set_enabled(editable)
+        rate_note.set_visibility(bool(tariffs.selected) and not editable)
+
     async def edit_selected_rate():
-        if tariffs.selected:
-            rate = next((r for r in data["time_rates"] if r["id"] == tariffs.selected[0]["id"]), None)
-            if tariffs.selected[0]["id"] < 0:
-                rate = next((r for r in data["rates"] if -r["id"] == tariffs.selected[0]["id"]
-                             and r["unit"] == "trip" and r["work"] == TRIP_WORK), None)
-            if rate:
-                await rate_editor(rate)
+        if rate := selected_rate():
+            await rate_editor(rate)
 
     async def name_editor():
         scope = org.value
@@ -706,7 +743,7 @@ async def open_payroll(journal, call, report):
         types = data["types"]
         settings = data["people"]
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
-            ui.label(f"{'Оплата с месяца' if payment else 'Операция за месяц'} · {when}").classes("text-lg")
+            ui.label(f"{'Оплата с месяца' if payment else 'Операция за месяц'} · {short_month(when)}").classes("text-lg")
             employee = ui.select(people, label="Сотрудник", with_input=True).classes("w-full")
             if payment:
                 method = ui.radio(PAY_METHODS, value="tariff").props("inline").classes("w-full")
@@ -801,9 +838,9 @@ async def open_payroll(journal, call, report):
         selected = source.selected[0]
         scope, when = org.value, selected.get("since", month.value)
         with ui.dialog() as modal, ui.card().classes("w-full max-w-sm"):
-            ui.label(f"Отменить «{selected['label']}» для {selected['name']} за {when}?")
+            ui.label(f"Отменить «{selected['label']}» для {selected['name']} за {short_month(when)}?")
             if selected["issued"]:
-                ui.label(f"{selected['issued']} · {selected['amount']} ₽")
+                ui.label(f"{short_date(selected['issued'])} · {selected['amount']} ₽")
             save_buttons(
                 modal, lambda: call(service.stop_item, scope, when, selected["id"]),
                 "Отменить запись" if selected["issued"] else "Отменить с месяца"
@@ -816,126 +853,119 @@ async def open_payroll(journal, call, report):
         report_day.set_value(day)
         tabs.set_value(result_tab)
 
+    actions = []
+
+    def action(label, icon, callback, *, primary=False):
+        button = ui.button(label, icon=icon, on_click=callback).props("no-caps" if primary else "flat no-caps")
+        actions.append(button)
+        return button
+
     with ui.column().classes("rag-payroll-view w-full min-w-0 gap-3") as desk:
-        ui.label("Зарплата · расчёт за месяц").classes("text-xl font-semibold")
-        with ui.row().classes("items-center"):
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Зарплата · расчёт за месяц").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions items-center gap-2"):
+                settings = ui.button("Настройки зарплаты", icon="settings").props("flat no-caps icon-right=expand_more")
+                actions.append(settings)
+                with settings, ui.menu().props("auto-close").classes("rag-journal-menu"):
+                    action("Оклад и тарифы", "payments", lambda: entry_editor(True))
+                    names_button = action("ФИО для квитков", "badge", name_editor)
+                    names_button.set_visibility(False)
+        with ui.row().classes("rag-page-tools w-full items-center gap-2"):
             org = ui.select(
                 organizations,
                 label="Организация журнала",
                 value=next(iter(organizations)) if len(organizations) == 1 else None,
-            )
+            ).props("outlined dense").classes("min-w-48 max-w-full")
             org.set_visibility(len(organizations) > 1)
-            month = ui.input("Расчётный месяц", value=date.today().strftime("%Y-%m")).props("type=month")
-            ui.button(icon="refresh", on_click=refresh).props("round flat").tooltip("Обновить расчёт")
+            month = ui.input("Расчётный месяц", value=date.today().strftime("%Y-%m")).props(
+                "type=month outlined dense stack-label").classes("max-w-full")
+            ui.button("Обновить", icon="refresh", on_click=refresh).props("outline no-caps").tooltip("Обновить расчёт")
+            action("Норма месяца", "calendar_month", calendar_editor)
             for payday_number in PAY_DAYS:
                 if date.today().day in (payday_number - 1, payday_number):
                     due = date.today().replace(day=payday_number)
                     ui.button(f"К выплате {due:%d.%m}", icon="event",
                               on_click=lambda d=payday_number: show_payday(d)).props("outline no-caps")
             norm_text = ui.label().classes("text-sm")
-        with ui.row():
-            actions = [
-                ui.button(label, icon=icon, on_click=action).props("flat dense")
-                for label, icon, action in (
-                    ("Норма месяца", "calendar_month", calendar_editor),
-                    ("Оклад и тарифы", "payments", lambda: entry_editor(True)),
-                    ("Записать аванс", "account_balance_wallet", advance_editor),
-                    ("Выплаты из 1С", "upload_file",
-                     lambda: payment_import(service, call, report, org.value, month.value, refresh)),
-                    ("Добавить операцию", "add", lambda: entry_editor(False)),
-                    ("Новый вид", "playlist_add", type_editor),
-                    ("Виды времени", "schedule", time_type_editor),
-                    ("Новый тариф", "add_card", lambda: rate_editor()),
-                )
-            ]
-            names_button = ui.button("ФИО для квитков", icon="badge", on_click=name_editor).props("flat dense")
-            names_button.set_visibility(False)
-            actions.append(names_button)
-        with ui.tabs().classes("w-full") as tabs:
+        with ui.tabs().props("align=left no-caps mobile-arrows outside-arrows").classes("w-full min-w-0") as tabs:
             result_tab = ui.tab("Предварительный расчёт")
             cash_tab = ui.tab("Выдачи и возвраты")
             advances_tab = ui.tab("Авансы")
             items_tab = ui.tab("Начисления и удержания")
             rates_tab = ui.tab("Тарифы")
             hours_tab = ui.tab("Часы и рейсы")
-        with ui.tab_panels(tabs, value=result_tab).classes("w-full"):
+        with ui.tab_panels(tabs, value=result_tab).classes("w-full min-w-0"):
             with ui.tab_panel(cash_tab):
-                with ui.row().classes("items-center w-full justify-between"):
-                    cash_summary = ui.label().classes("font-medium")
-                    undo_cash = ui.button("Отменить запись", icon="undo", on_click=cancel_cash).props("flat no-caps")
-                payments = ui.table(columns=columns((
+                cash_summary = ui.label().classes("font-medium")
+                payments = ListTable(columns=columns((
                     ("id", "№"), ("day", "Дата"), ("name", "Сотрудник"), ("kind", "Операция"),
                     ("amount", "Сумма, ₽"), ("status", "Состояние"), ("before", "Остаток до, ₽"),
                     ("basis", "Документ"), ("actor", "Внёс"), ("stamp", "Внесено, UTC"),
                     ("reason", "Причина отмены"), ("void_actor", "Отменил"), ("void_stamp", "Отменено, UTC"))),
-                    rows=[], row_key="id", selection="single", pagination=15,
+                    rows=[], row_key="id", selection="single", pagination=25,
                     on_select=lambda: undo_cash.set_enabled(bool(payments.selected and not payments.selected[0]["voided"]))
                 ).props("flat wrap-cells").classes("w-full")
+                payments.on_filter_change(summarize_cash)
+                with payments.selection_bar():
+                    undo_cash = ui.button("Отменить запись", icon="undo", on_click=cancel_cash).props("no-caps")
             with ui.tab_panel(advances_tab):
-                with ui.row().classes("items-center w-full justify-between"):
+                with ui.row().classes("rag-page-tools"):
+                    action("Добавить аванс", "account_balance_wallet", advance_editor, primary=True)
                     issued_summary = ui.label().classes("font-medium")
-                    cancel_advance = ui.button("Отменить аванс", icon="event_busy",
-                                               on_click=lambda: stop(issued)).props("flat")
-                issued = ui.table(columns=columns((
+                issued = ListTable(columns=columns((
                     ("issued", "Дата выдачи"), ("name", "Сотрудник"), ("amount", "Сумма, ₽"),
-                    ("label", "Способ"), ("since", "Зарплата за"), ("payday", "Дата выплаты"),
+                    ("label", "Способ"), ("salary_month", "Зарплата за"), ("payday", "Дата выплаты"),
                     ("state", "Статус"), ("basis", "Основание"), ("actor", "Внёс"))),
-                    rows=[], row_key="id", selection="single", pagination=15,
+                    rows=[], row_key="id", selection="single", pagination=25,
                     on_select=lambda: cancel_advance.set_enabled(bool(issued.selected and not issued.selected[0]["stopped"]))
                 ).props("flat wrap-cells").classes("w-full")
+                issued.on_filter_change(summarize_advances)
+                with issued.selection_bar():
+                    cancel_advance = ui.button("Отменить аванс", icon="event_busy",
+                                               on_click=lambda: stop(issued)).props("no-caps")
             with ui.tab_panel(hours_tab):
-                with ui.row().classes("items-center"):
-                    edit_price = ui.button("Ставка смены", icon="edit", on_click=price_editor)
-                    missing = ui.label().classes("text-warning")
-                hourly = ui.table(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"),
+                missing = ui.label().classes("text-warning")
+                hourly = ListTable(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"),
                     ("kind","Работа"),("quantity","Объём"),("price","Ставка, ₽"),("amount","Сумма, ₽"),("source","Источник"),
                     ("status","Статус"),("equipment","Техника"),("workplace","Объект"))), rows=[], row_key="id",
-                    selection="single", pagination=15, on_select=lambda: edit_price.set_enabled(can_edit_price())
+                    selection="single", pagination=25, on_select=lambda: edit_price.set_enabled(can_edit_price())
                 ).props("flat wrap-cells").classes("w-full")
+                hourly.on_filter_change(summarize_hours)
+                hourly.on_edit(price_editor)
+                with hourly.selection_bar():
+                    edit_price = ui.button("Ставка смены", icon="edit", on_click=price_editor).props("no-caps")
             with ui.tab_panel(rates_tab):
-                with ui.row().classes("w-full items-center gap-3"):
-                    machine_search = ui.input("Техника или госномер", on_change=filter_tariffs).props(
-                        "clearable dense outlined").classes("w-64 max-w-full")
-                    site_search = ui.input("Поиск по объекту", on_change=filter_tariffs).props(
-                        "clearable dense outlined").classes("w-64 max-w-full")
-                    update_rate = ui.button("Изменить тариф", icon="edit", on_click=edit_selected_rate)
-                    update_rate.disable()
+                with ui.row().classes("rag-page-tools"):
+                    action("Новый тариф", "add_card", lambda: rate_editor(), primary=True)
+                    action("Виды времени", "schedule", time_type_editor)
                 rate_columns = columns((("equipment", "Техника"), ("workplace", "Объект"), ("work", "Вид работы"),
                                         ("price", "Ставка, ₽"), ("unit", "Расчёт"), ("target", "Для кого"),
                                         ("since", "Действует с")))
-                for column in rate_columns:
-                    column["sortable"] = True
-                    if column["name"] == "price":
-                        column["align"] = "right"
-                        column[":sort"] = "(a, b) => Number(a) - Number(b)"
-                    elif column["name"] != "since":
-                        column[":sort"] = "(a, b) => a.localeCompare(b, 'ru', {numeric: true, sensitivity: 'base'})"
-                tariffs = ui.table(columns=rate_columns, rows=[], row_key="id",
-                    selection="single", on_select=lambda: update_rate.set_enabled(
-                        bool(tariffs.selected and (tariffs.selected[0]["id"] > 0 or
-                              tariffs.selected[0]["work"] == TRIP_WORK))),
-                    pagination={"rowsPerPage": 15, "sortBy": "equipment", "descending": False}
+                tariffs = ListTable(
+                    columns=rate_columns, rows=[], row_key="id", selection="single",
+                    on_select=select_rate,
+                    pagination={"rowsPerPage": 25, "sortBy": "equipment", "descending": False},
                 ).props("flat wrap-cells").classes("w-full")
+                tariffs.on_edit(edit_selected_rate)
+                with tariffs.selection_bar():
+                    rate_note = ui.label(other_rate_hint).classes("text-sm max-w-sm")
+                    rate_note.set_visibility(False)
+                    update_rate = ui.button("Изменить тариф", icon="edit", on_click=edit_selected_rate).props("no-caps")
             with ui.tab_panel(result_tab):
-                with ui.row().classes("items-center w-full gap-2"):
+                with ui.row().classes("rag-page-tools"):
                     report_day = ui.select({-1: "Все", **PAY_DAYS, 0: "Уточнить"}, label="День выплаты",
-                                           value=-1, on_change=filter_day).classes("min-w-36")
-                    sort_order = ui.select(PRINT_ORDERS, label="Порядок печати", value="name").classes("w-64 max-w-full")
-                    actions.append(ui.button("Комплект на утверждение", icon="print",
-                                             on_click=lambda: document(mode="bundle")).props("no-caps"))
-                    actions.append(ui.button("Ведомость", icon="table_view",
-                                             on_click=lambda: document()).props("flat no-caps"))
-                    actions.append(ui.button("Все квитки", icon="receipt",
-                                             on_click=lambda: document(mode="slips")).props("flat no-caps"))
-                    slip = ui.button("Квиток", icon="receipt_long",
-                                     on_click=lambda: document(totals.selected[0]["employee"]) if totals.selected else None
-                                     ).props("flat no-caps")
+                                           value=-1, on_change=filter_day).props("outlined dense").classes("min-w-36")
+                    sort_order = ui.select(PRINT_ORDERS, label="Порядок печати", value="name").props(
+                        "outlined dense").classes("w-64 max-w-full")
+                    action("Комплект на утверждение", "print", lambda: document(mode="bundle"), primary=True)
+                    action("Ведомость", "table_view", lambda: document())
+                    action("Все квитки", "receipt", lambda: document(mode="slips"))
+                print_scope = ui.label("Ведомость, комплект и все квитки печатаются за выбранный день выплаты "
+                                       "без фильтров таблицы.").classes("text-sm")
                 changed = ui.column().classes("w-full gap-1")
-                with ui.row().classes("w-full items-center justify-between gap-2"):
-                    balance_summary = ui.label().classes("font-medium")
-                    record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
+                balance_summary = ui.label().classes("font-medium")
                 totals = (
-                    ui.table(
+                    ListTable(
                         columns=columns(
                             (
                                 ("name", "Сотрудник"),
@@ -965,14 +995,25 @@ async def open_payroll(journal, call, report):
                         row_key="employee",
                         selection="single",
                         on_select=select_person,
-                        pagination=15,
+                        pagination=25,
                     )
                     .props("flat")
                     .classes("w-full")
                 )
+                totals.on_filter_change(summarize_people)
+                with totals.selection_bar():
+                    record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
+                    slip = ui.button("Квиток", icon="receipt_long",
+                                     on_click=lambda: document(totals.selected[0]["employee"]) if totals.selected else None
+                                     ).props("flat no-caps")
             with ui.tab_panel(items_tab):
+                with ui.row().classes("rag-page-tools"):
+                    action("Добавить операцию", "add", lambda: entry_editor(False), primary=True)
+                    action("Выплаты из 1С", "upload_file",
+                           lambda: payment_import(service, call, report, org.value, month.value, refresh))
+                    action("Новый вид", "playlist_add", type_editor)
                 ledger = (
-                    ui.table(
+                    ListTable(
                         columns=columns(
                             (
                                 ("name", "Сотрудник"),
@@ -991,7 +1032,7 @@ async def open_payroll(journal, call, report):
                         rows=[],
                         row_key="id",
                         selection="single",
-                        pagination=15,
+                        pagination=25,
                         on_select=lambda: remove.set_enabled(
                             bool(ledger.selected and not ledger.selected[0]["stopped"])
                         ),
@@ -999,7 +1040,13 @@ async def open_payroll(journal, call, report):
                     .props("flat wrap-cells")
                     .classes("w-full")
                 )
-                remove = ui.button("Отменить с месяца", icon="event_busy", on_click=stop).props("flat")
-        org.on_value_change(refresh)
+                with ledger.selection_bar():
+                    remove = ui.button("Отменить с месяца", icon="event_busy", on_click=stop).props("no-caps")
+        async def change_organization():
+            for table in (totals, payments, issued, ledger, tariffs, hourly):
+                table.reset_filters()
+            await refresh()
+
+        org.on_value_change(change_organization)
         month.on_value_change(refresh)
     await refresh()

@@ -10,6 +10,7 @@ from rag_catalog.core import fleet_specs
 from rag_catalog.core.fleet import ANSWERS, DEADLINES, DEALS, KINDS, RISKS, SCAN_TYPES, FleetRegister
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES
 
+from .list_table import ListTable
 from .work_shifts_admin import equipment_fields, load_shift_journal
 
 _CARD_STYLE = "background:var(--rag-surface-strong) !important; overflow-wrap:anywhere;"
@@ -431,14 +432,14 @@ def render_fleet(state):
     items = []
     organizations = {}
     with ui.column().classes("w-full gap-3 min-w-0"):
-        with ui.row().classes("w-full items-center gap-2"):
-            ui.label("Техника").classes("text-xl font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Техника").classes("rag-page-title")
             counts = ui.label().classes("rag-meta flex-1 min-w-0")
             add = ui.button("Добавить машину", icon="add", on_click=lambda: _machine_editor(
                 store, token, organizations, refresh)).props("no-caps")
             add.set_visibility(False)
-            ui.button(icon="refresh", on_click=lambda: refresh()).props("round flat").tooltip("Обновить технику")
-        with ui.row().classes("w-full items-center gap-3"):
+            ui.button("Обновить", icon="refresh", on_click=lambda: refresh()).props("flat no-caps").tooltip("Обновить технику")
+        with ui.row().classes("rag-page-tools"):
             search = ui.input("Техника или номер", on_change=lambda: apply()).props(
                 "dense outlined clearable stack-label").classes("grow w-64 max-w-full")
             filters = ui.select({"all": "Все", "late": "Просрочено", "soon": "Срок в ближайшие 30 дней",
@@ -454,9 +455,11 @@ def render_fleet(state):
         columns = [dict(name=k, field=k, label=label, align="left", sortable=True) for k, label in (
             ("name", "Техника"), ("registration", "Регистрация"), ("inspection", "Следующее ТО"),
             ("osago", "ОСАГО по"), ("kasko", "КАСКО по"), ("owner", "Собственник"), ("sale_status", "Продажа"))]
-        table = ui.table(columns=columns[:5], rows=[], row_key="id", pagination=30).props(
+        table = ListTable(columns=columns[:5], rows=[], row_key="id", pagination=25).props(
             'flat bordered wrap-cells rows-per-page-label="Строк на странице" '
             'no-data-label="Нет техники по этому отбору"').classes("w-full rag-fleet")
+        with table.selection_bar():
+            open_button = ui.button("Открыть карточку", icon="edit", on_click=lambda: open_selected()).props("no-caps")
         table.add_slot("body-cell-name", """
             <q-td :props="props" style="min-width:175px;max-width:300px">
               <q-btn v-if="props.row.private" flat no-caps dense color="primary" align="left"
@@ -471,7 +474,7 @@ def render_fleet(state):
             table.add_slot("body-cell-" + key, """
                 <q-td :props="props" style="min-width:126px">
                   <div class="fleet-key">{{ props.col.label }}</div>
-                  <div>{{ props.value ? props.value.split('-').reverse().join('.') : 'Нет данных' }}</div>
+                  <div>{{ props.value || 'Нет данных' }}</div>
                   <div :class="props.row[props.col.name + '_color']" class="text-caption">
                     {{ props.row[props.col.name + '_label'] }}
                   </div>
@@ -518,10 +521,15 @@ def render_fleet(state):
             for key in DEADLINES:
                 row[key + "_label"], row[key + "_color"] = _deadline(row[key])
             rows.append(row)
+        table.rows = rows
+        update_counts()
+
+    def update_counts():
+        rows = table.filtered_rows
         counts.set_text(f"Машин: {len(rows)} · Просрочено: {sum(r['overdue'] for r in rows)} · "
                         f"До 30 дней: {sum(r['soon'] for r in rows)}")
-        table.rows = rows
-        table.update()
+
+    table.on_filter_change(update_counts)
 
     async def refresh():
         nonlocal store, organizations
@@ -538,6 +546,7 @@ def render_fleet(state):
             sales.set_visibility(private)
             if not private:
                 sales.value = "Все"
+            table.set_selection("single" if private else None)
             table.columns = columns if private else columns[:5]
             apply()
         except Exception as exc:
@@ -547,11 +556,19 @@ def render_fleet(state):
                 apply()
                 _error(exc)
 
-    async def open_machine(event):
+    async def open_machine(mid):
+        if not any(r["id"] == mid and r["private"] for r in table.props["rows"]):
+            return
         try:
-            await _card(store, token, int(event.args), refresh)
+            await _card(store, token, int(mid), refresh)
         except Exception as exc:
             _error(exc)
 
-    table.on("open-machine", open_machine)
+    async def open_selected():
+        if table.selected:
+            await open_machine(table.selected[0]["id"])
+
+    table.on_select(lambda: open_button.set_enabled(bool(table.selected and table.selected[0]["private"])))
+    table.on_edit(open_selected)
+    table.on("open-machine", lambda e: open_machine(e.args))
     ui.timer(0, refresh, once=True)

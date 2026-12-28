@@ -148,7 +148,7 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
     page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
     select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
     select.get_by_role("button", name="Открыть реестр").click()
-    register = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Изменить строку"))
+    register = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Сохранить реестр"))
     register.get_by_role("row").filter(has_text="ПЛ-75").get_by_role("checkbox").click()
     register.get_by_role("button", name="Изменить строку").click()
     line = page.get_by_role("dialog").filter(has=page.get_by_text("Строка реестра", exact=True))
@@ -170,7 +170,18 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
     prompt.get_by_label("Причина исправления").fill("Проверить часы по объекту")
     prompt.get_by_role("checkbox").click()
     proceed.click()
-    expect(register.get_by_role("button", name="Изменить строку")).to_be_visible()
+    register.get_by_role("cell", name="ПЛ-75/1", exact=True).dblclick()
+    expect(line.get_by_label("Путевой лист", exact=True)).to_have_value("ПЛ-75/1")
+    line.get_by_role("button", name="Отмена").click()
+    register.get_by_role("button", name="История сдачи").click()
+    history = page.get_by_role("dialog").filter(has=page.get_by_text("История сдачи", exact=True)).last
+    history.get_by_role("row").filter(has_text="Проверить часы по объекту").get_by_role("checkbox").click()
+    expect(history.get_by_role("button", name="Версия не сдана")).to_be_disabled()
+    history.get_by_role("row").filter(has=page.get_by_text("Сдан", exact=True)).get_by_role("checkbox").click()
+    with page.expect_download() as archived:
+        history.get_by_role("button", name="Сданная версия").click()
+    assert any(cell.value == "ПЛ-75/1" for row in downloaded_book(archived).active for cell in row)
+    history.get_by_role("button", name="Закрыть", exact=True).click()
     register.get_by_role("button", name="Закрыть").click()
     select.get_by_role("button", name="Книга реестров за месяц").click()
     preview = page.get_by_role("dialog").filter(has_text="Книга реестров ·")
@@ -224,7 +235,8 @@ def test_month_book_preview_filters_issuers_and_exports_visible_registers(office
     for issuer, partner, number in docs:
         row = rows.filter(has_text=partner)
         expect(row).to_contain_text(issuer)
-        row.get_by_role("button", name="Состав", exact=True).click()
+        row.get_by_role("checkbox").click()
+        preview.get_by_role("button", name="Состав", exact=True).click()
         details = page.get_by_role("dialog").filter(has=page.get_by_text(number, exact=True))
         expect(details.get_by_role("row").filter(has_text="ПЛ-45")).to_have_count(1)
         details.get_by_role("button", name="Закрыть", exact=True).click()
@@ -243,6 +255,16 @@ def test_month_book_preview_filters_issuers_and_exports_visible_registers(office
     assert exported_registers() == [docs[1]]
     preview.get_by_label("Исполнитель", exact=True).click()
     page.get_by_role("option", name="Все исполнители", exact=True).click()
+    expect(rows).to_have_count(2)
+    preview.get_by_role("button", name="Сортировать: Контрагент").click()
+    expect(rows.first).to_contain_text("Заказчик 451")
+    preview.get_by_role("button", name="Фильтр: Контрагент").click()
+    option = page.get_by_role("option", name="Заказчик 451", exact=True)
+    expect(option.locator(".rag-filter-count")).to_have_text("1")
+    option.click()
+    expect(preview.get_by_text("Реестров: 1 · Смен: 1", exact=False)).to_be_visible()
+    assert exported_registers() == [docs[0]]
+    preview.get_by_role("button", name="Сбросить фильтры").click()
     expect(rows).to_have_count(2)
 
 
@@ -270,6 +292,7 @@ def test_review_draft_month_edit_and_reopen_waybill(office, pages):
     preview = page.get_by_role("dialog").filter(has_text="Предварительный реестр")
     expect(preview.get_by_text("Черновик", exact=True)).to_be_visible()
     expect(preview.get_by_text("Заказчику: 3 ч", exact=False)).to_be_visible()
+    preview.get_by_role("row").filter(has_text="ПЛ-38").get_by_role("checkbox").click()
     preview.get_by_role("button", name="Открыть путевой лист").click()
     choice = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Открыть бланк"))
     choice.get_by_label("Бланк", exact=True).click()

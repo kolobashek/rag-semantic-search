@@ -10,6 +10,7 @@ from rag_catalog.core.shift_operations import CATEGORIES, LICENCES, MARKS, UTM_L
 from rag_catalog.core.shift_payroll import PAY_DAYS, MonthlyPayroll, suggested_day
 from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
 
+from .list_table import ListTable
 from .shift_comments import comment_button, show_comments
 from .state import _get_auth_db
 
@@ -23,11 +24,14 @@ FIELD_LABELS = dict(employee="Логин", employee_name="Фактически �
                     break_minutes="Перерывы, мин", status="Статус", deleted="Удалена")
 
 
-def event_signature(event):
+def _event_author(event):
     login = event["actor"]
     name = event["actor_name"]
-    author = f"{name} ({login})" if name != login else login
-    return f"{author} · {event['created_at'][:19].replace('T', ' ')} UTC"
+    return f"{name} ({login})" if name != login else login
+
+
+def event_signature(event):
+    return f"{_event_author(event)} · {event['created_at'][:19].replace('T', ' ')} UTC"
 
 
 def shift_signatures(events):
@@ -162,12 +166,20 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
         return
     editing = {}
     periods = []
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
-        ui.label("Периоды работы").classes("text-lg font-semibold")
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl"):
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Периоды работы").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         person = ui.select(names, label="Сотрудник", with_input=True,
                            value=employee if employee in names else None).classes("w-full")
         person.set_enabled(employee is None)
-        history = ui.column().classes("w-full gap-1")
+        columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
+            ("employer", "Работодатель"), ("hired_on", "Принят"), ("dismissed_on", "Уволен"))]
+        history = ListTable(columns=columns, rows=[], row_key="id", selection="single", pagination=15).classes("w-full").props(
+            'flat wrap-cells no-data-label="Нет периодов работы"')
+        if not employers:
+            ui.label("В справочнике нет действующих организаций для путевых листов.")
         ui.separator()
         title = ui.label("Новый период").classes("font-semibold")
         employer = ui.select(employers, label="Работодатель").classes("w-full")
@@ -190,10 +202,19 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
             cancel_edit.set_visibility(bool(period))
             save_button.set_enabled(bool(person.value and options))
 
+        def edit_selected():
+            if history.selected:
+                form(history.selected[0])
+                history.selected = []
+
+        with history.selection_bar():
+            ui.button("Изменить период", icon="edit", on_click=edit_selected).props("no-caps")
+        history.on_edit(edit_selected)
+
         async def load():
             nonlocal periods
             key = person.value
-            history.clear()
+            history.update_rows([])
             save_button.disable()
             try:
                 rows = await call(journal.employment_periods, org, key) if key else []
@@ -203,18 +224,7 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
             if key != person.value:
                 return
             periods = rows
-            with history:
-                if key and not rows:
-                    ui.label("Нет периодов работы").classes("text-sm")
-                for period in rows:
-                    with ui.row().classes("w-full items-center gap-2"):
-                        with ui.column().classes("flex-1 min-w-0 gap-0"):
-                            ui.label(period["employer"]).classes("break-words")
-                            ui.label(_period_dates(period)).classes("text-sm")
-                        ui.button(icon="edit", on_click=lambda p=period: form(p)).props(
-                            'flat round aria-label="Изменить период"').tooltip("Изменить период")
-                if not employers:
-                    ui.label("В справочнике нет действующих организаций для путевых листов.")
+            history.update_rows(rows)
             form()
 
         async def save():
@@ -233,7 +243,6 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
                 save_button.enable()
 
         with ui.row().classes("w-full justify-end"):
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
             cancel_edit = ui.button("Новый период", on_click=lambda: form()).props("flat")
             save_button = ui.button("Сохранить период", icon="save", on_click=save)
         person.on_value_change(load)
@@ -635,7 +644,7 @@ def _edit_equipment_group(journal, call, rows, refresh, report):
 async def show_shift_administration(state, journal):
     if journal is None:
         return
-    offset = 0
+    loading_history = False
 
     async def call(method, *args, **kwargs):
         return await run.io_bound(method, state.auth_token, *args, **kwargs)
@@ -795,103 +804,131 @@ async def show_shift_administration(state, journal):
         except Exception as exc:
             report(exc)
 
-    async def refresh_history(delta=0):
-        nonlocal offset
-        offset = max(0, offset + delta * 50)
+    actions = {**STATUS_LABELS, "create": "Создание", "edit": "Изменение",
+               "delete": "Удаление", "restore": "Восстановление"}
+
+    async def refresh_history():
+        nonlocal loading_history
+        if loading_history:
+            return
+        loading_history = True
         try:
-            result = await call(journal.audit, offset=offset)
-            events.clear()
-            with events:
-                for event in result["rows"]:
-                    action = {**STATUS_LABELS, "create": "Создание", "edit": "Изменение",
-                              "delete": "Удаление", "restore": "Восстановление"}[event["action"]]
-                    with ui.expansion(f"№{event['shift_id']} · {action} · {event_signature(event)}").classes("w-full"):
-                        if event["reason"]:
-                            ui.label(event["reason"]).classes("break-words")
-                        show_shift_history(event)
-            page.set_text(f"{offset + 1 if result['count'] else 0}–{min(offset + 50, result['count'])} из {result['count']}")
-            previous.set_enabled(offset > 0)
-            following.set_enabled(offset + 50 < result["count"])
+            rows = await call(journal.audit_index)
+            events.update_rows([dict(id=r["id"], shift_id=r["shift_id"], author=_event_author(r),
+                                     action=actions.get(r["action"], r["action"]), created_at=r["created_at"][:19])
+                                for r in rows])
+        except Exception as exc:
+            events.update_rows([])
+            report(exc)
+        finally:
+            loading_history = False
+
+    async def show_event():
+        if not events.selected:
+            return
+        try:
+            event = await call(journal.audit_event, events.selected[0]["id"])
         except Exception as exc:
             report(exc)
+            return
+        with ui.dialog() as details, ui.card().classes("w-full max-w-2xl"):
+            with ui.row().classes("rag-page-heading"):
+                action = actions.get(event["action"], event["action"])
+                ui.label(f"Смена №{event['shift_id']} · {action}").classes("rag-page-title")
+                with ui.row().classes("rag-page-actions"):
+                    ui.button("Закрыть", on_click=details.close).props("flat no-caps")
+            ui.label(event_signature(event)).classes("break-words")
+            if event["reason"]:
+                ui.label(event["reason"]).classes("break-words")
+            show_shift_history(event)
+        details.open()
+
+    async def switch_tab(event):
+        if event.value == history_tab.props["name"]:
+            await refresh_history()
 
     def columns(fields):
         return [dict(name=key, field=key, label=label, align="left", sortable=True) for key, label in fields]
 
-    def double_click(table, key, open_card):
-        def open_row(event):
-            row = next((r for r in table.rows if r[key] == event.args), None)
-            if row:
-                return open_card(row)
-        table.on("rowDblclick", open_row, js_handler=f"""(event, row) => {{
-            if (!event.target.closest('button,.q-checkbox')) emit(row.{key})
-        }}""")
+    async def edit_employee():
+        if staff.selected:
+            await employee_editor(staff.selected[0])
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-5xl").style("background: var(--rag-surface-strong)"):
-        ui.label("Справочники смен").classes("text-xl")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Справочники смен").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         with ui.tabs().classes("w-full") as tabs:
             references_tab = ui.tab("Техника и организации")
             employees_tab = ui.tab("Сотрудники")
             history_tab = ui.tab("История всех путевых")
         with ui.tab_panels(tabs, value=references_tab).classes("w-full").style("max-height: 65vh; overflow-y: auto"):
             with ui.tab_panel(references_tab):
-                with ui.row().classes("w-full items-center gap-2"):
+                with ui.row().classes("rag-page-tools"):
                     ref_kind = ui.select({"": "Все справочники", **REFERENCE_LABELS}, value="",
                                          label="Тип записи", on_change=filter_references).classes("w-48")
                     find_ref = ui.input("Название или номер", on_change=filter_references).props("clearable debounce=150").classes("grow min-w-44")
                     ui.button("Добавить запись", icon="add", on_click=lambda: reference_editor()).props("no-caps")
-                    edit_refs = ui.button("Изменить", icon="edit", on_click=edit_selected).props("outline no-caps")
-                    comments = ui.button(icon="forum", on_click=lambda: directory_comments()).props(
-                        'flat aria-label="Комментарии к записи"').tooltip("Комментарии к записи")
                     ui.button(icon="refresh", on_click=refresh_references).props("flat").tooltip("Обновить справочники")
                 scope_fields = (("org_name", "Журнал"),) if len(organizations)>1 else ()
-                refs = ui.table(columns=columns((*scope_fields, ("kind_label", "Справочник"), ("display_name", "Название"),
+                refs = ListTable(columns=columns((*scope_fields, ("kind_label", "Справочник"), ("display_name", "Название"),
                                                ("category_label", "Категория техники"), ("permit_label", "Права"), ("state", "Статус"))),
                                 rows=[], row_key="id", selection="multiple", on_select=selection_changed,
                                 pagination=15).classes("w-full").props("flat wrap-cells")
-                double_click(refs, "id", reference_editor)
+                with refs.selection_bar():
+                    edit_refs = ui.button("Изменить", icon="edit", on_click=edit_selected).props("outline no-caps")
+                    comments = ui.button(icon="forum", on_click=lambda: directory_comments()).props(
+                        'flat aria-label="Комментарии к записи"').tooltip("Комментарии к записи")
+                refs.on_edit(edit_selected)
                 selection_changed()
             with ui.tab_panel(employees_tab):
-                ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props("clearable debounce=150").classes("w-full")
-                with ui.row():
+                with ui.row().classes("rag-page-tools"):
+                    ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props(
+                        "clearable debounce=150").classes("grow min-w-44")
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
+                    ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
+                    show_archive = ui.checkbox("Показать архив", on_change=refresh_employees)
+                staff = ListTable(columns=columns((("login", "Логин"), ("display_name", "ФИО"),
+                                                   ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
+                                                   ("state", "Статус"))),
+                                 rows=[], row_key="username", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
+                with staff.selection_bar():
                     ui.button(icon="forum", on_click=lambda: directory_comments(True)).props(
                         'flat aria-label="Комментарии к сотруднику"').tooltip("Комментарии к сотруднику")
                     ui.button("Периоды работы", icon="date_range", on_click=periods_editor).props("flat")
                     ui.button("Допуски",icon="badge",on_click=edit_categories).props("flat")
-                    ui.button(icon="edit", on_click=lambda: employee_editor(staff.selected[0]) if staff.selected else None).props(
+                    ui.button(icon="edit", on_click=edit_employee).props(
                         "flat aria-label='Изменить сотрудника'").tooltip("Изменить или архивировать сотрудника")
-                    ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
-                    show_archive = ui.checkbox("Показать архив", on_change=refresh_employees)
-                staff = ui.table(columns=columns((("login", "Логин"), ("display_name", "ФИО"),
-                                                   ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
-                                                   ("state", "Статус"))),
-                                 rows=[], row_key="username", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
-                double_click(staff, "username", employee_editor)
+                staff.on_edit(edit_employee)
             with ui.tab_panel(history_tab):
-                ui.button(icon="refresh", on_click=lambda: refresh_history()).props("flat").tooltip("Обновить историю")
-                events = ui.column().classes("w-full")
-                with ui.row().classes("items-center"):
-                    previous = ui.button(icon="chevron_left", on_click=lambda: refresh_history(-1)).props("flat").tooltip("Предыдущая страница")
-                    page = ui.label()
-                    following = ui.button(icon="chevron_right", on_click=lambda: refresh_history(1)).props("flat").tooltip("Следующая страница")
-        ui.button("Закрыть", on_click=dialog.close).props("flat")
+                with ui.row().classes("rag-page-tools"):
+                    ui.button("Обновить историю", icon="refresh", on_click=refresh_history).props("flat no-caps")
+                events = ListTable(columns=columns((("shift_id", "№ смены"), ("action", "Действие"),
+                                                     ("author", "Автор"), ("created_at", "Дата и время (UTC)"))),
+                                   rows=[], row_key="id", selection="single", pagination=50).classes("w-full").props("flat wrap-cells")
+                with events.selection_bar():
+                    ui.button("Открыть изменение", icon="history", on_click=show_event).props("no-caps")
+                events.on_edit(show_event)
+        tabs.on_value_change(switch_tab)
     dialog.open()
     await refresh_references()
     await refresh_employees()
-    await refresh_history()
 
 
 async def show_month_sheet(journal, call, report):
     if journal is None:
         return
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-5xl"):
-        ui.label("Табель фактической работы").classes("text-lg")
-        with ui.row().classes("items-center"):
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Табель фактической работы").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+        with ui.row().classes("rag-page-tools"):
             month = ui.input("Месяц",value=date.today().strftime("%Y-%m")).props("type=month")
             attendance = ui.checkbox("Только явки без техники")
         cols = [(k,k) for k in ("Сотрудник","Вид времени","Дни и часы","Часы","Подтверждено, ч")]
-        table = ui.table(columns=[dict(name=str(i),label=label,field=str(i),align="left") for i,(_,label) in enumerate(cols)],
+        table = ListTable(columns=[dict(name=str(i),label=label,field=str(i),align="left") for i,(_,label) in enumerate(cols)],
                          rows=[],row_key="employee",pagination=20).props("flat wrap-cells").classes("w-full")
         async def refresh():
             request = month.value, attendance.value
@@ -912,6 +949,5 @@ async def show_month_sheet(journal, call, report):
                 report(exc)
         month.on_value_change(refresh)
         attendance.on_value_change(refresh)
-        ui.button("Закрыть",on_click=dialog.close).props("flat")
     dialog.open()
     await refresh()

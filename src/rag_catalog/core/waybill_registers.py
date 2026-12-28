@@ -502,7 +502,7 @@ class WaybillRegisters:
         return sorted(documents.values(), key=lambda d: (d["organization"].casefold(), d["partner"].casefold(),
                                                          d["partner"]))
 
-    def month_book(self, token, organization_id, month, *, issuer=None, expected=None):
+    def month_book(self, token, organization_id, month, *, issuer=None, expected=None, indices=None):
         def selected(docs):
             if issuer is None:
                 return docs
@@ -517,6 +517,13 @@ class WaybillRegisters:
             if issuer is not None:
                 raise ValueError("У выбранного исполнителя за этот месяц нет реестров.")
             raise ValueError("За этот месяц нет реестров и подтверждённых смен с контрагентом.")
+        # Indices refer to the issuer's verified preview, in the order of the filtered table.
+        if indices is not None:
+            if (expected is None or not isinstance(indices, list) or not indices
+                    or any(type(i) is not int or not 0 <= i < len(documents) for i in indices)
+                    or len(indices) != len(set(indices))):
+                raise ValueError("Проверьте выбор реестров в книге.")
+            documents = [documents[i] for i in indices]
         return _workbook(documents, monthly=True)
 
 

@@ -10,6 +10,7 @@ from nicegui import run, ui
 
 from rag_catalog.core.usage_analytics import UsageAnalyticsDB, analytics_path, collector
 
+from .list_table import ListTable
 from .usage_api import require_user
 
 SCREEN_LABELS = {"search": "Поиск", "explorer": "Файлы", "shifts": "Диспетчерская", "fleet": "Техника", "payroll": "Зарплата", "jobs": "Задачи",
@@ -145,7 +146,7 @@ def render_usage_panel(state):
 
     def table(title, rows, columns, *, errors=False):
         ui.label(title).classes("text-base font-semibold mt-3")
-        element = ui.table(columns=[dict(name=key, field=key, label=label, align="left", sortable=True)
+        element = ListTable(columns=[dict(name=key, field=key, label=label, align="left", sortable=True)
                                     for key, label in columns], rows=_display_rows(rows),
                            pagination=10).classes("w-full max-w-full").props("flat bordered wrap-cells")
         if errors:

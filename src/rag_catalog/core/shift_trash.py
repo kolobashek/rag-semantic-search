@@ -34,6 +34,13 @@ class ShiftTrash:
         self.journal = journal
 
     def list(self, token: str, *, organization_id: str, query: str = "", offset: int = 0, limit: int = 50) -> dict:
+        return self._list(token, organization_id, query, offset, limit, summary=False)
+
+    def summary(self, token: str, *, organization_id: str, query: str = "") -> list[dict]:
+        """All recoverable keys and visible fields, without cargo or other shift details."""
+        return self._list(token, organization_id, query, 0, 50, summary=True)["rows"]
+
+    def _list(self, token, organization_id, query, offset, limit, *, summary):
         user = self.journal._user(token)
         if not _manager(user, organization_id):
             raise PermissionError("Корзина доступна диспетчеру организации")
@@ -55,12 +62,17 @@ class ShiftTrash:
                               || ' ' || s.organization || ' ' || coalesce(e.actor,'')
                               || ' ' || coalesce(e.actor_name,'')), ?) > 0"""
                 params.append(query.strip().casefold())
-            count = conn.execute("SELECT count(*) " + source, params).fetchone()[0]
-            rows = [_journal_row(row) for row in conn.execute(
-                """SELECT s.*, coalesce(e.actor,'') AS actor, coalesce(e.actor_name,'') AS actor_name,
-                          s.updated_at AS deleted_at, trash_expiry(s.updated_at) AS expires_at """
-                + source + " ORDER BY s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?", (*params, limit, offset)
-            )]
+            fields = ("s.id,s.revision,s.work_date,s.shift_number,s.employee_name,s.waybill_number,s.equipment,s.workplace"
+                      if summary else "s.*")
+            sql = (f"SELECT {fields}, coalesce(e.actor,'') AS actor, coalesce(e.actor_name,'') AS actor_name, "
+                   "s.updated_at AS deleted_at, trash_expiry(s.updated_at) AS expires_at "
+                   + source + " ORDER BY s.updated_at DESC, s.id DESC")
+            if summary:
+                rows = [dict(row) for row in conn.execute(sql, params)]
+                count = len(rows)
+            else:
+                count = conn.execute("SELECT count(*) " + source, params).fetchone()[0]
+                rows = [_journal_row(row) for row in conn.execute(sql + " LIMIT ? OFFSET ?", (*params, limit, offset))]
         self.journal._resolve_legacy_authors(row for row in rows if row["actor"])
         for row in rows:
             row["deleted_by"] = row.pop("actor")

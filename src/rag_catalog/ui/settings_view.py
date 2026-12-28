@@ -30,6 +30,7 @@ from .helpers import (
     _cd_get_service,
     _telegram_deeplink,
 )
+from .list_table import ListTable
 from .state import (
     CONFIG_PATH_KEYS,
     PageState,
@@ -388,7 +389,7 @@ def render_settings_screen(
             if not rows:
                 ui.label("Привязанных Telegram chat_id пока нет.").classes("rag-meta")
                 return
-            ui.table(
+            ListTable(
                 rows=rows,
                 columns=[
                     {"name": "username", "label": "Пользователь", "field": "username"},
@@ -759,7 +760,7 @@ def render_settings_screen(
 
             s3_summary_row = ui.row().classes("w-full items-center gap-2")
             with s3_summary_row:
-                s3_chip_label = ui.label("").classes("rag-meta text-xs bg-indigo-50 px-2 py-1 rounded")
+                s3_chip_label = ui.label("").classes("rag-meta text-xs rag-info-tint px-2 py-1 rounded")
 
             with ui.dialog() as s3_dialog, ui.card().classes("w-full max-w-lg gap-3 p-4"):
                 ui.label("S3 / MinIO настройки").classes("text-lg font-semibold")
@@ -786,9 +787,9 @@ def render_settings_screen(
             with s3_summary_row:
                 btn_s3_configure = ui.button("Настроить S3 / MinIO...", icon="settings", on_click=s3_dialog.open).props("outline dense size=sm")  # noqa: F841
 
-            with ui.element("div").classes("w-full p-3 rounded border border-indigo-900/20 bg-indigo-950/10"):
+            with ui.element("div").classes("w-full p-3 rounded border rag-info-line rag-info-tint"):
                 with ui.row().classes("w-full items-center gap-2"):
-                    ui.icon("folder", size="18px").classes("text-indigo-400")
+                    ui.icon("folder", size="18px").classes("rag-info-text")
                     ui.label("Рабочая директория").classes("font-semibold text-sm")
                     ui.space()
                     ui.button(
@@ -804,10 +805,10 @@ def render_settings_screen(
 
             ui.separator()
             with ui.row().classes("w-full items-center gap-2"):
-                ui.icon("scanner", size="18px").classes("text-indigo-400")
+                ui.icon("scanner", size="18px").classes("rag-info-text")
                 ui.label("Источники импорта").classes("font-semibold text-sm")
                 ui.space()
-                import_sources_refresh_btn = ui.button(icon="refresh").props("flat dense round size=sm").classes("text-indigo-400")
+                import_sources_refresh_btn = ui.button(icon="refresh").props("flat dense round size=sm").classes("rag-info-text")
                 import_sources_refresh_btn.tooltip("Обновить источники")
             ui.label(
                 "Подключайте сетевые папки сканеров и внешних систем как входящие каналы. "
@@ -830,10 +831,10 @@ def render_settings_screen(
 
             ui.separator()
             with ui.row().classes("w-full items-center gap-2"):
-                ui.icon("lock", size="18px").classes("text-indigo-400")
+                ui.icon("lock", size="18px").classes("rag-info-text")
                 ui.label("Доступы Cloud Drive").classes("font-semibold text-sm")
                 ui.space()
-                acl_refresh_btn = ui.button(icon="refresh").props("flat dense round size=sm").classes("text-indigo-400")
+                acl_refresh_btn = ui.button(icon="refresh").props("flat dense round size=sm").classes("rag-info-text")
                 acl_refresh_btn.tooltip("Обновить права")
             ui.label(
                 "Выдавайте доступ к папке или файлу пользователю, группе, роли или всем. "
@@ -882,7 +883,7 @@ def render_settings_screen(
 
             ui.separator()
             with ui.row().classes("w-full items-center gap-2"):
-                ui.icon("schedule", size="18px").classes("text-indigo-400")
+                ui.icon("schedule", size="18px").classes("rag-info-text")
                 ui.label("Автосинхронизация").classes("font-semibold text-sm")
             ui.label(
                 "Фоновый таймер автоматически добавляет новые и изменённые файлы в реестр. "
@@ -955,7 +956,7 @@ def render_settings_screen(
                     with ui.row().classes("w-full items-center gap-2"):
                         ui.label(title).classes("font-semibold text-sm")
                         ui.space()
-                        ui.button(icon="refresh", on_click=lambda: _schedule_async(refresh_registry_stats)).props("flat dense round size=sm").classes("text-indigo-400").tooltip("Обновить статистику")
+                        ui.button(icon="refresh", on_click=lambda: _schedule_async(refresh_registry_stats)).props("flat dense round size=sm").classes("rag-info-text").tooltip("Обновить статистику")
                     if not stats_obj:
                         with ui.element("div").classes("cd-empty-state w-full"):
                             ui.icon("cloud_off", size="28px").classes("opacity-30")
@@ -969,7 +970,7 @@ def render_settings_screen(
                             ("pending",     "Jobs",   f"{int(getattr(stats_obj, 'pending_jobs', 0)):,}".replace(",", " ")),
                         ]:
                             with ui.column().classes("rag-card p-2 gap-0 items-center min-w-20 flex-1"):
-                                ui.icon(icon_name, size="18px").classes("text-indigo-400")
+                                ui.icon(icon_name, size="18px").classes("rag-info-text")
                                 ui.label(val).classes("text-base font-semibold leading-tight")
                                 ui.label(lbl).classes("rag-meta text-xs")
                     root_path = str(getattr(stats_obj, "root_path", "") or "")
@@ -1126,7 +1127,7 @@ def render_settings_screen(
                                 ui.label(catalog_src).classes("rag-path text-xs truncate")
                             if total_files > 0:
                                 ratio = max(0.0, min(1.0, imported_files / total_files))
-                                ui.linear_progress(value=ratio, size="4px", show_value=False).classes("w-full my-1").props("color=indigo")
+                                ui.linear_progress(value=ratio, size="4px", show_value=False).classes("w-full my-1").props("color=primary")
                                 ui.label(f"{imported_files:,} / {total_files:,} файлов ({round(ratio * 100)}%)".replace(",", " ")).classes("rag-meta text-xs")
                             elif imported_files:
                                 ui.label(f"{imported_files:,} файлов".replace(",", " ")).classes("rag-meta text-xs")
@@ -1200,7 +1201,7 @@ def render_settings_screen(
                         icon_name, css_cls, label_ru = status_meta.get(status, ("help", "cd-status-cancelled", status or "Статус"))
                         with ui.element("div").classes("cd-jobs-card w-full"):
                             with ui.row().classes("w-full items-center gap-2"):
-                                ui.icon("scanner", size="18px").classes("text-indigo-400")
+                                ui.icon("scanner", size="18px").classes("rag-info-text")
                                 ui.label(str(source.get("name") or "Источник")).classes("text-sm font-medium truncate")
                                 ui.space()
                                 if enabled:
@@ -1281,7 +1282,7 @@ def render_settings_screen(
                         access = str(permission.get("access_level") or "").strip().lower()
                         with ui.element("div").classes("cd-jobs-card w-full"):
                             with ui.row().classes("w-full items-center gap-2"):
-                                ui.icon("lock", size="18px").classes("text-indigo-400")
+                                ui.icon("lock", size="18px").classes("rag-info-text")
                                 subject_name = acl_group_labels.get(subject_id, subject_id) if subject_type == "group" else subject_id
                                 ui.label(f"{_ACL_SUBJECT_LABELS.get(subject_type, subject_type)}: {subject_name}").classes("text-sm font-medium truncate")
                                 ui.space()
@@ -1873,7 +1874,7 @@ def render_settings_screen(
                     ui.button("Закрыть", on_click=_install_dlg.close).props("flat dense")
 
                 with ui.row().classes("gap-2 items-start mt-1"):
-                    ui.icon("info", size="16px").classes("text-indigo-400 mt-0.5")
+                    ui.icon("info", size="16px").classes("rag-info-text mt-0.5")
                     ui.label(
                         "При первом запуске клиент откроет браузер — войдите в RAG Catalog "
                         "обычным способом и введите код подтверждения. Токен сохранится автоматически."
@@ -1899,7 +1900,7 @@ def render_settings_screen(
             with ui.row().classes("w-full justify-end"):
                 ui.button(
                     "Скачать клиент пар папок", icon="download", on_click=open_install_dialog
-                ).props("outline dense").classes("text-indigo-400")
+                ).props("outline dense").classes("rag-info-text")
 
             ui.separator()
 
@@ -1953,7 +1954,7 @@ def render_settings_screen(
                         for client in clients:
                             status = str(client.get("status") or "offline")
                             with ui.row().classes("rag-explorer-item w-full p-2 items-center gap-3"):
-                                ui.icon("computer", size="20px").classes("text-indigo-400")
+                                ui.icon("computer", size="20px").classes("rag-info-text")
                                 with ui.column().classes("flex-1 min-w-0 gap-0"):
                                     ui.label(str(client.get("display_name") or client.get("device_id") or "Sync client")).classes("text-sm font-medium truncate")
                                     ui.label(
@@ -1979,7 +1980,7 @@ def render_settings_screen(
                     with ui.column().classes("w-full gap-2"):
                         for pair in pairs:
                             with ui.row().classes("rag-explorer-item w-full p-2 items-center gap-3"):
-                                ui.icon("folder_copy", size="20px").classes("text-indigo-400")
+                                ui.icon("folder_copy", size="20px").classes("rag-info-text")
                                 with ui.column().classes("flex-1 min-w-0 gap-0"):
                                     ui.label(str(pair.get("local_path") or "(не задано)")).classes("text-sm font-medium truncate")
                                     cloud_path = str(pair.get("cloud_path") or "")
@@ -2378,7 +2379,7 @@ def render_settings_screen(
         with ui.column().classes("rag-desktop-settings flex-none gap-1").style(
             "width:220px; min-width:220px; border-right:1px solid #e5e7eb; padding-right:12px; margin-right:16px"
         ):
-            ui.label("Настройки").classes("text-xl font-semibold mb-2")
+            ui.label("Настройки").classes("rag-page-title mb-2")
             # type=search prevents credential autofill in all major browsers;
             # form[autocomplete=off] adds an extra layer for older browsers
             with ui.element("form").props('autocomplete="off"').style("width:100%;margin:0"):

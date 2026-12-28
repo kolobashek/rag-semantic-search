@@ -42,6 +42,32 @@ def delete(journal, row, token="dispatcher"):
     return row["id"], row["revision"] + 1
 
 
+def test_complete_trash_and_history_indexes_hide_other_scopes_and_snapshots(journal):
+    trash = ShiftTrash(journal)
+    versions = [delete(journal, create(journal, str(i))) for i in range(51)]
+    south = delete(journal, create(journal, "south", organization="Юг", employee="other"), "other")
+    rows = trash.summary("dispatcher", organization_id="north")
+    assert [(r["id"], r["revision"]) for r in rows] == versions[::-1]
+    assert all("cargo_lines" not in r and "comment" not in r for r in rows)
+    assert trash.summary("dispatcher", organization_id="north", query="машина 0") == [rows[-1]]
+    with pytest.raises(PermissionError):
+        trash.summary("dispatcher", organization_id="south")
+    events = journal.audit_index("dispatcher")
+    assert len(events) == 102
+    assert {e["shift_id"] for e in events} == {v[0] for v in versions}
+    assert all("snapshot" not in e and "changes" not in e for e in events)
+    expected = journal.audit("dispatcher", offset=100)["rows"][0]
+    assert expected["id"] == events[100]["id"]
+    assert journal.audit_event("dispatcher", expected["id"]) == expected
+    other = next(r for r in journal.audit_index("admin") if r["shift_id"] == south[0])
+    with pytest.raises(PermissionError):
+        journal.audit_event("dispatcher", other["id"])
+    with pytest.raises(PermissionError):
+        journal.audit_index("driver")
+    with pytest.raises(PermissionError):
+        journal.audit_event("driver", expected["id"])
+
+
 def test_listing_scope_filters_pagination_and_last_deleter(journal):
     trash = ShiftTrash(journal)
     a, b = [create(journal, number) for number in ("17", "18")]

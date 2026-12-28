@@ -553,6 +553,10 @@ def _install_css(initial_theme: str = "light") -> None:
           font-weight: 700;
           letter-spacing: .08em;
         }
+        .rag-explorer-commandbar, .rag-explorer-v2-layout {
+          --q-primary: var(--rag-action);
+          --rag-hover: color-mix(in srgb, var(--rag-action) 8%, var(--rag-surface));
+        }
         .rag-explorer-v2-layout {
           display: grid;
           grid-template-columns: minmax(220px, 260px) minmax(0, 1fr) minmax(220px, 280px);
@@ -878,8 +882,8 @@ def _install_css(initial_theme: str = "light") -> None:
           line-height: 1.2;
         }
         .rag-tree-button.active {
-          background: color-mix(in srgb, var(--rag-accent) 14%, transparent);
-          color: var(--rag-accent) !important;
+          background: color-mix(in srgb, var(--rag-action) 14%, transparent);
+          color: var(--rag-action) !important;
           font-weight: 700;
         }
         .rag-tree-button.ancestor {
@@ -896,7 +900,7 @@ def _install_css(initial_theme: str = "light") -> None:
           box-sizing: border-box;
         }
         .rag-tree-row.active {
-          background: color-mix(in srgb, var(--rag-accent) 14%, transparent);
+          background: color-mix(in srgb, var(--rag-action) 14%, transparent);
         }
         .rag-tree-row.ancestor {
           background: color-mix(in srgb, var(--rag-surface) 55%, transparent);
@@ -925,7 +929,7 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .rag-tree-row.active .rag-tree-label,
         .rag-tree-row.active .rag-tree-label .q-icon {
-          color: var(--rag-accent) !important;
+          color: var(--rag-action) !important;
         }
         .rag-breadcrumbs {
           min-width: 0;
@@ -1017,8 +1021,8 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .cd-drop-zone .q-uploader:hover,
         .cd-drop-zone .q-uploader--dnd {
-          border-color: var(--rag-accent);
-          background: rgba(61, 99, 255, 0.04);
+          border-color: var(--rag-action);
+          background: color-mix(in srgb, var(--rag-action) 8%, var(--rag-surface));
         }
         /* Context-menu hover highlight */
         .q-menu .q-item.text-negative:hover { background: rgba(220, 38, 38, 0.08); }
@@ -1094,12 +1098,10 @@ def _install_css(initial_theme: str = "light") -> None:
           border-color: rgba(59, 130, 246, 0.3);
           box-shadow: 0 10px 20px -10px rgba(59, 130, 246, 0.15);
         }
-        .rag-explorer-item.selected,
-        .rag-file-table-row.selected,
         .rag-explorer-item:has(.rag-select-checkbox .q-checkbox__inner--truthy),
         .rag-file-table-row:has(.rag-select-checkbox .q-checkbox__inner--truthy) {
-          border-color: color-mix(in srgb, var(--rag-accent) 55%, var(--rag-border));
-          background: color-mix(in srgb, var(--rag-accent) 10%, var(--rag-surface));
+          border-color: color-mix(in srgb, var(--rag-action) 55%, var(--rag-border));
+          background: color-mix(in srgb, var(--rag-action) 10%, var(--rag-surface));
         }
         .rag-explorer-item.system {
           opacity: .55;
@@ -1206,13 +1208,17 @@ def _install_css(initial_theme: str = "light") -> None:
           opacity: 1 !important;
           pointer-events: auto !important;
         }
+        .rag-select-checkbox .q-checkbox__inner--truthy,
         .rag-select-page-checkbox.rag-select-partial .q-checkbox__inner {
-          color: var(--rag-accent);
+          color: var(--rag-action);
+        }
+        .rag-select-checkbox .q-checkbox__inner--truthy .q-checkbox__svg {
+          color: var(--rag-surface);
         }
         .rag-select-page-checkbox.rag-select-partial .q-checkbox__bg {
           position: relative;
-          background: var(--rag-accent);
-          border-color: var(--rag-accent);
+          background: var(--rag-action);
+          border-color: var(--rag-action);
         }
         .rag-select-page-checkbox.rag-select-partial .q-checkbox__svg {
           display: none;
@@ -1225,7 +1231,7 @@ def _install_css(initial_theme: str = "light") -> None:
           top: 50%;
           height: 2px;
           border-radius: 999px;
-          background: white;
+          background: var(--rag-surface);
           transform: translateY(-50%);
         }
         .rag-file-select-icon {
@@ -1274,7 +1280,7 @@ def _install_css(initial_theme: str = "light") -> None:
           transform: translateX(-50%);
           min-height: 32px;
           padding: 4px 7px;
-          border: 1px solid color-mix(in srgb, var(--rag-accent) 42%, var(--rag-border));
+          border: 1px solid color-mix(in srgb, var(--rag-action) 42%, var(--rag-border));
           border-radius: 999px;
           background: color-mix(in srgb, var(--rag-surface) 92%, transparent);
           color: var(--rag-text);
@@ -1492,7 +1498,7 @@ def _install_css(initial_theme: str = "light") -> None:
           }
           .rag-explorer-folder-search,
           .rag-explorer-sort-label,
-          .rag-explorer-actionline .q-field {
+          .rag-explorer-actionline .q-field:not(.rag-trash-search) {
             display: none !important;
           }
           .rag-index-layout,
@@ -1801,7 +1807,7 @@ def _install_css(initial_theme: str = "light") -> None:
         .rag-btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
         .rag-btn-icon { padding: 7px; border-radius: 8px; }
         .rag-btn-primary {
-          background: var(--rag-accent); color: white; border-color: var(--rag-accent);
+          background: #2660ad; color: white; border-color: #2660ad;
         }
         .rag-btn-primary:hover {
           background: var(--rag-accent-hover);
@@ -1989,7 +1995,7 @@ def _install_css(initial_theme: str = "light") -> None:
           justify-content: flex-start;
         }
         .rag-sort-header.active {
-          color: var(--rag-accent) !important;
+          color: var(--rag-action) !important;
         }
         .rag-sort-header .q-icon {
           font-size: 15px;
@@ -2553,17 +2559,14 @@ def _install_css(initial_theme: str = "light") -> None:
           --q-primary: var(--rag-action);
         }
         .q-btn.bg-primary { --q-primary: #336fc3; }
-        .q-btn.bg-primary,
-        .q-btn[class*="bg-indigo"] {
+        .q-btn.bg-primary {
           transition: transform .12s ease, box-shadow .2s ease, filter .16s ease;
         }
-        .q-btn.bg-primary:hover,
-        .q-btn[class*="bg-indigo"]:hover {
+        .q-btn.bg-primary:hover {
           transform: translateY(-1px);
           box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--rag-accent) 55%, transparent);
         }
-        .q-btn.bg-primary:active,
-        .q-btn[class*="bg-indigo"]:active { transform: translateY(0); }
+        .q-btn.bg-primary:active { transform: translateY(0); }
         .rag-link,
         a.rag-link {
           color: var(--rag-accent);
@@ -2627,11 +2630,11 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .rag-tree-row.active:hover,
         .rag-tree-button.active:hover {
-          background: color-mix(in srgb, var(--rag-accent) 20%, transparent);
+          background: color-mix(in srgb, var(--rag-action) 20%, transparent);
         }
         .rag-tree-button.active,
         .rag-tree-row.active {
-          box-shadow: inset 2px 0 0 var(--rag-accent);
+          box-shadow: inset 2px 0 0 var(--rag-action);
         }
         .rag-tree-button.ancestor {
           color: var(--rag-text) !important;
@@ -2644,7 +2647,7 @@ def _install_css(initial_theme: str = "light") -> None:
           transform: rotate(90deg);
         }
         .rag-tree-button.active .q-icon,
-        .rag-tree-row.active .q-icon { color: var(--rag-accent) !important; }
+        .rag-tree-row.active .q-icon { color: var(--rag-action) !important; }
         .rag-tree-button.ancestor .q-icon { color: var(--rag-muted) !important; }
         @media (pointer: coarse) {
           .rag-tree-button,
@@ -2679,9 +2682,9 @@ def _install_css(initial_theme: str = "light") -> None:
           --rag-text: #202226;
           --rag-muted: #60646b;
           --rag-muted-2: #696d74;
-          --rag-hover: rgba(69, 85, 255, .08);
-          --rag-accent: #4f5cff;
-          --rag-accent-hover: #3948ef;
+          --rag-hover: rgba(36, 94, 171, .08);
+          --rag-accent: var(--rag-action);
+          --rag-accent-hover: #174b92;
           --rag-accent-2: #05a9c7;
           --rag-danger: #c81e3a;
           --rag-warn: #b76400;
@@ -2699,15 +2702,17 @@ def _install_css(initial_theme: str = "light") -> None:
           --rag-text: #fafafa;
           --rag-muted: #b8b8ba;
           --rag-muted-2: #a4a4a8;
-          --rag-hover: rgba(111, 124, 255, .12);
-          --rag-accent: #7480ff;
-          --rag-accent-hover: #8993ff;
+          --rag-hover: rgba(138, 194, 255, .12);
+          --rag-accent: var(--rag-action);
+          --rag-accent-hover: #bcddff;
           --rag-accent-2: #20c8e5;
           --rag-danger: #ff6681;
           --rag-warn: #ffb454;
           --rag-shadow: 0 12px 26px #0003;
         }
         :root, body {
+          --q-primary: var(--rag-action);
+          --q-accent: var(--rag-action);
           --rag-suggest-bg: var(--rag-surface);
           --rag-chip-bg: var(--rag-surface);
           --rag-group-bg: var(--rag-surface);
@@ -2978,7 +2983,7 @@ def _install_css(initial_theme: str = "light") -> None:
           min-height: 46px;
         }
         .rag-search-box .bg-primary {
-          background: linear-gradient(135deg, var(--rag-accent), color-mix(in srgb, var(--rag-accent-2) 46%, var(--rag-accent))) !important;
+          background: linear-gradient(135deg, #245eab, #226399) !important;
           box-shadow: 0 12px 28px -12px color-mix(in srgb, var(--rag-accent) 80%, transparent);
         }
         .rag-search-toolbar {
@@ -3058,7 +3063,7 @@ def _install_css(initial_theme: str = "light") -> None:
           .rag-fleet .fleet-key { display: block; font-size: 12px; color: var(--rag-muted); }
         }
         /* Dispatch controls use the theme's action colour, including portalled menus. */
-        .rag-shift-view, .rag-journal-panel, .rag-journal-menu, .rag-column-filter, .rag-sort-ghost {
+        .rag-shift-view, .rag-list-table, .rag-journal-panel, .rag-journal-menu, .rag-column-filter, .rag-sort-ghost {
           --rag-accent: var(--rag-action);
           --rag-hover: color-mix(in srgb, var(--rag-action) 10%, var(--rag-surface-strong));
           --q-primary: var(--rag-action);
@@ -3213,7 +3218,7 @@ def _install_css(initial_theme: str = "light") -> None:
           display: flex; align-items: center; width: 100%; gap: 1px;
           font-size: 13px; font-weight: 600; letter-spacing: normal;
         }
-        .rag-shift-journal .rag-shift-heading button {
+        :is(.rag-shift-journal,.rag-list-table) .rag-shift-heading button {
           display: flex; align-items: center; height: 36px; min-height: 36px;
           min-width: 0; padding: 0; white-space: nowrap; cursor: pointer;
           color: inherit; background: transparent; font: inherit; text-transform: none;
@@ -3226,9 +3231,9 @@ def _install_css(initial_theme: str = "light") -> None:
           flex: 0 0 25px; justify-content: center; font-size: 9px;
           font-variant-numeric: tabular-nums; opacity: .8;
         }
-        .rag-shift-journal .rag-shift-heading button:disabled { cursor: default; }
-        .rag-shift-journal .rag-shift-heading button:not(:disabled):hover,
-        .rag-shift-journal .rag-shift-heading .filtered, .rag-shift-journal .rag-shift-heading .ordered {
+        :is(.rag-shift-journal,.rag-list-table) .rag-shift-heading button:disabled { cursor: default; }
+        :is(.rag-shift-journal,.rag-list-table) .rag-shift-heading button:not(:disabled):hover,
+        :is(.rag-shift-journal,.rag-list-table) .rag-shift-heading .filtered, :is(.rag-shift-journal,.rag-list-table) .rag-shift-heading .ordered {
           background: var(--rag-hover); color: var(--rag-accent); opacity: 1;
         }
         .rag-shift-heading .filtered { box-shadow: inset 0 -2px var(--rag-accent); }
@@ -3279,7 +3284,86 @@ def _install_css(initial_theme: str = "light") -> None:
           --shift-selection-gap: max(12px, env(safe-area-inset-bottom, 0px));
           padding-bottom: calc(var(--shift-selection-height, 0px) + env(safe-area-inset-bottom, 0px));
         }
-        .rag-shift-selection {
+        .rag-explorer-commandbar :is(.q-btn--outline, .q-btn--flat):not(.text-negative),
+        .rag-selection-bar .q-btn--flat:not(.text-negative) {
+          color: var(--rag-action); background: var(--rag-surface-strong);
+        }
+        .rag-list-table .q-checkbox__inner--truthy,
+        .rag-list-table .q-checkbox__inner--indet { color: var(--rag-action); }
+        .rag-list-table .q-table tbody tr.selected > td::after {
+          background: color-mix(in srgb, var(--rag-action) 10%, transparent);
+        }
+        .rag-info-tint { background: color-mix(in srgb, var(--rag-action) 8%, var(--rag-surface)); }
+        .rag-info-line { border-color: color-mix(in srgb, var(--rag-action) 24%, var(--rag-border)); }
+        .rag-info-text, .q-tabs .q-tab--active { color: var(--rag-action); }
+        :is(.rag-payroll-view,.rag-page-content) .q-tabs--not-scrollable .q-tabs__arrow { display: none !important; }
+        .rag-payroll-view .q-tabs--scrollable.q-tabs__arrows--outside.q-tabs--horizontal { padding-inline: 36px !important; }
+        .rag-payroll-view .q-tabs--scrollable .q-tabs__arrow { width: 32px; color: var(--rag-action); }
+        .rag-payroll-view .q-tab, .rag-index-tabs .q-tab { text-transform: none; }
+        .rag-payroll-view .q-tab-panels { border-radius: 10px; }
+        .rag-payroll-view .q-tab-panel { padding: 12px; gap: 10px; }
+        .rag-index-coverage {
+          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+          color: var(--rag-text); font-variant-numeric: tabular-nums;
+        }
+        .rag-index-coverage > div {
+          padding: 14px; border: 1px solid var(--rag-border); border-radius: 10px; background: var(--rag-sunken);
+        }
+        .rag-index-overview .rag-pipeline-row { font-variant-numeric: tabular-nums; }
+        .rag-ocr-details .q-item { min-height: 36px; padding: 0 6px; color: var(--rag-action); }
+        .rag-index-coverage .q-linear-progress { height: 7px; }
+        .rag-index-overview .rag-status-chip.completed { color: #17713c; }
+        body.body--dark .rag-index-overview .rag-status-chip.completed { color: #75d998; }
+        .rag-index-tabs .q-tab { padding-inline: 12px; min-height: 40px; }
+        .rag-index-tabs .q-tab__icon { font-size: 19px; }
+        .q-dialog .rag-list-table:has(~ .rag-list-selection:not(.hidden)) { margin-bottom: 0; }
+        @media (max-width: 760px) {
+          .rag-index-coverage { grid-template-columns: minmax(0, 1fr); }
+          .rag-index-tabs .q-tab__icon { display: none; }
+          .rag-payroll-view .q-tab-panel { padding: 6px; }
+        }
+        .rag-page-heading, .rag-page-tools, .rag-page-actions {
+          display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
+          --q-primary: var(--rag-action);
+        }
+        .rag-page-heading, .rag-page-tools { width: 100%; }
+        .rag-page-title { font-size: 21px; line-height: 1.25; font-weight: 600; color: var(--rag-text); }
+        .rag-page-heading > .rag-page-actions { margin-left: auto; }
+        .rag-page-tools {
+          padding: 10px 12px; background: var(--rag-surface-strong);
+          color: var(--rag-text); border: 1px solid var(--rag-border); border-radius: 10px;
+        }
+        .rag-page-heading .q-btn--flat, .rag-page-actions .q-btn--flat {
+          background: var(--rag-surface-strong); border: 1px solid var(--rag-border-strong);
+        }
+        .rag-list-table { min-width: 0; max-width: 100%; }
+        .rag-list-table .q-table__top { padding: 5px 8px; min-height: 44px; border-bottom: 1px solid var(--rag-border); }
+        .rag-list-table .q-table__bottom { padding: 7px 10px; }
+        .rag-list-table .rag-list-tools { box-shadow: none; border: 0; background: transparent; gap: 5px; }
+        .rag-list-table .rag-list-tools .q-btn { font-size: 13px; min-height: 32px; }
+        .rag-list-tools .q-icon.on-left { margin-right: 5px; }
+        .rag-list-table .q-table__middle { max-height: max(275px, calc(100dvh - 245px)); overflow: auto; }
+        .rag-list-table .q-table th { position: sticky; top: 0; z-index: 2; background: var(--rag-surface-strong); }
+        .rag-list-table .q-table th, .rag-list-table .q-table td { padding-inline: 9px; }
+        .rag-list-table .q-table thead th { padding-block: 4px; }
+        .rag-list-table .q-table td { font-variant-numeric: tabular-nums; }
+        .rag-list-table .rag-shift-heading { min-width: min-content; color: var(--rag-text); }
+        .rag-list-table .rag-shift-heading .rag-shift-filter { min-width: min-content; height: auto; padding-block: 4px; }
+        .rag-list-table .rag-shift-heading button:focus-visible { outline: 2px solid var(--rag-action); }
+        .rag-list-table .rag-shift-heading .rag-shift-sort { color: var(--rag-action); flex-basis: 27px; }
+        .rag-list-table .rag-journal-pages { font-size: 13px; font-variant-numeric: tabular-nums; }
+        .rag-list-selection { --shift-selection-gap: max(12px, env(safe-area-inset-bottom)); --q-primary: var(--rag-action); }
+        .rag-list-table:has(~ .rag-list-selection:not(.hidden)) { margin-bottom: 62px; }
+        .q-dialog .rag-list-selection { position: sticky; bottom: 0; flex-shrink: 0; }
+        @media (max-width: 760px) {
+          .rag-page-heading > .rag-page-actions { margin-left: 0; }
+          .rag-page-title { font-size: 19px; }
+          .rag-page-tools { padding: 8px; }
+          .rag-list-table .q-table__bottom { padding: 7px; }
+          .rag-list-table .rag-list-tools .q-btn { padding-inline: 5px; }
+          .rag-list-table .rag-journal-pages { gap: 6px; }
+        }
+        .rag-shift-selection, .rag-list-selection {
           position: fixed;
           z-index: 900;
           inset: auto 0 var(--shift-selection-gap);
@@ -3294,11 +3378,11 @@ def _install_css(initial_theme: str = "light") -> None:
           color: var(--rag-text);
           box-shadow: 0 4px 24px rgba(0, 0, 0, .23);
         }
-        .rag-shift-selection .q-btn { padding-inline: 7px; }
+        :is(.rag-shift-selection,.rag-list-selection) .q-btn { padding-inline: 7px; }
         .rag-shift-selection .q-icon.on-left { margin-right: 5px; }
         @media (max-width: 760px) {
           .rag-shift-selection { width: calc(100% - 16px); padding: 6px 8px; }
-          .rag-shift-selection .q-btn { font-size: 13px; padding-inline: 6px; }
+          :is(.rag-shift-selection,.rag-list-selection) .q-btn { font-size: 13px; padding-inline: 6px; }
           .rag-shift-selection .rag-shift-clear .block { display: none !important; }
           .rag-shift-selection .rag-shift-clear .q-icon { margin: 0; }
         }

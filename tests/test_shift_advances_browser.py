@@ -31,19 +31,80 @@ def test_1c_ui_preview_and_commit(office, pages):
     desk.get_by_label("Расчётный месяц", exact=True).fill("2024-10")
     desk.get_by_label("Организация журнала", exact=True).click()
     page.get_by_role("option", name=ORG, exact=True).click()
+    desk.get_by_role("tab", name="Начисления и удержания").click()
     import_payments = desk.get_by_role("button", name="Выплаты из 1С")
     expect(import_payments).to_be_enabled(timeout=15000)
     import_payments.click()
-    child = page.get_by_role("dialog").filter(has_text="Выплаты из 1С · 2024-10")
+    child = page.get_by_role("dialog").filter(has_text="Выплаты из 1С · 10.2024")
     expect(child).to_be_visible()
     child.locator("input[type=file]").set_input_files(
         {"name": "1c.xlsx", "buffer": export(), "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"})
     expect(child.get_by_text("Выбрано: 2 · вычесть 1100.00 ₽")).to_be_visible()
+    child.get_by_role("button", name="Фильтр: Выплата", exact=True).click()
+    page.get_by_role("option", name="Аванс на карту", exact=True).click()
+    expect(child.get_by_role("button", name="Учесть в расчёте")).to_be_disabled()
+    child.get_by_role("row").filter(has_text="Аванс на карту").get_by_role("checkbox").click()
+    expect(child.get_by_text("Выбрано: 1 · вычесть 100.00 ₽")).to_be_visible()
     child.get_by_role("checkbox", name="Включить исполнительные листы").click()
     expect(child.get_by_text("Выбрано: 3 · вычесть 1120.00 ₽")).to_be_visible()
     child.get_by_role("button", name="Учесть в расчёте").click()
-    desk.get_by_role("tab", name="Начисления и удержания").click()
     expect(desk.get_by_role("row").filter(has_text=NAME)).to_have_count(3)
+
+
+def test_1c_select_all_applies_only_to_the_filtered_rows(office, pages):
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from playwright.sync_api import expect
+
+    _, url, auth, password = office
+    page, _ = pages
+    auth.set_payroll_owner(ADMIN)
+    journal = WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth)
+    token = auth.create_session(username=ADMIN)
+    company = "Тест нескольких страниц"
+    journal.save_reference(token, "organization", company, organization_id="north")
+    employer = next(r["id"] for r in journal.references(token) if r["name"] == company)
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["Организация", company])
+    sheet.append(["Месяц", "Октябрь 2024"])
+    sheet.append(["Сотрудник", "Выплата зарплаты", "Выплата аванса", "Всего включено в ведомости"])
+    for n in range(12):
+        name = f"Проверкин{n:02d} Иван Иванович"
+        journal.save_employee(token, offline=True, create=True, display_name=name, organization_id="north",
+                              categories=["truck"], hire_date="2024-01-01", employer_id=employer)
+        sheet.append([name, 1000, 100, 1100])
+    sheet.append(["Итого", 12000, 1200, 13200])
+    content = BytesIO()
+    book.save(content)
+
+    sign_in(page, url, ADMIN, password)
+    page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
+    desk = page.locator(".rag-payroll-view")
+    desk.get_by_label("Расчётный месяц", exact=True).fill("2024-10")
+    desk.get_by_label("Организация журнала", exact=True).click()
+    page.get_by_role("option", name=ORG, exact=True).click()
+    desk.get_by_role("tab", name="Начисления и удержания").click()
+    desk.get_by_role("button", name="Выплаты из 1С").click()
+    child = page.get_by_role("dialog").filter(has_text="Выплаты из 1С · 10.2024")
+    child.locator("input[type=file]").set_input_files({
+        "name": "team.xlsx", "buffer": content.getvalue(),
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    })
+    expect(child.get_by_text("Выбрано: 10 · вычесть 5500.00 ₽ · на этой странице")).to_be_visible()
+    child.get_by_role("button", name="Выбрать все 24", exact=True).click()
+    expect(child.get_by_text("Выбрано: 24 · вычесть 13200.00 ₽ · все строки")).to_be_visible()
+    child.get_by_role("button", name="Следующая страница").click()
+    expect(child.get_by_role("button", name="Учесть в расчёте")).to_be_disabled()
+    child.get_by_role("button", name="Фильтр: Выплата", exact=True).click()
+    page.get_by_role("option", name="Зарплата на карту", exact=True).click()
+    child.get_by_role("button", name="Выбрать все 12", exact=True).click()
+    expect(child.get_by_text("Выбрано: 12 · вычесть 12000.00 ₽ · все по фильтру")).to_be_visible()
+    child.get_by_role("button", name="Учесть в расчёте").click()
+    rows = desk.get_by_role("row").filter(has_text="Проверкин")
+    expect(rows.filter(has_text="Зарплата на карту")).to_have_count(12)
+    expect(rows.filter(has_text="Аванс на карту")).to_have_count(0)
 
 
 def test_payroll_cash_partial_supplement_and_void(office, pages):
@@ -83,6 +144,10 @@ def test_payroll_cash_partial_supplement_and_void(office, pages):
     expect(row).to_contain_text("Рассчитан")
     desk.get_by_role("tab", name="Выдачи и возвраты").click()
     extra = desk.get_by_role("row").filter(has_text="Доплата").filter(has_text=name)
+    expect(desk.get_by_text("выдано наличными: 1500.00 ₽", exact=False)).to_be_visible()
+    desk.get_by_role("button", name="Фильтр: Операция", exact=True).click()
+    page.get_by_role("option", name="Доплата", exact=True).click()
+    expect(desk.get_by_text("выдано наличными: 499.50 ₽", exact=False)).to_be_visible()
     extra.get_by_role("checkbox").click()
     desk.get_by_role("button", name="Отменить запись").click()
     child.get_by_label("Причина отмены").fill("Тест отмены")
@@ -123,17 +188,19 @@ def test_employee_advance_statement_and_stop(office, pages):
     scope = desk.get_by_label("Организация журнала", exact=True)
     scope.click()
     page.get_by_role("option", name=ORG, exact=True).click()
-    desk.get_by_role("button", name="Записать аванс", exact=True).click()
+    desk.get_by_role("tab", name="Авансы", exact=True).click()
+    desk.get_by_role("button", name="Добавить аванс", exact=True).click()
     child.get_by_label("Сотрудник", exact=True).click()
     page.get_by_role("option", name=person, exact=True).click()
     child.get_by_label("Дата выдачи", exact=True).fill("2024-12-25")
     child.get_by_label("Сумма, ₽", exact=True).fill("1500,50")
-    expect(child.get_by_text("Вычесть из зарплаты за 2024-12 · выплата 25.01.2025")).to_be_visible()
+    expect(child.get_by_text("Вычесть из зарплаты за 12.2024 · выплата 25.01.2025")).to_be_visible()
     child.get_by_role("button", name="Записать аванс", exact=True).click()
     receipts = desk.get_by_role("row").filter(has_text=person)
     receipt = receipts.filter(has_text="Аванс наличными")
     calculated = receipts.filter(has_text="По тарифам")
     expect(receipt).to_contain_text("1500.50")
+    expect(receipt.get_by_role("cell", name="12.2024", exact=True)).to_be_visible()
     desk.get_by_role("tab", name="Предварительный расчёт").click()
     expect(calculated).to_contain_text("499.50")
     desk.get_by_label("День выплаты", exact=True).click()

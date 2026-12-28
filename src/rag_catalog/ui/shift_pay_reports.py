@@ -26,6 +26,10 @@ def rub(cents):
     return "—" if cents is None else f"{Decimal(cents) / 100:.2f}"
 
 
+def short_month(iso):
+    return date.fromisoformat(iso + "-01").strftime("%m.%Y") if iso else ""
+
+
 def short_date(iso):
     return date.fromisoformat(iso).strftime("%d.%m.%Y")
 
@@ -152,7 +156,7 @@ def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", o
         "statement": "Сводная ведомость", "slips": "Расчётные квитки", "bundle": "Комплект на утверждение",
     }[mode]
     version = f' · Ведомость №{sheet["print_id"]}' if sheet.get("print_id") else ""
-    caption = f'{escape(org_name)} · {escape(month)} · Предварительный расчёт · рубли{version}'
+    caption = f'{escape(org_name)} · {escape(short_month(month))} · Предварительный расчёт · рубли{version}'
     pages = []
     if employee is None and mode != "slips":
         scope = {-1: "Все сотрудники", 0: "День выплаты не определён"}.get(day, f"Выплата {day}-го")
@@ -163,7 +167,7 @@ def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", o
             pages.append(f'<section class="slip"><h2>Расчётный квиток</h2><p>{caption}</p>{_slip(sheet, key)}</section>')
     body = "".join(pages)
     button = "" if preview else '<button onclick="window.print()">Печать</button>'
-    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title} · {escape(month)}</title>
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title} · {escape(short_month(month))}</title>
 <style>
 @page {{size: A4; margin: 10mm}}
 @page summary {{size: A4 landscape; margin: 10mm}}

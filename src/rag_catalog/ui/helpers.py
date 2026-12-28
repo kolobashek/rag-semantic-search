@@ -46,6 +46,7 @@ from rag_catalog.core.user_auth_db import UserAuthDB
 
 from .state import (
     PageState,
+    _explorer_page_size,
     _get_auth_db,
     _get_telemetry,
     _log_app_event,
@@ -373,7 +374,7 @@ _LEVEL_ROW_STYLE: Dict[str, str] = {
 }
 _LEVEL_BADGE_COLOR: Dict[str, str] = {
     "DEBUG":    "#9ca3af",
-    "INFO":     "#6366f1",
+    "INFO":     "#245eab",
     "WARNING":  "#d97706",
     "ERROR":    "#dc2626",
     "CRITICAL": "#7c2d12",
@@ -1453,6 +1454,8 @@ def _cloud_drive_max_upload_bytes(cfg: Dict[str, Any], parent_path: str = "") ->
 def _cd_visible_trash(cfg, user, service, *, limit=200):
     rows = service.list_trash(limit=None)['items']
     visible = _cd_registry_acl_filter(cfg, user, rows, service=service)
+    if limit is None:
+        return visible
     return visible[:max(1, min(int(limit or 200), 1000))]
 
 
@@ -2798,13 +2801,13 @@ def _file_icon_svg(path_or_ext: str, kind: str = "Файл") -> str:
     elif ext in {".zip", ".rar", ".7z"}:
         color, label = "#d39a18", "ZIP"
     elif ext in {".jpg", ".jpeg", ".png", ".gif", ".webp"}:
-        color, label = "#7b4ab8", "IMG"
+        color, label = "#0f766e", "IMG"
     elif ext in {".txt", ".log", ".md"}:
         color, label = "#64748b", "TXT"
     elif ext in {".mp3", ".wav", ".flac"}:
         color, label = "#0e7490", "AUD"
     elif ext in {".mp4", ".avi", ".mov", ".mkv"}:
-        color, label = "#7c3aed", "VID"
+        color, label = "#155e86", "VID"
     elif ext in {".json", ".xml", ".html", ".htm", ".css", ".js", ".py", ".ps1", ".cmd", ".bat"}:
         color, label = "#475569", "DEV"
     elif ext in {".dwg", ".svg", ".psd", ".ico"}:
@@ -2890,7 +2893,9 @@ def _path_sort_key(path: Path, sort_by: str) -> Any:
     return path.name.lower()
 
 
-def _file_rows(path: Path, state: PageState) -> tuple[List[Path], List[Path], int]:
+def _file_rows(
+    path: Path, state: PageState, *, type_counts: Optional[dict[str, int]] = None,
+) -> tuple[List[Path], List[Path], int]:
     try:
         entries = [x for x in path.iterdir() if not x.name.startswith(".") and not x.name.startswith("~$")]
     except Exception:
@@ -2904,7 +2909,14 @@ def _file_rows(path: Path, state: PageState) -> tuple[List[Path], List[Path], in
     if needle:
         dirs = [x for x in dirs if needle in x.name.lower()]
         files = [x for x in files if needle in x.name.lower()]
+    if type_counts is not None:
+        type_counts["Все"] = len(files) + len(dirs)
+        for file in files:
+            ext = file.suffix.lower()
+            if ext:
+                type_counts[ext] = type_counts.get(ext, 0) + 1
     if state.explorer_ext != "Все":
+        dirs = []
         files = [x for x in files if x.suffix.lower() == state.explorer_ext.lower()]
 
     reverse = bool(state.explorer_desc)
@@ -2931,7 +2943,7 @@ def _event_input_value(event: Any, fallback: Any = "") -> str:
 def _apply_explorer_filter_input(state: PageState, event: Any, fallback: Any = "") -> None:
     state.explorer_filter = _event_input_value(event, fallback)
     state.explorer_page = 0
-    state.explorer_visible_count = 40
+    state.explorer_visible_count = state.explorer_page_size
 
 
 # ─────────────────────────── user state persistence ─────────────────────────
@@ -2947,6 +2959,7 @@ def _load_user_state(state: PageState) -> None:
     if explorer:
         state.explorer_view = str(explorer.get("view") or state.explorer_view)
         state.explorer_sort = str(explorer.get("sort") or state.explorer_sort)
+        state.explorer_page_size = _explorer_page_size(explorer.get("page_size", state.explorer_page_size))
         state.explorer_desc = bool(explorer.get("desc", state.explorer_desc))
         state.explorer_ext = str(explorer.get("ext") or state.explorer_ext)
         state.explorer_hidden_paths = [
@@ -2992,6 +3005,7 @@ def _save_explorer_settings(state: PageState) -> None:
     explorer = {
         "view": state.explorer_view,
         "sort": state.explorer_sort,
+        "page_size": state.explorer_page_size,
         "desc": state.explorer_desc,
         "ext": state.explorer_ext,
         "hidden_paths": list(dict.fromkeys(str(path) for path in state.explorer_hidden_paths if str(path or "").strip())),

@@ -19,6 +19,7 @@ from rag_catalog.core.shift_trash import RETENTION_DAYS
 from rag_catalog.core.shift_workplaces import label as workplace_label
 from rag_catalog.core.work_shifts import MAX_SHIFT_BATCH, STATUS_LABELS, _minutes, copy_number_issue
 
+from .list_table import ListTable
 from .shift_batch_dialog import show_batch_edit
 from .shift_column_filters import (
     active_filters,
@@ -1590,9 +1591,9 @@ def render_work_shifts(state: PageState) -> None:
                                   counts=counts)
 
     with ui.column().classes("rag-shift-view w-full min-w-0 gap-3") as shift_view:
-        with ui.row().classes("rag-shift-title w-full items-center gap-2"):
-            ui.label("Смены и путевые листы").classes("text-xl font-semibold mr-auto")
-            with ui.row().classes("rag-journal-commands items-center gap-2"):
+        with ui.row().classes("rag-shift-title rag-page-heading"):
+            ui.label("Смены и путевые листы").classes("rag-page-title mr-auto")
+            with ui.row().classes("rag-journal-commands rag-page-actions"):
                 with ui.button("Документы", icon="description").props("flat no-caps icon-right=expand_more data-rag-local"):
                     with ui.menu().classes("rag-journal-menu") as documents:
                         library_button = ui.button("Бланки путевых листов", icon="library_books",
@@ -1644,7 +1645,7 @@ def render_work_shifts(state: PageState) -> None:
             with ui.row().classes("items-center w-full"):
                 ui.label("Часы по объектам и сотрудникам").classes("text-lg font-semibold mr-auto")
                 ui.button(icon="close", on_click=report.close).props('flat round dense aria-label="Закрыть сводку"')
-            groups = ui.table(columns=[dict(name=k, field=k, label=label, align=align) for k, label, align in (
+            groups = ListTable(columns=[dict(name=k, field=k, label=label, align=align) for k, label, align in (
                 ("workplace", "Объект", "left"), ("employee_name", "Сотрудник", "left"),
                 ("count", "Смен", "right"), ("hours", "Работа, ч", "right"),
                 ("repair", "Ремонт, ч", "right"), ("breaks", "Перерывы, ч", "right"))],

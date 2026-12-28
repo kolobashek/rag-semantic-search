@@ -138,7 +138,11 @@ def _count_text(data, key, value):
     return str(data[key].get(value, 0))
 
 
-def _choice_list(key, label, options, current, select, *, counts=None, owner=None):
+def compact_text(value):
+    return "".join(str(value).casefold().replace("ё", "е").split())
+
+
+def _choice_list(key, label, options, current, select, *, counts=None, owner=None, numbers=None):
     buttons = {}
     badges = {}
 
@@ -157,8 +161,8 @@ def _choice_list(key, label, options, current, select, *, counts=None, owner=Non
         redraw()
 
     def redraw():
-        query = (search.value or "").strip().casefold().replace("ё", "е") if search else ""
-        matches = [k for k, v in options.items() if query in v.casefold().replace("ё", "е")]
+        query = compact_text(search.value or "") if search else ""
+        matches = [k for k, v in options.items() if query in compact_text(v)]
         visible = set(matches[:limit])
         # Preserve event targets if the user picks a value while search input is arriving.
         for value, item in buttons.items():
@@ -169,10 +173,11 @@ def _choice_list(key, label, options, current, select, *, counts=None, owner=Non
                     item = ui.button(options[value], on_click=lambda v=value: select(v), color=None).props(
                         'flat no-caps role=option align=left').classes("w-full text-left")
                     item.props["aria-selected"] = "true" if current == value else "false"
-                    if counts:
+                    if counts or numbers is not None:
                         item.classes("rag-counted-option")
                         with item:
-                            badges[value] = ui.label(_count_text(counts.data, key, value)).classes(
+                            number = str(numbers.get(value, 0)) if numbers is not None else _count_text(counts.data, key, value)
+                            badges[value] = ui.label(number).classes(
                                 "rag-filter-count").props("aria-hidden=true")
                     buttons[value] = item
                 buttons[value].style(f"order:{index}")
@@ -181,10 +186,10 @@ def _choice_list(key, label, options, current, select, *, counts=None, owner=Non
         next_page.set_visibility(len(matches) > limit)
 
     search = None
-    if key in _EMPTY or key == "employee_name":
+    if numbers is not None or key in _EMPTY or key == "employee_name":
         search = ui.input(label, placeholder="Поиск", on_change=redraw).props(
             "outlined dense stack-label autofocus clearable").classes("w-full")
-    if key in ("status_label", "review"):
+    if numbers is None and key in ("status_label", "review"):
         items = ui.grid(columns=2).classes("w-full gap-0")
     else:
         items = ui.column().classes("w-full gap-0 overflow-auto").style("max-height: min(300px, 42dvh)")

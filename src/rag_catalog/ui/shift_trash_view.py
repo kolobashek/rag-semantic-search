@@ -8,9 +8,11 @@ from nicegui import ui
 from rag_catalog.core.shift_trash import RETENTION_DAYS, ShiftTrash
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .list_table import ListTable
+
 
 def _when(value):
-    return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y %H:%M")
+    return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 def _describe(row):
@@ -121,7 +123,6 @@ async def _confirm_restore(rows, conflicts):
 
 async def show_shift_trash(journal, call, managed_orgs, refresh, report):
     trash = ShiftTrash(journal)
-    offset = 0
     busy = False
 
     def selected():
@@ -131,33 +132,21 @@ async def show_shift_trash(journal, call, managed_orgs, refresh, report):
     def actions():
         restore.set_enabled(not busy and bool(selected()))
 
-    async def load(start=0):
-        nonlocal offset, busy
+    async def load():
+        nonlocal busy
         if busy:
             return
         busy = True
         actions()
-        for control in (organization, search, find, back, forward):
+        for control in (organization, search, find):
             control.disable()
         try:
-            result = await call(trash.list, organization_id=organization.value, query=search.value or "", offset=start)
-            if start and not result["rows"]:
-                start = 0
-                result = await call(trash.list, organization_id=organization.value, query=search.value or "")
-            offset = start
-            table.selected = []
-            table.rows = [dict(row, by=row["deleted_by_name"] or row["deleted_by"] or "—",
-                               removed=_when(row["deleted_at"]), until=_when(row["expires_at"]))
-                          for row in result["rows"]]
-            table.update()
-            count = result["count"]
-            info.set_text(f"{offset+1}–{offset+len(table.rows)} из {count}" if count else "Нет удалённых смен")
-            back.set_enabled(offset > 0)
-            forward.set_enabled(offset + len(table.rows) < count)
+            rows = await call(trash.summary, organization_id=organization.value, query=search.value or "")
+            table.update_rows([dict(row, by=row["deleted_by_name"] or row["deleted_by"] or "—",
+                                    removed=_when(row["deleted_at"]), until=_when(row["expires_at"]))
+                               for row in rows])
         except Exception as exc:
-            table.selected = []
             table.update_rows([])
-            info.set_text("Не удалось загрузить корзину")
             report(exc)
         finally:
             busy = False
@@ -186,13 +175,16 @@ async def show_shift_trash(journal, call, managed_orgs, refresh, report):
         finally:
             busy = False
             actions()
-        await load(offset)
+        await load()
         await refresh()
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl").style("background:var(--rag-surface-strong)"):
-        ui.label("Корзина смен и путевых листов").classes("text-lg font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Корзина смен и путевых листов").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         ui.label(f"Восстановление доступно {RETENTION_DAYS} дней с момента удаления. Показаны все периоды.")
-        with ui.row().classes("w-full items-center gap-2"):
+        with ui.row().classes("rag-page-tools"):
             organization = ui.select(managed_orgs, label="Организация журнала", value=next(iter(managed_orgs)),
                                      on_change=lambda: load()).props("outlined dense")
             organization.set_visibility(len(managed_orgs) > 1)
@@ -203,14 +195,11 @@ async def show_shift_trash(journal, call, managed_orgs, refresh, report):
             ("work_date", "Дата"), ("waybill_number", "Путевой лист"), ("employee_name", "Сотрудник"),
             ("equipment", "Техника"), ("workplace", "Объект"), ("by", "Кто удалил"),
             ("removed", "Удалено"), ("until", "Восстановить до"))]
-        table = ui.table(columns=columns, rows=[], row_key="id", selection="multiple", on_select=actions).props(
+        table = ListTable(columns=columns, rows=[], pagination=50, row_key="id", selection="multiple", on_select=actions).props(
             'dense flat bordered wrap-cells hide-selected-banner no-data-label="Нет записей"').classes("w-full max-w-full").style("max-height:50vh")
-        with ui.row().classes("w-full items-center gap-2"):
-            back = ui.button(icon="chevron_left", on_click=lambda: load(offset-50)).props("flat")
-            info = ui.label()
-            forward = ui.button(icon="chevron_right", on_click=lambda: load(offset+50)).props("flat")
-            ui.button("Закрыть", on_click=dialog.close).props("flat no-caps").classes("ml-auto")
+        with table.selection_bar():
             restore = ui.button("Восстановить выбранные", icon="restore", on_click=recover).props("no-caps")
             restore.disable()
+        table.on_edit(recover)
     dialog.open()
     await load()

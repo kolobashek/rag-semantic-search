@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +28,6 @@ from rag_catalog.core.distributions import DISTRIBUTIONS_ROOT, is_distribution_p
 
 from .file_job_badges import FileJobBadges
 from .helpers import (
-    PAGE_SIZE,
     _apply_explorer_filter_input,
     _cd_breadcrumb_chain,
     _cd_direct_shares,
@@ -50,8 +50,12 @@ from .helpers import (
     _save_ui_settings,
     _viewer_file_url,
 )
+from .shift_column_filters import _CountedOption
 from .state import (
+    EXPLORER_DEFAULT_PAGE_SIZE,
+    EXPLORER_PAGE_SIZES,
     PageState,
+    _explorer_page_size,
     _get_auth_db,
     _is_favorite,
     _log_app_event,
@@ -59,9 +63,17 @@ from .state import (
     _username,
 )
 
-_EXPLORER_PAGE_SIZE = 40
+_EXPLORER_PAGE_SIZE = EXPLORER_DEFAULT_PAGE_SIZE
 _TREE_CHILD_LIMIT = 24
 _CLOUD_FILES_DOWNLOAD_URL = f"/api/cloud-drive/sync/client-download?format=cloud-files-exe&v={CLOUD_FILES_VERSION}"
+
+
+def _explorer_page_bounds(state: PageState, total: int) -> tuple[int, int]:
+    """Clamp the current page after filtering or removing entries."""
+    size = state.explorer_page_size = _explorer_page_size(state.explorer_page_size)
+    state.explorer_page = max(0, min(state.explorer_page, (total - 1) // size))
+    start = state.explorer_page * size
+    return start, min(start + size, total)
 
 
 async def _store_explorer_upload(event, parent, service, can_edit, max_bytes):
@@ -183,7 +195,7 @@ def read_cloud_directory(cfg, user, path: str, expanded: set[str]) -> CloudDirec
             if node.path not in tree:
                 tree[node.path], _ = _cd_list_children(service, node.path, cfg=cfg, user=user, folders_only=True)
             pending.extend(child for child in tree[node.path] if child.path in expanded)
-    trash = _cd_visible_trash(cfg, user, service, limit=250) if is_trash else []
+    trash = _cd_visible_trash(cfg, user, service, limit=None) if is_trash else []
     editable = _cd_registry_acl_filter(cfg, user, trash, service=service, required_level="editor") if trash else []
     return CloudDirectory(service, folders, files, shares, breadcrumbs, root, tree,
                           not is_trash and allowed(current, "editor"), trash, {item["path"] for item in editable})
@@ -194,7 +206,7 @@ _SIZE_FILTERS = {"all": "Любой размер", "small": "До 1 МиБ", "me
 
 
 def _file_matches_filters(node, extension: str, since: float, size_band: str) -> bool:
-    if extension and not node.name.lower().endswith(extension.lower()):
+    if extension and Path(node.name).suffix.lower() != extension.lower():
         return False
     if since and _cloud_node_modified_timestamp(node) < since:
         return False
@@ -204,6 +216,54 @@ def _file_matches_filters(node, extension: str, since: float, size_band: str) ->
     if size_band == "medium":
         return 1024**2 <= size < 10 * 1024**2
     return size_band != "large" or size >= 10 * 1024**2
+
+
+def _cloud_filter_counts(folders, files, *, query, extension, days, size_band, now):
+    """Count each option independently of its own filter, using only the ACL-filtered rows."""
+    name = query.strip().lower()
+    types, dates, sizes = Counter(), Counter(), Counter()
+    folder_count = sum(name in folder.name.lower() for folder in folders)
+    if not days and size_band == "all":
+        types["Все"] = folder_count
+    if not extension and size_band == "all":
+        dates[0] = folder_count
+    if not extension and not days:
+        sizes["all"] = folder_count
+    for node in files:
+        if name not in node.name.lower():
+            continue
+        ext = Path(node.name).suffix.lower()
+        matches_type = not extension or ext == extension.lower()
+        modified = _cloud_node_modified_timestamp(node)
+        matches_date = not days or modified >= now - days * 86400
+        matches_size = _file_matches_filters(node, "", 0, size_band)
+        if matches_date and matches_size:
+            types["Все"] += 1
+            if ext:
+                types[ext] += 1
+        if matches_type and matches_size:
+            for period in _DATE_FILTERS:
+                if not period or modified >= now - period * 86400:
+                    dates[period] += 1
+        if matches_type and matches_date:
+            for band in _SIZE_FILTERS:
+                if _file_matches_filters(node, "", 0, band):
+                    sizes[band] += 1
+    return types, dates, sizes
+
+
+def _counted_options(control):
+    with control.add_slot("option"):
+        option = _CountedOption().props(":scope=props")
+        option.props["counts"] = []
+        return option
+
+
+def _explorer_date(value: str) -> str:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%d.%m.%Y %H:%M")
+    except (ValueError, OSError, OverflowError):
+        return "—"
 
 
 def _cloud_node_modified_label(node: Any) -> str:
@@ -227,7 +287,8 @@ def render_explorer_screen(
     state._explorer_selection_action = None
 
     def _overflow_title_prop(value: object) -> str:
-        return f'data-rag-overflow-title="{html.escape(str(value), quote=True)}"'
+        # NiceGUI parses quoted prop values as Python literals, including Windows backslashes.
+        return f'data-rag-overflow-title={json.dumps(html.escape(str(value), quote=True), ensure_ascii=False)}'
 
     def render_star(path: Path, *, item_type: Optional[str] = None) -> None:
         active = _is_favorite(state, str(path))
@@ -251,9 +312,9 @@ def render_explorer_screen(
     def _selected_set() -> set[str]:
         return set(getattr(state, "explorer_selected_paths", []) or [])
 
-    def _selected_paths(scope: str) -> List[str]:
+    def _selected_paths(scope: str, visible: set[str]) -> List[str]:
         prefix = f"{scope}:"
-        return [_selection_path(key) for key in getattr(state, "explorer_selected_paths", []) if key.startswith(prefix)]
+        return [_selection_path(key) for key in getattr(state, "explorer_selected_paths", []) if key in visible and key.startswith(prefix)]
 
     def _hidden_key(scope: str, path: str) -> str:
         return _selection_key(scope, str(path or "").strip().replace("\\", "/").strip("/"))
@@ -278,14 +339,6 @@ def render_explorer_screen(
 
     def _set_selected(keys: set[str]) -> None:
         state.explorer_selected_paths = sorted(keys)
-
-    def _toggle_selected(key: str) -> None:
-        selected = _selected_set()
-        if key in selected:
-            selected.remove(key)
-        else:
-            selected.add(key)
-        _set_selected(selected)
 
     def _set_key_selected(key: str, selected_value: bool) -> None:
         selected = _selected_set()
@@ -323,14 +376,17 @@ def render_explorer_screen(
             page_checkbox.classes(add="rag-select-all" if all_visible else ("rag-select-partial" if partial_visible else "rag-select-empty"))
 
     def _set_visible_checkboxes(refs: dict[str, Any], value: bool) -> None:
-        for key, checkbox in dict(refs.get("checkboxes") or {}).items():
-            if key in set(refs.get("visible_keys") or []):
+        refs["syncing"] = True
+        try:
+            for checkbox in refs["checkboxes"].values():
                 checkbox.set_value(value)
+        finally:
+            refs["syncing"] = False
 
     def _toggle_visible_selection(refs: dict[str, Any]) -> None:
         visible = set(refs.get("visible_keys") or [])
         should_select = bool(visible) and not visible.issubset(_selected_set())
-        _set_selected((_selected_set() | visible) if should_select else (_selected_set() - visible))
+        _set_selected(visible if should_select else set())
         _set_visible_checkboxes(refs, should_select)
         _refresh_selection_bar(refs)
 
@@ -341,35 +397,45 @@ def render_explorer_screen(
             return
         ui.notify("Действие для этого режима пока недоступно.", type="warning")
 
-    def _selection_actions_available(scope: str) -> bool:
-        """Панель действий над выделением есть только там, где задан обработчик (Cloud Drive)."""
-        return scope == "cd" and callable(getattr(state, "_explorer_selection_action", None))
-
     def _render_selection_bar(*, scope: str, visible_keys: List[str], editable_keys=None, local_archive=False) -> dict[str, Any]:
+        visible = set(visible_keys)
+        _set_selected(_selected_set() & visible)
+
+        async def copy_selected_paths():
+            paths = _selected_paths(scope, visible)
+            if not paths:
+                return
+            text = json.dumps("\n".join(paths))
+            copied = await ui.run_javascript(f"return navigator.clipboard?.writeText({text}).then(() => true, () => false)")
+            if copied:
+                ui.notify(f"Скопировано путей: {len(paths)}", type="positive")
+            else:
+                ui.notify("Браузер не разрешил копирование.", type="warning")
+
         refs: dict[str, Any] = {
             "scope": scope,
-            "visible_keys": list(visible_keys),
+            "visible_keys": visible,
             "checkboxes": {},
             "bar": None,
             "label": None,
         }
-        if not _selection_actions_available(scope):
-            # FS-режим: обработчика нет, каждая кнопка отвечала бы «недоступно» — панель не рисуем.
-            return refs
         refs["bar"] = ui.row().classes("rag-selection-bar w-full items-center gap-1")
         with refs["bar"]:
             ui.icon("checklist", size="18px")
             refs["label"] = ui.label("").classes("font-semibold")
-            ui.button(icon="content_copy", on_click=lambda: _selection_action(scope, "copy"), color=None).props("flat round dense").tooltip("Копировать")
-            refs["editable_keys"] = editable_keys or set()
-            refs["mutations"] = [
-                ui.button(icon="content_cut", on_click=lambda: _selection_action(scope, "cut"), color=None).props("flat round dense").tooltip("Вырезать"),
-                ui.button(icon="delete_outline", on_click=lambda: _selection_action(scope, "delete"), color=None).props("flat round dense").tooltip("Удалить"),
-            ]
-            ui.button(icon="ios_share", on_click=lambda: _selection_action(scope, "share"), color=None).props("flat round dense").tooltip("Поделиться")
-            if local_archive:
-                ui.button(icon="archive", on_click=lambda: _selection_action(scope, "archive"), color=None).props("flat round dense").tooltip("Архивировать")
-            ui.button(icon="visibility_off", on_click=lambda: _selection_action(scope, "hide"), color=None).props("flat round dense").tooltip("Скрыть из интерфейса")
+            if scope in {"fs", "trash"}:
+                ui.button("Копировать пути", icon="content_copy", on_click=copy_selected_paths).props("flat dense no-caps")
+            else:
+                ui.button(icon="content_copy", on_click=lambda: _selection_action(scope, "copy"), color=None).props("flat round dense").tooltip("Копировать")
+                refs["editable_keys"] = editable_keys or set()
+                refs["mutations"] = [
+                    ui.button(icon="content_cut", on_click=lambda: _selection_action(scope, "cut"), color=None).props("flat round dense").tooltip("Вырезать"),
+                    ui.button(icon="delete_outline", on_click=lambda: _selection_action(scope, "delete"), color=None).props("flat round dense").tooltip("Удалить"),
+                ]
+                ui.button(icon="ios_share", on_click=lambda: _selection_action(scope, "share"), color=None).props("flat round dense").tooltip("Поделиться")
+                if local_archive:
+                    ui.button(icon="archive", on_click=lambda: _selection_action(scope, "archive"), color=None).props("flat round dense").tooltip("Архивировать")
+                ui.button(icon="visibility_off", on_click=lambda: _selection_action(scope, "hide"), color=None).props("flat round dense").tooltip("Скрыть из интерфейса")
             ui.button(
                 icon="close",
                 on_click=lambda: (_clear_selection(), _set_visible_checkboxes(refs, False), _refresh_selection_bar(refs)),
@@ -379,7 +445,8 @@ def render_explorer_screen(
         return refs
 
     def _selection_page_checkbox(refs: dict[str, Any]) -> None:
-        checkbox = ui.checkbox(value=False).props("dense").classes("rag-select-checkbox rag-select-page-checkbox")
+        checkbox = ui.checkbox(value=False).props('dense aria-label="Выбрать всё на странице"').classes(
+            "rag-select-checkbox rag-select-page-checkbox").tooltip("Выбрать всё на странице")
 
         def _on_page_toggle(_: Any) -> None:
             if refs.get("syncing"):
@@ -391,13 +458,13 @@ def render_explorer_screen(
         _refresh_selection_bar(refs)
 
     def _selection_checkbox(key: str, refs: dict[str, Any]) -> Any:
-        if refs.get("bar") is None:
-            # Нет панели действий — чекбокс выделения бесполезен.
-            return None
-        checkbox = ui.checkbox(
-            value=key in _selected_set(),
-            on_change=lambda e, k=key: (_set_key_selected(k, bool(e.value)), _refresh_selection_bar(refs)),
-        ).props("dense").classes("rag-select-checkbox")
+        def on_change(event):
+            if refs.get("syncing"):
+                return
+            _set_key_selected(key, bool(event.value))
+            _refresh_selection_bar(refs)
+
+        checkbox = ui.checkbox(value=key in _selected_set(), on_change=on_change).props("dense").classes("rag-select-checkbox")
         refs.setdefault("checkboxes", {})[key] = checkbox
         return checkbox
 
@@ -406,6 +473,59 @@ def render_explorer_screen(
             checkbox = _selection_checkbox(key, refs)
             if checkbox is not None:
                 checkbox.classes(add="rag-table-select-checkbox")
+
+    def _set_sort(value: str, *, toggle_if_active: bool = False) -> None:
+        value = value if value in {"По имени", "По размеру", "По дате"} else "По имени"
+        if toggle_if_active and state.explorer_sort == value:
+            state.explorer_desc = not bool(state.explorer_desc)
+        else:
+            state.explorer_sort = value
+            state.explorer_desc = False
+        state.explorer_page = 0
+        _save_explorer_settings(state)
+        render_fn()
+
+    def _toggle_sort_direction() -> None:
+        state.explorer_desc = not bool(state.explorer_desc)
+        state.explorer_page = 0
+        _save_explorer_settings(state)
+        render_fn()
+
+    def _sort_button(label: str, sort_value: str) -> None:
+        active = state.explorer_sort == sort_value
+        icon = "arrow_downward" if state.explorer_desc else "arrow_upward"
+        button = ui.button(
+            label,
+            icon=icon if active else None,
+            on_click=lambda value=sort_value: _set_sort(value, toggle_if_active=True),
+            color=None,
+        ).props("flat dense no-caps").classes("rag-sort-header" + (" active" if active else ""))
+        direction = "по возрастанию" if state.explorer_desc else "по убыванию"
+        button.tooltip(f"Сортировать {direction}" if active else f"Сортировать по полю «{label}»")
+
+    def _render_pages(total: int, refresh: Callable[[], None]) -> None:
+        start, stop = _explorer_page_bounds(state, total)
+        page = state.explorer_page
+
+        def go_to(number: int):
+            state.explorer_page = number
+            _clear_selection()
+            refresh()
+
+        def resize(event):
+            state.explorer_page_size = _explorer_page_size(event.value)
+            _save_explorer_settings(state)
+            go_to(start // state.explorer_page_size)
+
+        with ui.row().classes("rag-journal-pages w-full items-center justify-end gap-2").props("data-rag-local"):
+            ui.select(list(EXPLORER_PAGE_SIZES), value=state.explorer_page_size, label="Строк на странице",
+                      on_change=resize).props("outlined dense").classes("w-40")
+            ui.label(f"Максимум {EXPLORER_PAGE_SIZES[-1]}").classes("rag-meta mr-auto")
+            ui.button(icon="chevron_left", on_click=lambda: go_to(page - 1)).props(
+                'flat aria-label="Предыдущая страница"').tooltip("Предыдущая страница").set_enabled(start > 0)
+            ui.label(f"{start + 1}–{stop} из {total}" if total else "0 из 0")
+            ui.button(icon="chevron_right", on_click=lambda: go_to(page + 1)).props(
+                'flat aria-label="Следующая страница"').tooltip("Следующая страница").set_enabled(stop < total)
 
     # ── Explorer / Cloud Drive screen ─────────────────────────────────────────
 
@@ -426,8 +546,10 @@ def render_explorer_screen(
             ui.run_javascript(f"window.ragPushScreen({json.dumps(cloud_folder_route(cd_path))})")
             page_state.explorer_cd_path = cd_path
             page_state.explorer_page = 0
-            page_state.explorer_visible_count = _EXPLORER_PAGE_SIZE
+            page_state.explorer_visible_count = page_state.explorer_page_size
             page_state.explorer_selected_paths = []
+            page_state.explorer_filter = ""
+            page_state.explorer_trash_filter = ""
             _log_app_event(page_state, "cd_explorer", "open_folder", details={"cd_path": cd_path})
             render_fn()
 
@@ -472,7 +594,9 @@ def render_explorer_screen(
                     ui.label("Фильтры и вид").classes("font-semibold flex-1")
                     ui.button(icon="close", on_click=dlg.close, color=None).props("flat round dense")
                 ui.label(f"Папок: {len(child_folders)} · Файлов: {total_files}").classes("rag-meta")
-                extensions = sorted({Path(f.name).suffix.lower() for f in unfiltered_files if Path(f.name).suffix}
+                name = ui.input("Имя файла или папки", value=page_state.explorer_filter).props(
+                    "dense outlined clearable debounce=200").classes("w-full")
+                extensions = sorted({Path(f.name).suffix.lower() for f in data.files if Path(f.name).suffix}
                                     | {page_state.explorer_ext, ".pdf", ".docx", ".xlsx"} - {"Все"})
                 file_type = ui.select(["Все", *extensions], value=page_state.explorer_ext,
                                       label="Тип файла", with_input=True).props("dense outlined").classes("w-full")
@@ -500,7 +624,25 @@ def render_explorer_screen(
                     value=bool(page_state.explorer_show_hidden),
                 ).props("dense")
 
+                type_counts, date_counts, size_counts = map(_counted_options, (file_type, days, size))
+
+                def preview():
+                    show_hidden = bool(show_hidden_cb.value)
+                    types, dates, sizes = _cloud_filter_counts(
+                        (f for f in data.folders if show_hidden or not _is_hidden("cd", f.path)),
+                        (f for f in data.files if show_hidden or not _is_hidden("cd", f.path)),
+                        query=name.value or "", extension="" if file_type.value == "Все" else file_type.value or "",
+                        days=days.value or 0, size_band=size.value or "all", now=time.time(),
+                    )
+                    type_counts.props["counts"] = [types[key] for key in file_type.options]
+                    date_counts.props["counts"] = [dates[key] for key in _DATE_FILTERS]
+                    size_counts.props["counts"] = [sizes[key] for key in _SIZE_FILTERS]
+
+                for control in (name, file_type, days, size, show_hidden_cb):
+                    control.on_value_change(preview)
+
                 def _apply_mobile_filters() -> None:
+                    page_state.explorer_filter = str(name.value or "").strip()
                     page_state.explorer_ext = file_type.value or "Все"
                     page_state.explorer_days = int(days.value or 0)
                     page_state.explorer_size_band = size.value or "all"
@@ -508,7 +650,8 @@ def render_explorer_screen(
                     page_state.explorer_sort = str(sort_select.value or "По имени")
                     page_state.explorer_desc = str(sort_direction.value or "asc") == "desc"
                     page_state.explorer_show_hidden = bool(show_hidden_cb.value)
-                    page_state.explorer_visible_count = _EXPLORER_PAGE_SIZE
+                    page_state.explorer_page = 0
+                    _clear_selection()
                     _save_explorer_settings(page_state)
                     dlg.close()
                     render_fn()
@@ -517,12 +660,14 @@ def render_explorer_screen(
                     file_type.set_value("Все")
                     days.set_value(0)
                     size.set_value("all")
-                    page_state.explorer_filter = ""
+                    name.set_value("")
                     _apply_mobile_filters()
 
                 with ui.row().classes("w-full justify-between"):
                     ui.button("Сбросить", icon="filter_alt_off", on_click=reset_filters).props("flat dense no-caps")
-                    ui.button("Применить", icon="check", on_click=_apply_mobile_filters).props("unelevated dense no-caps")
+                    ui.button("Применить фильтры", icon="filter_alt", on_click=_apply_mobile_filters).props("unelevated no-caps")
+                ui.timer(0, preview, once=True)
+            dlg.on("hide", dlg.delete)
             dlg.open()
 
         async def _cd_upload_dialog() -> None:
@@ -572,7 +717,7 @@ def render_explorer_screen(
             "p-5 gap-4 w-full max-w-lg"
         ):
             with ui.row().classes("w-full items-center gap-3"):
-                ui.icon("cloud_download", size="28px").classes("text-indigo-400")
+                ui.icon("cloud_download", size="28px").style("color:var(--rag-action)")
                 with ui.column().classes("flex-1 min-w-0 gap-0"):
                     ui.label("Облако для Windows").classes("text-lg font-semibold")
                     ui.label("Файлы по запросу").classes("rag-meta text-xs")
@@ -614,10 +759,10 @@ def render_explorer_screen(
                                 ui.icon(
                                     "radio_button_checked" if is_cur else "radio_button_unchecked",
                                     size="16px",
-                                ).classes("text-indigo-500" if is_cur else "text-slate-400")
+                                ).style("color:var(--rag-action)" if is_cur else "color:var(--rag-muted)")
                                 with ui.column().classes("flex-1 gap-0"):
                                     ts = str(ver.get("created_at") or "")
-                                    label = f"Текущая · {ts[:19].replace('T', ' ')}" if is_cur else ts[:19].replace("T", " ")
+                                    label = f"Текущая · {_explorer_date(ts)}" if is_cur else _explorer_date(ts)
                                     ui.label(label).classes("text-sm" + (" font-semibold" if is_cur else " rag-meta"))
                                     size = int(ver.get("size_bytes") or 0)
                                     if size:
@@ -1303,7 +1448,7 @@ def render_explorer_screen(
                                         with ui.column().classes("gap-0 min-w-0 flex-1"):
                                             ui.label(f"Создал: {created_by}").classes("text-sm")
                                             ui.label(
-                                                f"До: {expires_at[:16].replace(chr(84), ' ')}" if expires_at else "Без срока"
+                                                f"До: {_explorer_date(expires_at)}" if expires_at else "Без срока"
                                             ).classes("rag-meta text-xs")
                                         ui.button(
                                             icon="content_copy",
@@ -1444,11 +1589,14 @@ def render_explorer_screen(
             _log_app_event(page_state, "cd_explorer", "unhide", details={"count": len(paths)})
             render_fn()
 
-        def _cd_selection_action(scope: str, action: str) -> None:
+        def _cd_selection_action(scope: str, action: str, *, row_path: str | None = None) -> None:
             if scope != "cd":
                 ui.notify("Действие доступно только в Cloud Drive.", type="warning")
                 return
-            paths = _selected_paths("cd")
+            if row_path is None:
+                paths = _selected_paths("cd", set(visible_keys))
+            else:
+                paths = [row_path] if _selection_key("cd", row_path) in visible_keys else []
             if not paths:
                 ui.notify("Ничего не выбрано.", type="warning")
                 return
@@ -1489,7 +1637,7 @@ def render_explorer_screen(
         if _is_trash_view:
             cd_path = ""  # don't pass __trash__ to backend helpers
         can_write = data.writable
-        child_folders, child_files = data.folders, data.files
+        child_folders, child_files = ([], []) if _is_trash_view else (list(data.folders), list(data.files))
         direct_shares, breadcrumbs, root_folder = data.direct_shares, data.breadcrumbs, data.root
 
         def _render_cd_header_breadcrumbs() -> None:
@@ -1535,8 +1683,7 @@ def render_explorer_screen(
             return " ".join(f'{key}="{html.escape(value, quote=True)}"' for key, value in attrs.items())
 
         def _cd_single_action(node_path: str, action: str) -> None:
-            _set_selected({_selection_key("cd", node_path)})
-            _cd_selection_action("cd", action)
+            _cd_selection_action("cd", action, row_path=node_path)
 
         def _cd_hidden_action_buttons(node_path: str, *, is_folder: bool, open_action: Callable[[], None], download_url: str = "") -> None:
             ui.button(on_click=open_action).props("data-rag-open").classes("rag-context-action-hidden")
@@ -1558,7 +1705,6 @@ def render_explorer_screen(
         direct_file_size = sum(int(file.size_bytes or 0) for file in child_files)
 
         # filter & sort
-        unfiltered_files = child_files
         name_q = page_state.explorer_filter.strip().lower()
         ext_q = page_state.explorer_ext if page_state.explorer_ext != "Все" else ""
         if name_q:
@@ -1566,8 +1712,10 @@ def render_explorer_screen(
             child_files   = [f for f in child_files   if name_q in f.name.lower()]
         filter_count = sum((bool(ext_q), bool(page_state.explorer_days), page_state.explorer_size_band != "all"))
         if filter_count:
+            child_folders = []
             since = time.time() - page_state.explorer_days * 86400 if page_state.explorer_days else 0
             child_files = [f for f in child_files if _file_matches_filters(f, ext_q, since, page_state.explorer_size_band)]
+        filter_count += int(bool(name_q))
         if not page_state.explorer_show_hidden:
             child_folders = [f for f in child_folders if not _is_hidden("cd", f.path)]
             child_files = [f for f in child_files if not _is_hidden("cd", f.path)]
@@ -1597,17 +1745,17 @@ def render_explorer_screen(
         # Bound each NiceGUI render. Large folders otherwise block Socket.IO
         # heartbeats while hundreds of interactive rows are constructed.
         total_files = len(child_files)
-        page_size = _EXPLORER_PAGE_SIZE
         entries: List[tuple[str, Any]] = [
             *(("folder", folder) for folder in child_folders),
             *(("file", file) for file in child_files),
         ]
         total_entries = len(entries)
-        page_state.explorer_visible_count = max(
-            page_size,
-            min(int(page_state.explorer_visible_count or page_size), max(page_size, total_entries)),
-        )
-        page_entries = entries[:page_state.explorer_visible_count]
+        start, stop = (0, 0) if _is_trash_view else _explorer_page_bounds(page_state, total_entries)
+        page_state.explorer_visible_count = stop - start
+        if start:
+            page_entries = entries[start:stop]
+        else:
+            page_entries = entries[:page_state.explorer_visible_count]
         page_folders = [item for item_type, item in page_entries if item_type == "folder"]
         page_files = [item for item_type, item in page_entries if item_type == "file"]
         editable_paths = {item["path"] for item in _cd_registry_acl_filter(
@@ -1703,118 +1851,118 @@ def render_explorer_screen(
                     ui.label(label_text)
                 ui.tooltip(tip)
 
-        def _set_cd_sort(value: str, *, toggle_if_active: bool = False) -> None:
-            value = value if value in {"По имени", "По размеру", "По дате"} else "По имени"
-            if toggle_if_active and page_state.explorer_sort == value:
-                page_state.explorer_desc = not bool(page_state.explorer_desc)
-            else:
-                page_state.explorer_sort = value
-                page_state.explorer_desc = False
-            page_state.explorer_visible_count = _EXPLORER_PAGE_SIZE
-            _save_explorer_settings(page_state)
-            render_fn()
-
-        def _toggle_cd_sort_direction() -> None:
-            page_state.explorer_desc = not bool(page_state.explorer_desc)
-            page_state.explorer_visible_count = _EXPLORER_PAGE_SIZE
-            _save_explorer_settings(page_state)
-            render_fn()
-
         def _render_sort_header(label: str, sort_value: str) -> None:
-            active = page_state.explorer_sort == sort_value
-            icon = "arrow_downward" if page_state.explorer_desc else "arrow_upward"
-            button = ui.button(
-                label,
-                icon=icon if active else None,
-                on_click=lambda value=sort_value: _set_cd_sort(value, toggle_if_active=True),
-                color=None,
-            ).props("flat dense no-caps").classes("rag-sort-header" + (" active" if active else ""))
-            direction = "по убыванию" if page_state.explorer_desc else "по возрастанию"
-            button.tooltip(f"Сортировать {direction}" if active else f"Сортировать по полю «{label}»")
+            if sort_value != "По имени" or _is_trash_view:
+                _sort_button(label, sort_value)
+                return
+            with ui.row().classes("items-center gap-1 no-wrap"):
+                _sort_button(label, sort_value)
+                ui.button(icon="filter_alt", color="primary" if filter_count else None,
+                          on_click=_cd_open_filters_dialog).props(
+                    'flat round dense size=sm aria-label="Фильтр файлов"').tooltip("Фильтры и вид")
 
         # ── Explorer command bar (hi-fi top area) ─────────────────────────
         parent_path = breadcrumbs[-2].path if len(breadcrumbs) >= 2 else ""
         can_go_up = bool(cd_path and root_folder is not None and cd_path != root_folder.path)
 
         with ui.column().classes("rag-explorer-commandbar w-full gap-2"):
+            with ui.row().classes("rag-page-heading"):
+                ui.label("Корзина файлов" if _is_trash_view else "Файлы").classes("rag-page-title")
+                with ui.row().classes("rag-page-actions"):
+                    if _is_trash_view:
+                        ui.button("В корень", icon="arrow_back", on_click=lambda: _cd_open_folder("")).props("flat dense no-caps")
+                    else:
+                        up_btn = ui.button(
+                            icon="arrow_upward",
+                            on_click=lambda: _cd_open_folder(parent_path),
+                            color=None,
+                        ).props("flat round dense").classes("rag-explorer-iconbtn")
+                        if not can_go_up:
+                            up_btn.disable()
+                        up_btn.tooltip("На уровень выше")
+                    ui.button(icon="refresh", on_click=lambda: render_fn(), color=None).props("flat round dense").classes("rag-explorer-iconbtn").tooltip("Обновить")
+                    ui.button("Дерево", icon="account_tree", on_click=_cd_open_tree_dialog, color=None).props("outline dense no-caps").classes("rag-explorer-mobile-only")
+                    if not _is_trash_view:
+                        ui.button(
+                            "Диск для Windows",
+                            icon="cloud_download",
+                            on_click=cloud_files_install_dialog.open,
+                            color=None,
+                        ).props("outline dense no-caps").classes("rag-filter-top-action").tooltip("Установить RAG Cloud Drive")
+                        if can_write:
+                            ui.button("Загрузить", icon="upload", on_click=_cd_upload_dialog, color=None).props("outline dense no-caps")
+                            ui.button("Создать", icon="add", on_click=_cd_create_picker_dialog, color=None).props("flat dense no-caps")
+                        elif not cd_path:
+                            ui.button("Новая папка", icon="create_new_folder", on_click=lambda: _cd_create_dialog("folder"),
+                                      color=None).props("flat dense no-caps")
+                        if can_write and dict(getattr(page_state, "explorer_clipboard", {}) or {}).get("scope") == "cd":
+                            ui.button("Вставить", icon="content_paste", on_click=_cd_paste_clipboard, color=None).props("outline dense no-caps")
+
             _render_cd_inline_breadcrumbs()
             with ui.row().classes("rag-explorer-actionline"):
-                up_btn = ui.button(
-                    icon="arrow_upward",
-                    on_click=lambda: _cd_open_folder(parent_path),
-                    color=None,
-                ).props("flat round dense").classes("rag-explorer-iconbtn")
-                if not can_go_up:
-                    up_btn.disable()
-                ui.button(icon="refresh", on_click=lambda: render_fn(), color=None).props("flat round dense").classes("rag-explorer-iconbtn").tooltip("Обновить")
-                folder_search = ui.input(
-                    placeholder=(
-                        "Поиск по имени файла и пути" if is_distribution_path(cd_path)
-                        else "семантический поиск в этой папке"
-                    ),
-                ).props("dense borderless clearable").classes("rag-explorer-folder-search")
+                if _is_trash_view:
+                    def apply_trash_filter():
+                        page_state.explorer_trash_filter = str(trash_search.value or "").strip()
+                        page_state.explorer_page = 0
+                        _clear_selection()
+                        render_fn()
 
-                async def _search_current_folder() -> None:
-                    query = str(folder_search.value or "").strip()
-                    if not query:
-                        return
-                    await choose_query_fn(f'{query} path:"{cd_path}"' if cd_path else query)
+                    trash_search = ui.input(label="Имя или путь", value=page_state.explorer_trash_filter).props(
+                        "dense outlined clearable").classes("rag-trash-search flex-1")
+                    trash_search.on("keydown.enter", apply_trash_filter)
+                    ui.button("Применить фильтры", icon="filter_alt", on_click=apply_trash_filter).props("no-caps")
+                else:
+                    folder_search = ui.input(
+                        placeholder=(
+                            "Поиск по имени файла и пути" if is_distribution_path(cd_path)
+                            else "семантический поиск в этой папке"
+                        ),
+                    ).props("dense borderless clearable").classes("rag-explorer-folder-search")
 
-                folder_search.on("keydown.enter", _search_current_folder)
-                ui.button("Дерево", icon="account_tree", on_click=_cd_open_tree_dialog, color=None).props("outline dense no-caps").classes("rag-explorer-mobile-only")
-                if not _is_trash_view:
+                    async def _search_current_folder() -> None:
+                        query = str(folder_search.value or "").strip()
+                        if not query:
+                            return
+                        await choose_query_fn(f'{query} path:"{cd_path}"' if cd_path else query)
+
+                    folder_search.on("keydown.enter", _search_current_folder)
                     label = f"Фильтры ({filter_count})" if filter_count else "Фильтры"
                     ui.button(label, icon="filter_alt", on_click=_cd_open_filters_dialog, color=None).props(
                         'outline dense no-caps aria-label="Фильтры и вид"').tooltip("Фильтры и вид")
-                ui.button(
-                    "Диск для Windows",
-                    icon="cloud_download",
-                    on_click=cloud_files_install_dialog.open,
-                    color=None,
-                ).props("outline dense no-caps").classes("rag-filter-top-action").tooltip("Установить RAG Cloud Drive")
-                if can_write:
-                    ui.button("Загрузить", icon="upload", on_click=_cd_upload_dialog, color=None).props("outline dense no-caps")
-                    ui.button("Создать", icon="add", on_click=_cd_create_picker_dialog, color=None).props("flat dense no-caps")
-                elif not cd_path and not _is_trash_view:
-                    ui.button("Новая папка", icon="create_new_folder", on_click=lambda: _cd_create_dialog("folder"),
-                              color=None).props("flat dense no-caps")
-                if can_write and dict(getattr(page_state, "explorer_clipboard", {}) or {}).get("scope") == "cd":
-                    ui.button("Вставить", icon="content_paste", on_click=_cd_paste_clipboard, color=None).props("outline dense no-caps")
-                ui.separator().props("vertical")
-                ui.button(
-                    "скрытые: да" if page_state.explorer_show_hidden else "скрытые: нет",
-                    icon="visibility" if page_state.explorer_show_hidden else "visibility_off",
-                    color=None,
-                    on_click=lambda: (
-                        setattr(page_state, "explorer_show_hidden", not bool(page_state.explorer_show_hidden)),
-                        _save_explorer_settings(page_state),
-                        render_fn(),
-                    ),
-                ).props("flat dense no-caps").classes("rag-filter-top-action")
+                    ui.button(
+                        "скрытые: да" if page_state.explorer_show_hidden else "скрытые: нет",
+                        icon="visibility" if page_state.explorer_show_hidden else "visibility_off",
+                        color=None,
+                        on_click=lambda: (
+                            setattr(page_state, "explorer_show_hidden", not bool(page_state.explorer_show_hidden)),
+                            setattr(page_state, "explorer_page", 0),
+                            _save_explorer_settings(page_state),
+                            render_fn(),
+                        ),
+                    ).props("flat dense no-caps").classes("rag-filter-top-action")
                 ui.space()
-                ui.label("Сорт:").classes("rag-explorer-sort-label")
                 ui.select(
                     ["По имени", "По размеру", "По дате"],
-                    value=page_state.explorer_sort,
-                    on_change=lambda e: _set_cd_sort(str(e.value or "По имени")),
+                    value=page_state.explorer_sort, label="Сортировка",
+                    on_change=lambda e: _set_sort(str(e.value or "По имени")),
                 ).props("dense outlined").classes("w-36")
                 ui.button(
                     icon="arrow_downward" if page_state.explorer_desc else "arrow_upward",
-                    on_click=_toggle_cd_sort_direction,
+                    on_click=_toggle_sort_direction,
                     color=None,
                 ).props("flat round dense").classes("rag-explorer-iconbtn rag-filter-top-action").tooltip(
                     "По убыванию" if page_state.explorer_desc else "По возрастанию"
                 )
-                ui.select(
-                    ["Таблица", "Список"],
-                    value=page_state.explorer_view if page_state.explorer_view in ("Таблица", "Список") else "Таблица",
-                    on_change=lambda e: (
-                        setattr(page_state, "explorer_view", e.value),
-                        setattr(page_state, "explorer_visible_count", _EXPLORER_PAGE_SIZE),
-                        _save_explorer_settings(page_state),
-                        render_fn(),
-                    ),
-                ).props("dense outlined").classes("w-32")
+                if not _is_trash_view:
+                    ui.select(
+                        ["Таблица", "Список"], label="Вид",
+                        value=page_state.explorer_view if page_state.explorer_view in ("Таблица", "Список") else "Таблица",
+                        on_change=lambda e: (
+                            setattr(page_state, "explorer_view", e.value),
+                            _save_explorer_settings(page_state),
+                            render_fn(),
+                        ),
+                    ).props("dense outlined").classes("w-32")
 
         # ── Layout skeleton ───────────────────────────────────────────────
         with ui.row().classes("rag-explorer-v2-layout w-full gap-3 items-start"):
@@ -1943,6 +2091,12 @@ def render_explorer_screen(
             ui.separator()
             ui.label("Фильтры").classes("font-semibold text-sm")
             with ui.column().classes("w-full gap-1"):
+                if name_q:
+                    ui.label(f"Имя: {page_state.explorer_filter}").classes("rag-chip rag-filter-chip active")
+                if page_state.explorer_days:
+                    ui.label(_DATE_FILTERS[page_state.explorer_days]).classes("rag-chip rag-filter-chip active")
+                if page_state.explorer_size_band != "all":
+                    ui.label(_SIZE_FILTERS[page_state.explorer_size_band]).classes("rag-chip rag-filter-chip active")
                 ui.label(f"Тип: {page_state.explorer_ext}").classes(
                     "rag-chip rag-filter-chip" + (" active" if page_state.explorer_ext != "Все" else "")
                 )
@@ -1961,13 +2115,20 @@ def render_explorer_screen(
                 *[_selection_key("cd", f.path) for f in page_files],
             ]
             if _is_trash_view:
-                with ui.row().classes("w-full items-center gap-2"):
-                    ui.icon("delete_outline", size="22px").classes("text-slate-500")
-                    ui.label("Корзина").classes("text-xl font-semibold flex-1")
-                    ui.button("В корень", icon="arrow_back", on_click=lambda: _cd_open_folder("")).props("flat dense no-caps")
-                    ui.button(icon="refresh", on_click=render_fn, color=None).props("flat round dense").tooltip("Обновить")
-                trash_items, restorable = data.trash, data.restorable
-                if not trash_items:
+                name = page_state.explorer_trash_filter.casefold()
+                trash_items = [item for item in data.trash if name in str(item.get("path") or "").casefold()]
+                sort_field = {"По размеру": "size_bytes", "По дате": "deleted_at"}.get(sort_key, "name")
+                trash_items.sort(
+                    key=lambda item: int(item.get(sort_field) or 0) if sort_field == "size_bytes"
+                    else str(item.get(sort_field) or "").casefold(),
+                    reverse=rev,
+                )
+                start, stop = _explorer_page_bounds(page_state, len(trash_items))
+                trash_page = trash_items[start:stop]
+                selection_refs = _render_selection_bar(
+                    scope="trash", visible_keys=[_selection_key("trash", item["path"]) for item in trash_page],
+                )
+                if not data.trash:
                     with ui.column().classes("w-full items-center justify-center py-12 gap-3"):
                         ui.icon("delete_outline", size="56px").classes("text-slate-300 dark:text-slate-600")
                         ui.label("Корзина пуста").classes("text-xl font-semibold text-slate-500")
@@ -1975,30 +2136,40 @@ def render_explorer_screen(
                             "rag-meta text-xs text-center max-w-sm"
                         )
                     return
+                if not trash_items:
+                    ui.label("По фильтру ничего не найдено.").classes("rag-meta")
+                else:
+                    with ui.row().classes("w-full items-center gap-2 px-2"):
+                        _selection_page_checkbox(selection_refs)
+                        _render_sort_header("Имя", "По имени")
+                        _render_sort_header("Удалён", "По дате")
+                        _render_sort_header("Размер", "По размеру")
                 with ui.column().classes("w-full gap-2"):
-                    for item in trash_items:
+                    for item in trash_page:
                         node_type = str(item.get("node_type") or "")
                         is_folder = node_type == "folder"
                         path = str(item.get("path") or "")
                         name = str(item.get("name") or path.rsplit("/", 1)[-1] or "/")
                         deleted_at = str(item.get("deleted_at") or "")
                         with ui.row().classes("rag-explorer-item w-full p-2 items-center gap-3"):
+                            _selection_checkbox(_selection_key("trash", path), selection_refs)
                             ui.icon("folder" if is_folder else "description", size="24px").classes(
                                 "text-yellow-500" if is_folder else "text-slate-500"
                             )
                             with ui.column().classes("flex-1 min-w-0 gap-0"):
                                 ui.label(name).classes("text-sm font-medium truncate")
                                 ui.label(path or "/").classes("rag-path text-xs truncate")
-                                ui.label(f"Удалено: {deleted_at[:19].replace('T', ' ') if deleted_at else 'неизвестно'}").classes("rag-meta text-xs")
+                                ui.label(f"Удалено: {_explorer_date(deleted_at)}").classes("rag-meta text-xs")
                             if not is_folder:
                                 ui.label(_cd_file_size(int(item.get("size_bytes") or 0))).classes("rag-meta text-xs")
-                            if path in restorable:
+                            if path in data.restorable:
                                 ui.button(
                                     "Восстановить",
                                     icon="restore_from_trash",
                                     on_click=lambda p=path: _cd_restore_node(p),
                                     color=None,
                                 ).props("outline dense no-caps")
+                _render_pages(len(trash_items), render_fn)
                 return
 
             if direct_shares:
@@ -2051,13 +2222,17 @@ def render_explorer_screen(
             else:
                 # ── Список view ────────────────────────────────────────────
                 if page_state.explorer_view == "Список":
+                    with ui.row().classes("w-full items-center gap-2 px-2"):
+                        _selection_page_checkbox(selection_refs)
+                        _render_sort_header("Имя", "По имени")
+                        _render_sort_header("Изменён", "По дате")
+                        _render_sort_header("Размер", "По размеру")
                     if page_folders:
                         with ui.column().classes("rag-explorer-list w-full"):
                             for folder in page_folders:
                                 item_key = _selection_key("cd", folder.path)
                                 folder_row = ui.row().classes(
                                     "rag-explorer-item w-full p-2 items-center gap-3"
-                                    + (" selected" if item_key in _selected_set() else "")
                                     + (" rag-hidden-item" if _is_hidden("cd", folder.path) else "")
                                 )
                                 folder_row.props(_cd_context_props(folder.path, is_folder=True))
@@ -2086,7 +2261,6 @@ def render_explorer_screen(
                                 download_url = _cd_download_url(f.path)
                                 file_row = ui.row().classes(
                                     "rag-explorer-item w-full p-2 items-center gap-3"
-                                    + (" selected" if item_key in _selected_set() else "")
                                     + (" rag-hidden-item" if _is_hidden("cd", f.path) else "")
                                 )
                                 file_row.props(_cd_context_props(f.path, is_folder=False, download_url=download_url))
@@ -2146,7 +2320,6 @@ def render_explorer_screen(
                             item_key = _selection_key("cd", folder.path)
                             folder_row_classes = (
                                 "rag-file-table-row"
-                                + (" selected" if item_key in _selected_set() else "")
                                 + (" rag-hidden-item" if _is_hidden("cd", folder.path) else "")
                             )
                             folder_row = ui.element("div").classes(folder_row_classes)
@@ -2173,7 +2346,6 @@ def render_explorer_screen(
                             download_url = _cd_download_url(f.path)
                             file_row_classes = (
                                 "rag-file-table-row"
-                                + (" selected" if item_key in _selected_set() else "")
                                 + (" rag-hidden-item" if _is_hidden("cd", f.path) else "")
                             )
                             file_row = ui.element("div").classes(file_row_classes)
@@ -2212,36 +2384,21 @@ def render_explorer_screen(
                                     render_edit_menu(f, folder=False)
                                 _cd_hidden_action_buttons(f.path, is_folder=False, open_action=lambda fi=f: _cd_open_file(fi), download_url=download_url)
 
-                # Progressive loading keeps the first render bounded without forcing
-                # users through expensive full-screen page transitions.
-                visible_entry_count = len(page_entries)
-                remaining_entries = max(0, total_entries - visible_entry_count)
-                if remaining_entries:
+                # Allow the first page to grow in steps, up to the normal page limit.
+                next_size = next((size for size in EXPLORER_PAGE_SIZES if size > page_state.explorer_page_size), None)
+                if start == 0 and stop < total_entries and next_size:
                     def _load_more_entries() -> None:
-                        page_state.explorer_visible_count = min(
-                            total_entries,
-                            visible_entry_count + _EXPLORER_PAGE_SIZE,
-                        )
-                        _log_app_event(
-                            page_state,
-                            "cd_explorer",
-                            "load_more",
-                            details={
-                                "path": cd_path,
-                                "visible": page_state.explorer_visible_count,
-                                "total": total_entries,
-                            },
-                        )
+                        page_state.explorer_page_size = next_size
+                        _log_app_event(page_state, "cd_explorer", "load_more", details={
+                            "path": cd_path, "visible": min(total_entries, next_size), "total": total_entries,
+                        })
                         render_fn()
 
-                    with ui.column().classes("w-full items-center gap-1 mt-2"):
-                        ui.button(
-                            f"Загрузить ещё ({min(_EXPLORER_PAGE_SIZE, remaining_entries)})",
-                            icon="expand_more",
-                            on_click=_load_more_entries,
-                            color=None,
-                        ).props("flat dense no-caps").classes("rag-explorer-load-more")
-                        ui.label(f"Показано {visible_entry_count} из {total_entries}").classes("rag-meta text-xs")
+                    ui.button(
+                        f"Загрузить ещё ({min(next_size, total_entries) - stop})",
+                        icon="expand_more", on_click=_load_more_entries, color=None,
+                    ).props("flat dense no-caps").classes("rag-explorer-load-more self-center")
+            _render_pages(total_entries, render_fn)
 
         badges.schedule(svc.registry.file_job_badges)
         if folder_size_ids and folder_sizes_need_refresh and not page_state.explorer_folder_size_loading:
@@ -2328,7 +2485,8 @@ def render_explorer_screen(
         state.explorer_path = str(path)
         ui.run_javascript(f"window.ragPushScreen({json.dumps(explorer_route(state))})")
         state.explorer_page = 0
-        state.explorer_visible_count = _EXPLORER_PAGE_SIZE
+        state.explorer_visible_count = state.explorer_page_size
+        state.explorer_filter = ""
         state.explorer_selected_paths = []
         _get_auth_db(state).touch_favorite(username=_username(state), path=str(path))
         _log_app_event(state, "explorer", "open_folder", details={"path": str(path)})
@@ -2360,7 +2518,7 @@ def render_explorer_screen(
                 ui.button(icon="close", on_click=dlg.close, color=None).props("flat round dense")
 
             with ui.row().classes("w-full items-center gap-3") as spinner_row:
-                ui.spinner("dots", size="1.8em").classes("text-indigo-500")
+                ui.spinner("dots", size="1.8em", color=None).style("color:var(--rag-action)")
                 ui.label("Распознаю…").classes("rag-meta")
 
             meta_label = ui.label("").classes("rag-meta")
@@ -2368,8 +2526,8 @@ def render_explorer_screen(
 
             with ui.element("div").style(
                 "flex:1;min-height:240px;max-height:52vh;overflow-y:auto;"
-                "border:1px solid #e5e7eb;border-radius:6px;padding:8px;"
-                "font-family:var(--rag-font-mono,monospace);font-size:12px;background:#f9fafb"
+                "border:1px solid var(--rag-border);border-radius:6px;padding:8px;"
+                "font-family:var(--rag-font-mono,monospace);font-size:12px;background:var(--rag-sunken);color:var(--rag-text)"
             ) as result_box:
                 result_html = ui.html("")
             result_box.set_visibility(False)
@@ -2409,7 +2567,7 @@ def render_explorer_screen(
             for line in text.split("\n"):
                 if line.startswith("Страница:"):
                     html_parts.append(
-                        f'<div style="color:#6366f1;font-weight:600;border-top:1px solid #e5e7eb;'
+                        f'<div style="color:var(--rag-action);font-weight:600;border-top:1px solid var(--rag-border);'
                         f'margin:6px 0 3px;padding-top:4px">{html.escape(line)}</div>'
                     )
                 else:
@@ -2460,7 +2618,6 @@ def render_explorer_screen(
         item_key = _selection_key("fs", str(path))
         tile = ui.column().classes(
             f"rag-explorer-item items-center gap-1 p-2 {size_class}{system_class}"
-            + (" selected" if item_key in _selected_set() else "")
         )
         tile.props(explorer_context_props(path, is_dir=is_dir))
         with tile:
@@ -2486,7 +2643,6 @@ def render_explorer_screen(
         item_key = _selection_key("fs", str(path))
         row = ui.row().classes(
             f"rag-explorer-item w-full p-2 items-center gap-3{system_class}"
-            + (" selected" if item_key in _selected_set() else "")
         )
         row.props(explorer_context_props(path, is_dir=is_dir))
         with row:
@@ -2609,20 +2765,27 @@ def render_explorer_screen(
         if state.header_explorer_actions is not None:
             state.header_explorer_actions.clear()
 
-        dirs, files, total_files = _file_rows(current, state)
-        state.explorer_page = max(0, min(state.explorer_page, max(0, (len(files) - 1) // PAGE_SIZE)))
-        page_files = files[state.explorer_page * PAGE_SIZE : (state.explorer_page + 1) * PAGE_SIZE]
-        visible_keys = [_selection_key("fs", str(path)) for path in [*dirs, *page_files]]
+        type_counts: dict[str, int] = {}
+        dirs, files, total_files = _file_rows(current, state, type_counts=type_counts)
+        options = ["Все", *sorted((set(type_counts) | {state.explorer_ext, ".docx", ".xlsx", ".xls", ".pdf"}) - {"Все"})]
+        if file_type.options != options:
+            file_type.set_options(options, value=state.explorer_ext)
+        fs_counts.props["counts"] = [type_counts.get(key, 0) for key in options]
+        entries = [*dirs, *files]
+        start, stop = _explorer_page_bounds(state, len(entries))
+        page_entries = entries[start:stop]
+        visible_keys = [_selection_key("fs", str(path)) for path in page_entries]
 
         with entries_area:
+            selection_refs = _render_selection_bar(scope="fs", visible_keys=visible_keys)
             _render_fs_inline_breadcrumbs()
             with ui.row().classes("w-full items-center gap-2"):
-                up_button = ui.button(icon="arrow_upward", on_click=lambda: (_log_app_event(state, "explorer", "up", details={"path": str(current.parent)}), open_folder(current.parent)), color=None).props("outline round dense")
-                up_button.tooltip("На уровень выше")
-                if current == root:
-                    up_button.disable()
-                ui.label(f"папок {len(dirs)} · файлов {total_files}").classes("rag-path")
-            selection_refs = _render_selection_bar(scope="fs", visible_keys=visible_keys)
+                if entries:
+                    _selection_page_checkbox(selection_refs)
+                _sort_button("Имя", "По имени")
+                _sort_button("Изменён", "По дате")
+                _sort_button("Размер", "По размеру")
+                ui.label(f"Папок: {len(dirs)} · Файлов: {total_files}").classes("rag-path ml-auto")
 
             if state.favorites:
                 with ui.row().classes("rag-bookmarks"):
@@ -2644,31 +2807,25 @@ def render_explorer_screen(
 
             if not dirs and not files:
                 ui.label("Нет элементов, соответствующих фильтру.").classes("rag-card p-4 rag-meta")
-                return
-
-            if state.explorer_view in {"Крупные значки", "Средние значки", "Мелкие значки"}:
+            elif state.explorer_view in {"Крупные значки", "Средние значки", "Мелкие значки"}:
                 grid_class = {
                     "Крупные значки": "",
                     "Средние значки": "medium",
                     "Мелкие значки": "small",
                 }[state.explorer_view]
                 with ui.element("div").classes(f"rag-explorer-grid {grid_class} w-full"):
-                    for path in [*dirs, *page_files]:
+                    for path in page_entries:
                         render_tile(path, path.is_dir(), grid_class, selection_refs)
             elif state.explorer_view == "Список":
                 with ui.column().classes("rag-explorer-list w-full"):
-                    for path in [*dirs, *page_files]:
+                    for path in page_entries:
                         render_row(path, path.is_dir(), selection_refs, compact=True)
             else:
                 with ui.column().classes("w-full gap-2"):
-                    for path in [*dirs, *page_files]:
+                    for path in page_entries:
                         render_row(path, path.is_dir(), selection_refs, compact=False)
 
-            if total_files > PAGE_SIZE:
-                with ui.row().classes("items-center gap-2"):
-                    ui.button("Назад", on_click=lambda: (setattr(state, "explorer_page", max(0, state.explorer_page - 1)), render_entries())).props("outline")
-                    ui.label(f"Страница {state.explorer_page + 1} из {(total_files + PAGE_SIZE - 1) // PAGE_SIZE}").classes("rag-meta")
-                    ui.button("Вперед", on_click=lambda: (setattr(state, "explorer_page", state.explorer_page + 1), render_entries())).props("outline")
+            _render_pages(len(entries), render_entries)
 
     with tree_area:
         _tree_filter = [""]
@@ -2739,12 +2896,14 @@ def render_explorer_screen(
 
     with toolbar:
         current_for_toolbar = _safe_explorer_path(state)
-        with ui.row().classes("rag-card w-full p-2 gap-2 items-center"):
-            up_btn = ui.button(icon="arrow_upward", on_click=lambda: open_folder(current_for_toolbar.parent), color=None).props("flat round dense").tooltip("На уровень вверх")
-            if current_for_toolbar == root:
-                up_btn.disable()
-            ui.button(icon="refresh", on_click=lambda: render_fn(), color=None).props("flat round dense").tooltip("Обновить")
-            render_star(current_for_toolbar, item_type="folder")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Файлы").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                up_btn = ui.button(icon="arrow_upward", on_click=lambda: open_folder(current_for_toolbar.parent), color=None).props("flat round dense").tooltip("На уровень вверх")
+                if current_for_toolbar == root:
+                    up_btn.disable()
+                ui.button(icon="refresh", on_click=lambda: render_fn(), color=None).props("flat round dense").tooltip("Обновить")
+                render_star(current_for_toolbar, item_type="folder")
         with ui.row().classes("rag-card w-full p-2 gap-2 items-center"):
             ui.icon("search").classes("text-lg")
             _folder_search_input = ui.input(placeholder="Семантический поиск только в этой папке").props("borderless dense").classes("flex-1")
@@ -2762,24 +2921,37 @@ def render_explorer_screen(
                 _folder_ai_cb.disable()
             _folder_ai_cb.on_value_change(lambda e: (setattr(state, "ai_search_expand", bool(e.value)), _save_ui_settings(state)))
         with ui.row().classes("rag-card w-full p-3 gap-3 items-center"):
-            filter_input = ui.input(placeholder="Фильтр по имени", value=state.explorer_filter).props("dense outlined clearable debounce=0").classes("min-w-64 flex-1")
+            filter_input = ui.input(label="Имя файла или папки", value=state.explorer_filter).props(
+                "dense outlined clearable debounce=250").classes("min-w-40 flex-1")
 
             def update_explorer_setting(attr: str, value: Any) -> None:
                 setattr(state, attr, value)
-                state.explorer_page = 0
-                state.explorer_visible_count = _EXPLORER_PAGE_SIZE
+                if attr != "explorer_view":
+                    state.explorer_page = 0
+                    _clear_selection()
                 _save_explorer_settings(state)
                 _log_app_event(state, "explorer", "change_setting", details={attr: value})
                 render_fn()
 
-            ui.select(["Все", ".docx", ".xlsx", ".xls", ".pdf"], value=state.explorer_ext, on_change=lambda e: update_explorer_setting("explorer_ext", e.value)).props("dense outlined").classes("w-36")
-            ui.select(["Крупные значки", "Средние значки", "Мелкие значки", "Список", "Таблица"], value=state.explorer_view, on_change=lambda e: update_explorer_setting("explorer_view", e.value)).props("dense outlined").classes("w-44")
-            ui.select(["По имени", "По размеру", "По дате"], value=state.explorer_sort, on_change=lambda e: update_explorer_setting("explorer_sort", e.value)).props("dense outlined").classes("w-40")
-            ui.select(["По возрастанию", "По убыванию"], value="По убыванию" if state.explorer_desc else "По возрастанию", on_change=lambda e: update_explorer_setting("explorer_desc", e.value == "По убыванию")).props("dense outlined").classes("w-44")
+            file_type = ui.select([state.explorer_ext], value=state.explorer_ext, label="Тип файла", with_input=True,
+                                  on_change=lambda e: update_explorer_setting("explorer_ext", e.value or "Все")
+                                  ).props("dense outlined").classes("w-36")
+            fs_counts = _counted_options(file_type)
+            ui.select(["По имени", "По размеру", "По дате"], value=state.explorer_sort, label="Сортировка",
+                      on_change=lambda e: _set_sort(e.value)).props("dense outlined").classes("w-36")
+            ui.button(icon="arrow_downward" if state.explorer_desc else "arrow_upward",
+                      on_click=_toggle_sort_direction, color=None).props("flat round dense").tooltip(
+                "По убыванию" if state.explorer_desc else "По возрастанию")
+            ui.select(["Крупные значки", "Средние значки", "Мелкие значки", "Список", "Таблица"],
+                      value=state.explorer_view, label="Вид",
+                      on_change=lambda e: update_explorer_setting("explorer_view", e.value)
+                      ).props("dense outlined").classes("w-44")
 
             def apply_filter(event: events.ValueChangeEventArguments | events.GenericEventArguments | None = None) -> None:
                 _apply_explorer_filter_input(state, event, filter_input.value)
-                render_fn()
+                _clear_selection()
+                render_entries()
+                render_explorer_details()
 
             filter_input.on_value_change(apply_filter)
 

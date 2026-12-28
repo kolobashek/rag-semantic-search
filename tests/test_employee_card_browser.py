@@ -49,6 +49,7 @@ def test_saved_card_add_and_edit_period(office, pages):
     expect(card.get_by_text("Компания А · с 03.01.2026")).to_be_visible()
     expect(name).to_have_value("Несохранённое изменение")
     periods.click()
+    period.get_by_role("row").filter(has_text="Компания А").get_by_role("checkbox").click()
     period.get_by_role("button", name="Изменить период").click()
     period.get_by_label("Дата увольнения", exact=True).fill("2026-02-13")
     save.click()

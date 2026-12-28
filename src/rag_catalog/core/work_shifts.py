@@ -1446,16 +1446,41 @@ class WorkShiftJournal:
             self._resolve_legacy_authors(visible)
             return visible
 
-    def audit(self, token: str, *, offset: int = 0, limit: int = 50) -> dict:
+    def _audit_scope(self, token: str):
         user = self._user(token)
         if not can_manage_shifts(user):
             raise PermissionError("История всех путевых доступна диспетчеру")
+        scope, params = _scope_sql(user, management=True)
+        return "FROM shift_events e JOIN shifts s ON s.id=e.shift_id WHERE (" + scope + ")", params
+
+    def audit_index(self, token: str) -> list[dict]:
+        """Only list fields. The pair of snapshots is read on demand for one event."""
+        joined, params = self._audit_scope(token)
+        with self._connection() as conn:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT e.id,e.shift_id,e.action,e.actor,e.actor_name,e.created_at " + joined + " ORDER BY e.id DESC",
+                params,
+            )]
+        self._resolve_legacy_authors(rows)
+        return rows
+
+    def audit_event(self, token: str, event_id: int) -> dict:
+        if type(event_id) is not int or not 0 < event_id < 2**63:
+            raise ValueError("Некорректный номер события")
+        page = self.audit(token, limit=1, event_id=event_id)
+        if not page["rows"]:
+            raise PermissionError("Событие недоступно")
+        return page["rows"][0]
+
+    def audit(self, token: str, *, offset: int = 0, limit: int = 50, event_id: int | None = None) -> dict:
+        joined, params = self._audit_scope(token)
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Некорректная страница истории")
+        if event_id is not None:
+            joined += " AND e.id=?"
+            params = [*params, event_id]
         with self._connection() as conn:
             conn.execute("BEGIN")
-            scope, params = _scope_sql(user, management=True)
-            joined = "FROM shift_events e JOIN shifts s ON s.id=e.shift_id WHERE " + scope
             total = conn.execute("SELECT count(*) " + joined, params).fetchone()[0]
             rows = [dict(row) for row in conn.execute("""
                 SELECT e.*, (SELECT p.snapshot FROM shift_events p

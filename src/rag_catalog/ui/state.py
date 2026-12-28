@@ -25,6 +25,18 @@ from .system import _telemetry_db_path
 _APP_EVENT_LOGGER = logging.getLogger("rag_catalog.ui.events")
 _APP_EVENT_LOGGER.setLevel(logging.INFO)
 
+EXPLORER_PAGE_SIZES = (10, 25, 50, 100, 200)
+EXPLORER_DEFAULT_PAGE_SIZE = 25
+
+
+def _explorer_page_size(value: Any) -> int:
+    try:
+        size = int(value)
+    except (ValueError, TypeError, OverflowError):
+        return EXPLORER_DEFAULT_PAGE_SIZE
+    return size if size in EXPLORER_PAGE_SIZES else EXPLORER_DEFAULT_PAGE_SIZE
+
+
 # ─────────────────────────── PageState ─────────────────────────────────────
 
 @dataclass
@@ -70,7 +82,9 @@ class PageState:
     explorer_desc: bool = False
     explorer_view: str = "Таблица"
     explorer_page: int = 0
-    explorer_visible_count: int = 40
+    explorer_page_size: int = EXPLORER_DEFAULT_PAGE_SIZE
+    explorer_visible_count: int = EXPLORER_DEFAULT_PAGE_SIZE
+    explorer_trash_filter: str = ""
     explorer_cd_path: str = ""
     explorer_share_path: str = ""
     explorer_tree_open: List[str] = field(default_factory=list)
@@ -141,7 +155,8 @@ def capture_screen_state(state: PageState, screen: Optional[str] = None) -> Dict
             "explorer_desc": state.explorer_desc,
             "explorer_view": state.explorer_view,
             "explorer_page": state.explorer_page,
-            "explorer_visible_count": state.explorer_visible_count,
+            "explorer_page_size": state.explorer_page_size,
+            "explorer_trash_filter": state.explorer_trash_filter,
             "explorer_cd_path": state.explorer_cd_path,
             "explorer_tree_open": list(state.explorer_tree_open),
             "explorer_selected_paths": list(state.explorer_selected_paths),
@@ -193,7 +208,9 @@ def restore_screen_state(state: PageState, screen: Optional[str] = None) -> bool
         state.explorer_desc = bool(snapshot.get("explorer_desc"))
         state.explorer_view = str(snapshot.get("explorer_view") or "Таблица")
         state.explorer_page = int(snapshot.get("explorer_page") or 0)
-        state.explorer_visible_count = max(40, int(snapshot.get("explorer_visible_count") or 40))
+        state.explorer_page_size = _explorer_page_size(snapshot.get("explorer_page_size", state.explorer_page_size))
+        state.explorer_visible_count = state.explorer_page_size
+        state.explorer_trash_filter = str(snapshot.get("explorer_trash_filter") or "")
         state.explorer_cd_path = str(snapshot.get("explorer_cd_path") or "")
         state.explorer_tree_open = list(snapshot.get("explorer_tree_open") or [])
         state.explorer_selected_paths = list(snapshot.get("explorer_selected_paths") or [])

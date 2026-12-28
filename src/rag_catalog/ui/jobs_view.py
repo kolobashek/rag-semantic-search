@@ -7,9 +7,8 @@ with live auto-refresh every 5 seconds.
 
 from __future__ import annotations
 
-import asyncio
 import re
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from nicegui import run, ui
@@ -19,10 +18,14 @@ from .helpers import (
     _format_duration_seconds,
     _format_relative_time,
 )
+from .list_table import ListTable
 from .state import PageState, _log_app_event
 from .system import _STAGE_LABELS, _safe_int, _stop_managed_timer, _telemetry_db_path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_INDEX_LIMIT = 30
+_OCR_LIMIT = 15
+_CLOUD_LIMIT = 30
+_REFRESH_SECONDS = 5
 
 _STATUS_LABEL: Dict[str, str] = {
     "running": "выполняется",
@@ -62,10 +65,10 @@ _TYPE_ICON: Dict[str, str] = {
 }
 
 _TYPE_COLOR: Dict[str, str] = {
-    "index": "text-indigo-500",
+    "index": "text-primary",
     "ocr": "text-teal-500",
     "bootstrap": "text-sky-500",
-    "reindex": "text-violet-500",
+    "reindex": "text-primary",
 }
 
 
@@ -83,8 +86,9 @@ def _fetch_all_jobs(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
                CAST((julianday(COALESCE(ts_finished, CURRENT_TIMESTAMP)) - julianday(ts_started)) * 86400 AS INTEGER) AS duration_sec
         FROM index_runs
         ORDER BY ts_started DESC
-        LIMIT 30
+        LIMIT ?
         """,
+        (_INDEX_LIMIT,),
     )
     for ir in index_runs:
         run_id = str(ir.get("run_id") or "")
@@ -136,8 +140,9 @@ def _fetch_all_jobs(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
                CAST((julianday(COALESCE(ts_finished, CURRENT_TIMESTAMP)) - julianday(ts_started)) * 86400 AS INTEGER) AS duration_sec
         FROM ocr_runs
         ORDER BY ts_started DESC
-        LIMIT 15
+        LIMIT ?
         """,
+        (_OCR_LIMIT,),
     )
     for ocr in ocr_runs:
         ocr_status = str(ocr.get("status") or "")
@@ -148,7 +153,7 @@ def _fetch_all_jobs(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         if ocr_status == "running" and total > 0:
             pct = min(100, round(processed * 100 / total))
         jobs.append({
-            "id": f"ocr-{ocr.get('ts_started')}",
+            "id": str(ocr.get("ocr_run_id") or ocr.get("ts_started")),
             "type": "ocr",
             "label": "OCR",
             "status": ocr_status,
@@ -164,7 +169,7 @@ def _fetch_all_jobs(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         try:
             from rag_catalog.core.cloud_drive import CloudDriveService
             service = CloudDriveService.from_config(cfg)
-            cloud_jobs = service.registry.list_jobs(limit=30)
+            cloud_jobs = service.registry.list_jobs(limit=_CLOUD_LIMIT)
             for cj in cloud_jobs:
                 progress = dict(cj.progress or {})
                 total = _safe_int(progress.get("total_files"), 0)
@@ -206,54 +211,72 @@ def _fetch_all_jobs(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     return jobs
 
 
-def _render_job_row(job: Dict[str, Any]) -> None:
-    status = str(job.get("status") or "")
-    jtype = str(job.get("type") or "")
-    pct = job.get("pct")
-    is_active = status in ("running", "pending")
+def _job_row(job: Dict[str, Any]) -> Dict[str, Any]:
+    status = job["status"]
+    kind = job["type"]
+    active = status in ("running", "pending")
+    stamp = job["started"] if active else job["finished"] or job["started"]
+    try:
+        instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if instant.tzinfo:
+            instant = instant.astimezone(timezone.utc)
+        timestamp = instant.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        timestamp = stamp or "—"
+    duration = job["duration_sec"]
+    return dict(
+        id=f"{kind}:{job['id']}", label=job["label"], detail=job["detail"],
+        icon=_TYPE_ICON.get(kind, "task"), icon_class=_TYPE_COLOR.get(kind, "text-primary"),
+        status=_STATUS_LABEL.get(status, status), status_icon=_STATUS_ICON.get(status, "help"),
+        status_class=_STATUS_COLOR.get(status, ""), running=status == "running", active=active,
+        progress=job["pct"], time=timestamp, relative=_format_relative_time(stamp),
+        duration=_format_duration_seconds(duration) if duration > 0 else "",
+    )
 
-    status_color = _STATUS_COLOR.get(status, "text-slate-400")
-    status_icon = _STATUS_ICON.get(status, "help")
-    type_icon = _TYPE_ICON.get(jtype, "task")
-    type_color = _TYPE_COLOR.get(jtype, "text-slate-500")
 
-    with ui.row().classes("w-full items-center gap-3 py-2 border-b border-slate-100 dark:border-slate-800"):
-        # type icon
-        ui.icon(type_icon).classes(f"text-xl {type_color} shrink-0")
-
-        # label + detail
-        with ui.column().classes("flex-1 min-w-0 gap-0.5"):
-            ui.label(str(job.get("label") or "")).classes("font-medium text-sm leading-tight")
-            detail = str(job.get("detail") or "")
-            if detail:
-                ui.label(detail).classes("rag-meta text-xs truncate")
-
-        # progress bar (if running with known %)
-        if is_active and pct is not None:
-            with ui.column().classes("w-24 gap-0.5 shrink-0"):
-                ui.linear_progress(value=pct / 100, size="8px").props("rounded color=primary")
-                ui.label(f"{pct}%").classes("rag-meta text-xs text-center")
-        elif is_active:
-            with ui.column().classes("w-24 shrink-0"):
-                ui.linear_progress(value=None, size="8px").props("rounded color=primary indeterminate")
-        else:
-            ui.element("div").classes("w-24 shrink-0")
-
-        # status
-        with ui.row().classes("items-center gap-1 shrink-0 w-28 justify-end"):
-            spin = status == "running"
-            icon_el = ui.icon(status_icon).classes(f"text-base {status_color}")
-            if spin:
-                icon_el.classes("animate-spin")
-            ui.label(_STATUS_LABEL.get(status, status)).classes(f"text-xs {status_color}")
-
-        # time
-        with ui.column().classes("w-24 shrink-0 text-right gap-0"):
-            ts = job.get("finished") if not is_active and job.get("finished") else job.get("started")
-            ui.label(_format_relative_time(ts)).classes("rag-meta text-xs")
-            dur = _safe_int(job.get("duration_sec"), 0)
-            if dur > 0:
-                ui.label(_format_duration_seconds(dur)).classes("rag-meta text-xs")
+def _jobs_table() -> ListTable:
+    columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
+        ("label", "Вид задачи"), ("progress", "Прогресс, %"), ("status", "Статус"), ("time", "Время, UTC"),
+    )]
+    table = ListTable(columns=columns, rows=[], row_key="id", pagination=25).props(
+        'flat wrap-cells no-data-label="Задач нет"')
+    table.add_slot("body-cell-label", """
+        <q-td :props="props">
+          <div class="row no-wrap items-center gap-2">
+            <q-icon :name="props.row.icon" :class="props.row.icon_class" size="20px" />
+            <div>
+              <div class="font-medium">{{ props.value }}</div>
+              <div v-if="props.row.detail" class="rag-meta text-xs">{{ props.row.detail }}</div>
+            </div>
+          </div>
+        </q-td>
+    """)
+    table.add_slot("body-cell-progress", """
+        <q-td :props="props">
+          <div class="w-24">
+            <q-linear-progress v-if="props.row.active" rounded size="8px" color="primary"
+                :value="props.row.progress / 100" :indeterminate="props.row.progress == null" />
+            <div v-if="props.row.progress != null" class="text-center">{{ props.row.progress }}%</div>
+            <span v-else-if="!props.row.active">—</span>
+          </div>
+        </q-td>
+    """)
+    table.add_slot("body-cell-status", """
+        <q-td :props="props">
+          <q-icon :name="props.row.status_icon" :class="[props.row.status_class, {'animate-spin':props.row.running}]"
+                  size="18px" />
+          {{ props.value }}
+        </q-td>
+    """)
+    table.add_slot("body-cell-time", """
+        <q-td :props="props">
+          <div class="whitespace-nowrap">{{ props.value }}</div>
+          <div class="rag-meta text-xs">{{ props.row.relative }}
+            <span v-if="props.row.duration"> · {{ props.row.duration }}</span>
+          </div>
+        </q-td>
+    """)
+    return table
 
 
 def render_jobs_screen(
@@ -268,48 +291,40 @@ def render_jobs_screen(
 
     _log_app_event(state, "navigation", "open_screen", details={"screen": "jobs"})
 
-    active_badge_label: Optional[ui.label] = None
+    def summarize():
+        active = sum(row["active"] for row in table.filtered_rows)
+        active_badge.set_text(f"Активных: {active}")
 
-    with ui.row().classes("items-center gap-3 mb-1"):
-        ui.icon("queue").classes("text-3xl text-primary")
-        ui.label("Очередь задач").classes("text-2xl font-semibold")
-        active_badge_label = ui.label("").classes("rag-chip hidden")
-
-    ui.label("Все фоновые процессы: индексация, OCR, Cloud Drive.").classes("rag-meta mb-4")
-
-    # header row
-    with ui.row().classes("w-full items-center gap-3 py-1 text-xs rag-meta border-b border-slate-200 dark:border-slate-700"):
-        ui.element("div").classes("text-xl shrink-0 w-6")
-        ui.label("Задача").classes("flex-1")
-        ui.label("Прогресс").classes("w-24 shrink-0 text-center")
-        ui.label("Статус").classes("w-28 shrink-0 text-right")
-        ui.label("Время").classes("w-24 shrink-0 text-right")
-
-    jobs_container = ui.column().classes("w-full gap-0")
-
-    async def _refresh() -> None:
+    async def refresh():
+        if table.is_deleted or not reload_button.enabled:
+            return
+        reload_button.disable()
         try:
             jobs = await run.io_bound(_fetch_all_jobs, state.cfg)
+            if table.is_deleted:
+                return
+            table.update_rows([_job_row(job) for job in jobs], keep_page=True)
+            summarize()
+            error.set_visibility(False)
         except Exception:
-            return
-        active_count = sum(1 for j in jobs if j.get("status") in ("running", "pending"))
-        if active_badge_label is not None:
-            if active_count > 0:
-                active_badge_label.set_text(f"{active_count} активных")
-                active_badge_label.classes(remove="hidden")
-            else:
-                active_badge_label.classes(add="hidden")
-        jobs_container.clear()
-        if not jobs:
-            with jobs_container:
-                with ui.column().classes("w-full items-center py-12 gap-2"):
-                    ui.icon("inbox").classes("text-4xl text-slate-300")
-                    ui.label("Задач нет").classes("rag-meta")
-            return
-        with jobs_container:
-            for job in jobs:
-                _render_job_row(job)
+            if not table.is_deleted:
+                error.set_visibility(True)
+        finally:
+            if not table.is_deleted:
+                reload_button.enable()
 
+    with ui.row().classes("rag-page-heading"):
+        ui.label("Очередь задач").classes("rag-page-title")
+        with ui.row().classes("rag-page-actions"):
+            active_badge = ui.label().classes("rag-chip").props("role=status")
+            reload_button = ui.button("Обновить", icon="refresh", on_click=refresh).props("flat no-caps")
+    limits = f"Последние запуски · до {_INDEX_LIMIT} индексаций, до {_OCR_LIMIT} задач OCR"
+    if state.cfg.get("cloud_drive_enabled"):
+        limits += f", до {_CLOUD_LIMIT} задач Cloud Drive"
+    ui.label(f"{limits}. Автообновление каждые {_REFRESH_SECONDS} с.").classes("rag-meta")
+    error = ui.label("Не удалось обновить очередь задач. Повторите попытку.").classes("text-negative")
+    error.set_visibility(False)
+    table = _jobs_table()
+    table.on_filter_change(summarize)
     _stop_managed_timer(getattr(state, "jobs_refresh_timer", None))
-    state.jobs_refresh_timer = ui.timer(5.0, _refresh)  # type: ignore[attr-defined]
-    asyncio.get_event_loop().create_task(_refresh())
+    state.jobs_refresh_timer = ui.timer(_REFRESH_SECONDS, refresh, immediate=True)  # type: ignore[attr-defined]

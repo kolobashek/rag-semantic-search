@@ -23,6 +23,7 @@ from .helpers import (
     _format_bytes,
     _run_catalog_search,
 )
+from .list_table import ListTable
 from .settings_view import render_search_aliases_panel
 from .state import (
     PageState,
@@ -72,6 +73,8 @@ def render_stats_screen(
     auth_db = _get_auth_db(state)
 
     # ── KPI (всегда видны над табами) ──────────────────────────────
+    with ui.row().classes("rag-page-heading"):
+        ui.label("Статистика").classes("rag-page-title")
     overview = _db_query_dicts(
         telemetry_path,
         """
@@ -372,7 +375,7 @@ def render_stats_screen(
                     ui.icon("thumb_up").classes("text-positive")
                     ui.label("Документы с положительным фидбеком").classes("font-semibold")
                 if pos_docs:
-                    ui.table(
+                    ListTable(
                         rows=[{
                             "title": str(r.get("result_title") or r.get("result_path") or ""),
                             "score": str(int(r.get("score") or 0)),
@@ -416,7 +419,8 @@ def render_stats_screen(
                         label="OK",
                     ).props("dense outlined").classes("w-32")
 
-                search_table = ui.table(
+                ui.label("До 500 последних запросов").classes("rag-meta")
+                search_table = ListTable(
                     rows=[],
                     columns=[
                         {"name": "ts", "label": "Время", "field": "ts", "sortable": True},
@@ -618,7 +622,8 @@ def render_stats_screen(
                         label="OK",
                     ).props("dense outlined").classes("w-32")
 
-                auth_table = ui.table(
+                ui.label("До 200 последних событий авторизации").classes("rag-meta")
+                auth_table = ListTable(
                     rows=[],
                     columns=[
                         {"name": "ts", "label": "Время", "field": "ts", "sortable": True},
@@ -672,7 +677,8 @@ def render_stats_screen(
                     cd_action_filter = ui.input("Операция").props("dense outlined clearable").classes("w-48")
                     cd_user_filter2 = ui.input("Пользователь").props("dense outlined clearable").classes("w-48")
 
-                cd_events_table = ui.table(
+                ui.label("До 200 последних событий облака").classes("rag-meta")
+                cd_events_table = ListTable(
                     rows=cd_events_raw,
                     columns=[
                         {"name": "ts", "label": "Время", "field": "ts", "sortable": True},
@@ -729,7 +735,8 @@ def render_stats_screen(
                     }
                     for row in client_events
                 ]
-                ui.table(
+                ui.label("До 200 последних событий клиента").classes("rag-meta")
+                ListTable(
                     rows=client_rows,
                     columns=[
                         {"name": "ts", "label": "Время", "field": "ts", "sortable": True},
@@ -767,7 +774,7 @@ def render_stats_screen(
                             value=0,
                             label="Мин. размер дублей",
                         ).props("dense outlined").classes("w-44")
-                        ui.button(icon="refresh", on_click=lambda: ui.timer(0.05, refresh_cd_analytics, once=True)).props("flat dense round").classes("text-indigo-400").tooltip("Обновить")
+                        ui.button(icon="refresh", on_click=lambda: ui.timer(0.05, refresh_cd_analytics, once=True)).props("flat dense round").classes("rag-info-text").tooltip("Обновить")
 
                     cd_analytics_box = ui.column().classes("w-full gap-4")
 
@@ -807,7 +814,7 @@ def render_stats_screen(
                                     ("Сэкономлено", _format_bytes(saved), "savings", "text-green-600" if saved > 0 else ""),
                                 ]:
                                     with ui.column().classes("rag-card p-3 gap-0 items-center flex-1 min-w-28"):
-                                        ui.icon(ico, size="20px").classes(f"text-indigo-400 {clr}".strip())
+                                        ui.icon(ico, size="20px").classes(f"rag-info-text {clr}".strip())
                                         ui.label(val).classes(f"text-lg font-semibold leading-tight {clr}".strip())
                                         ui.label(lbl).classes("rag-meta text-xs")
 
@@ -823,7 +830,7 @@ def render_stats_screen(
                                     "xAxis": {"type": "category", "data": labels, "axisLabel": {"rotate": 30, "fontSize": 10}},
                                     "yAxis": {"type": "value", "minInterval": 1},
                                     "series": [
-                                        {"name": "Версий", "type": "bar", "data": counts, "itemStyle": {"color": "#6366f1"}},
+                                        {"name": "Версий", "type": "bar", "data": counts, "itemStyle": {"color": "#3375ba"}},
                                         {"name": "Уникальных файлов", "type": "line", "data": unique_files_series, "itemStyle": {"color": "#f59e0b"}, "smooth": True},
                                     ],
                                     "grid": {"left": "3%", "right": "4%", "bottom": "15%", "containLabel": True},
@@ -836,7 +843,7 @@ def render_stats_screen(
                             # ── Top changed files ─────────────────────────
                             if top_changed:
                                 ui.label(f"Топ {top_n} файлов по количеству изменений").classes("font-semibold text-sm mt-2")
-                                ui.table(
+                                ListTable(
                                     rows=[
                                         {
                                             "name": r["name"],
@@ -863,7 +870,7 @@ def render_stats_screen(
                             # ── Duplicates ────────────────────────────────
                             ui.separator()
                             with ui.row().classes("w-full items-center gap-2 mt-1"):
-                                ui.icon("content_copy", size="18px").classes("text-indigo-400")
+                                ui.icon("content_copy", size="18px").classes("rag-info-text")
                                 ui.label("Дубли файлов").classes("font-semibold text-sm")
                                 ui.label("(одинаковое содержимое, разные пути)").classes("rag-meta text-xs")
                             if not duplicates:

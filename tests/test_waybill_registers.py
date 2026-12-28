@@ -426,6 +426,16 @@ def test_month_book_separates_same_customer_by_issuer_and_filters_exports(two_is
         assert sheet["A2"].value == "Исполнитель: " + doc["organization"]
         assert sheet["A3"].value == "Заказчик: Заказчик"
         assert sheet.cell(6 + len(doc["rows"]), 1).value == "Всего"
+    reversed_book = load_workbook(BytesIO(regs.month_book(*scope, expected=preview, indices=[1, 0])))
+    assert reversed_book.sheetnames == book.sheetnames[::-1]
+    filtered = load_workbook(BytesIO(regs.month_book(*scope, expected=preview, indices=[1])))
+    assert filtered.sheetnames == ["Заказчик"]
+    assert filtered.active["B6"].value == "СМ-02"
+    for indices in ([], [-1], [True], [0, 0], [1]):
+        with pytest.raises(ValueError, match="выбор реестров"):
+            regs.month_book(*scope, issuer="спецмаш", expected=preview, indices=indices)
+    with pytest.raises(ValueError, match="выбор реестров"):
+        regs.month_book(*scope, indices=[0])
     selected = load_workbook(BytesIO(regs.month_book(*scope, issuer="спецмаш", expected=preview)))
     assert selected.sheetnames == ["Заказчик"]
     assert selected.active["B6"].value == "СМ-02"

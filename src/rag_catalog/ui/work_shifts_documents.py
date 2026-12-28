@@ -12,6 +12,7 @@ from rag_catalog.core.waybill_documents import WAYBILL_METRIC_FIELDS, WAYBILL_SH
 from rag_catalog.core.waybill_registers import DELIVERY_LABELS, WaybillRegisters
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .list_table import ListTable
 from .shift_comments import comment_button, show_comments
 from .work_shifts_admin import event_signature, shift_signatures
 
@@ -309,7 +310,10 @@ async def show_waybill_library(journal, call, managed_orgs, report):
             report(exc)
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-xl"):
-        ui.label("Бланки путевых листов").classes("text-lg font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Бланки путевых листов").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         organization = _organization_selector(organizations)
         template = ui.select({}, label="Бланк").classes("w-full")
         usage = ui.label().classes("text-sm")
@@ -327,7 +331,6 @@ async def show_waybill_library(journal, call, managed_orgs, report):
                       on_click=lambda: _import_template(store, call, organization.value, refresh, report)).props("flat")
         with ui.row():
             book = ui.button("Книга всех бланков", icon="library_books", on_click=download_book).props("flat")
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
         organization.on_value_change(lambda: refresh())
     dialog.open()
     await refresh()
@@ -692,7 +695,10 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
             await _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh, report)
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg").style("background:var(--rag-surface-strong)"):
-        ui.label("Реестры путевых листов").classes("text-lg font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label("Реестры путевых листов").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         organization = _organization_selector(managed_orgs)
         organization.set_visibility(len(managed_orgs) > 1)
         month = ui.input("Месяц", value=initial_month or date.today().strftime("%Y-%m")).props("type=month")
@@ -705,7 +711,6 @@ async def show_waybill_registers(journal, call, managed_orgs, report, edit_shift
             review_button = ui.button("Проверить смены", icon="fact_check", on_click=review)
             comments = ui.button("Комментарии", icon="forum", on_click=register_comments).props("flat no-caps")
             button = ui.button("Открыть реестр", on_click=open_register)
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
         organization.on_value_change(refresh)
         month.on_value_change(refresh)
         partner.on_value_change(update_actions)
@@ -721,9 +726,11 @@ def _show_register_rows(doc):
     columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left")
                for k in fields if any(r.get(k) not in (None, "") for r in rows)]
     with ui.dialog() as detail, ui.card().classes("w-full max-w-7xl").style("background:var(--rag-surface-strong)"):
-        ui.label(f'{doc["organization"]} · {doc["partner"]} · {doc["month"]}').classes("text-lg font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label(f'{doc["organization"]} · {doc["partner"]} · {doc["month"]}').classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=detail.close).props("flat no-caps")
         _register_table(rows, columns)
-        ui.button("Закрыть", on_click=detail.close).props("flat no-caps")
     detail.on("hide", detail.delete)
     detail.open()
 
@@ -738,20 +745,22 @@ async def _month_book_preview(store, call, scope, period, report):
             if issuer.value and doc["organization"].casefold() != issuer.value.casefold():
                 continue
             lines = doc["rows"]
-            rows.append(dict(id=i, organization=doc["organization"], partner=doc["partner"], count=len(lines),
+            rows.append(dict(id=i, position=len(rows), organization=doc["organization"], partner=doc["partner"], count=len(lines),
                              hours=round(sum(r.get("hours") or 0 for r in lines), 3),
                              tonnes=round(sum(r.get("tonnes") or 0 for r in lines), 3) or "—",
                              source=DELIVERY_LABELS[doc["delivery"]] if doc["revision"] else "Подтверждённые смены"))
         table.update_rows(rows)
-        table.pagination = {**table.pagination, "page": 1}
+        update_summary()
+
+    def update_summary():
+        rows = table.filtered_rows
         summary.set_text(f'Исполнителей: {len({r["organization"].casefold() for r in rows})} · '
                          f'Реестров: {len(rows)} · Смен: {sum(r["count"] for r in rows)}')
         download.set_enabled(bool(rows) and not busy)
 
-    def show_details(event):
-        i = event.args
-        if not busy and any(row["id"] == i for row in table.rows):
-            _show_register_rows(documents[i])
+    def show_details():
+        if not busy and table.selected:
+            _show_register_rows(documents[table.selected[0]["id"]])
 
     async def load_or_download(export=False):
         nonlocal busy, documents
@@ -764,7 +773,8 @@ async def _month_book_preview(store, call, scope, period, report):
         try:
             if export:
                 chosen = issuer.value or None
-                content = await call(store.month_book, scope, period, issuer=chosen, expected=documents)
+                indices = [r["position"] for r in table.filtered_rows]
+                content = await call(store.month_book, scope, period, issuer=chosen, expected=documents, indices=indices)
                 if not dialog.is_deleted:
                     await _deliver(content, f"Реестры — {chosen or 'Все исполнители'} — {period}", False)
             else:
@@ -789,31 +799,31 @@ async def _month_book_preview(store, call, scope, period, report):
                 progress.set_visibility(False)
                 reload_button.enable()
                 issuer.set_enabled(bool(documents))
-                download.set_enabled(bool(table.rows))
+                download.set_enabled(bool(table.filtered_rows))
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl").style("background:var(--rag-surface-strong)"):
-        ui.label(f"Книга реестров · {period}").classes("text-lg font-semibold")
-        with ui.row().classes("w-full items-center gap-2"):
+        with ui.row().classes("rag-page-heading"):
+            ui.label(f"Книга реестров · {period}").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                reload_button = ui.button("Обновить", icon="refresh", on_click=lambda: load_or_download()).props("flat no-caps")
+                download = ui.button("Скачать Excel", icon="download", on_click=lambda: load_or_download(True)).props("no-caps")
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+        with ui.row().classes("rag-page-tools"):
             issuer = ui.select({"": "Все исполнители"}, value="", label="Исполнитель",
                                on_change=show_rows).classes("grow min-w-0").props("outlined dense")
-            reload_button = ui.button("Обновить", icon="refresh", on_click=lambda: load_or_download()).props("flat no-caps")
-            download = ui.button("Скачать Excel", icon="download", on_click=lambda: load_or_download(True)).props("no-caps")
         summary = ui.label("Загрузка реестров…").props("role=status")
         progress = ui.linear_progress(show_value=False).props("indeterminate").classes("w-full")
         columns = [dict(name=k, field=k, label=label, align="right" if k in {"count", "hours", "tonnes"} else "left")
                    for k, label in (("organization", "Исполнитель"), ("partner", "Контрагент"), ("count", "Смен"),
-                                    ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("source", "Источник"), ("details", ""))]
-        table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
+                                    ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("source", "Источник"))]
+        table = ListTable(columns=columns, rows=[], row_key="id", selection="single", pagination=15).classes("w-full").props(
             'flat bordered wrap-cells no-data-label="Нет реестров для выбранного исполнителя и месяца"')
-        table.add_slot("body-cell-details", """
-            <q-td :props="props">
-              <q-btn flat dense no-caps color="primary" label="Состав" icon="list_alt" aria-label="Состав"
-                @click="$parent.$emit('details', props.row.id)" />
-            </q-td>""")
-        table.on("details", show_details)
-        ui.label("В Excel попадут все реестры по выбранному фильтру. Для каждой пары исполнителя и контрагента "
-                 "создаётся отдельный лист.").classes("rag-meta")
-        ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+        table.on_filter_change(update_summary)
+        with table.selection_bar():
+            ui.button("Состав", icon="list_alt", on_click=show_details).props("no-caps")
+        table.on_edit(show_details)
+        ui.label("В Excel попадут все реестры по выбранным фильтрам, со всех страниц. Для каждой пары исполнителя "
+                 "и контрагента создаётся отдельный лист.").classes("rag-meta")
     dialog.on("hide", dialog.delete)
     dialog.open()
     await load_or_download()
@@ -822,9 +832,13 @@ async def _month_book_preview(store, call, scope, period, report):
 async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal, refresh_options, report):
     async def reload_rows():
         records = await call(store.review, *args)
-        table.rows = [dict(r, hours=round(r["work_minutes"] / 60, 2), status_label=STATUS_LABELS[r["status"]],
+        table.update_rows([dict(r, hours=round(r["work_minutes"] / 60, 2), status_label=STATUS_LABELS[r["status"]],
                            other_label="; ".join(f"{k}: {v/60:g} ч" for k,v in r["other_time"].items()))
-                      for r in records]
+                           for r in records])
+        update_summary()
+
+    def update_summary():
+        records = table.filtered_rows
         total = sum(r["work_minutes"] for r in records)
         extra = {}
         for r in records:
@@ -842,10 +856,10 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
         await reload_rows()
         await refresh_options()
 
-    async def open_row(event):
-        row = next((r for r in table.rows if r["id"] == event.args), None)
-        if not row:
+    async def open_row():
+        if not table.selected:
             return
+        row = table.selected[0]
         try:
             shift = await call(journal.get, row["id"])
             if shift["revision"] != row["revision"] or shift["organization_id"] != args[0]:
@@ -863,34 +877,32 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
             await refresh_options()
         return saved
 
-    async def edit_row(event):
-        row = next((r for r in table.rows if r["id"] == event.args), None)
-        if row:
+    async def edit_row():
+        if table.selected:
+            row = table.selected[0]
             try:
                 await edit_from_review(shift_id=row["id"], expected_revision=row["revision"])
             except Exception as exc:
                 report(exc)
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl"):
-        ui.label(f"Предварительный реестр · {args[1]} · {args[2]}").classes("text-lg font-semibold")
+        with ui.row().classes("rag-page-heading"):
+            ui.label(f"Предварительный реестр · {args[1]} · {args[2]}").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         summary = ui.label("Загрузка смен…").props("role=status")
         columns = [dict(name=k, field=k, label=label, align="left") for k, label in (
-            ("actions", "Действия"), ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
-            ("waybill_number", "№ п/л"), ("equipment", "Техника по назначению"), ("employee_name", "Водитель по назначению"),
+            ("work_date", "Дата"), ("shift_number", "Смена"), ("status_label", "Статус"),
+            ("waybill_number", "№ п/л"), ("equipment", "Техника по назначению"), ("employee_name", "Водитель / исполнитель"),
             ("hours", "Работа, ч"), ("tonnes", "Груз, т"), ("other_label", "Другие услуги"), ("organization", "Исполнитель"))]
-        table = ui.table(columns=columns, rows=[], row_key="id", pagination=15).classes("w-full").props(
+        table = ListTable(columns=columns, rows=[], row_key="id", selection="single", pagination=15).classes("w-full").props(
             "flat bordered wrap-cells")
+        table.on_filter_change(update_summary)
         _rental_labels(table)
-        table.add_slot("body-cell-actions", """
-            <q-td :props="props"><div class="row no-wrap">
-              <q-btn flat dense round color="primary" icon="description" aria-label="Открыть путевой лист"
-                @click="$parent.$emit('waybill', props.row.id)"><q-tooltip>Открыть путевой лист</q-tooltip></q-btn>
-              <q-btn flat dense round color="primary" icon="edit" aria-label="Изменить смену"
-                @click="$parent.$emit('editshift', props.row.id)"><q-tooltip>Изменить смену</q-tooltip></q-btn>
-            </div></q-td>""")
-        table.on("waybill", open_row)
-        table.on("editshift", edit_row)
-        ui.button("Закрыть", on_click=dialog.close).props("flat")
+        with table.selection_bar():
+            ui.button("Изменить смену", icon="edit", on_click=edit_row).props("no-caps")
+            ui.button("Открыть путевой лист", icon="description", on_click=open_row).props("flat no-caps")
+        table.on_edit(edit_row)
     dialog.on("hide", dialog.delete)
     dialog.open()
     try:
@@ -901,9 +913,6 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
 
 
 def _rental_labels(table):
-    for column in table.columns:
-        if column["name"] == "employee_name":
-            column["label"] = "Водитель / исполнитель"
     table.add_slot("body-cell-employee_name", """
         <q-td :props="props">{{ props.value }}
           <div v-if="props.row.crew_rental" class="text-caption">Аренда с экипажем</div>
@@ -911,19 +920,22 @@ def _rental_labels(table):
 
 
 def _table_rows(rows):
-    return [dict(r, line_key=f'{r["shift_id"]}:{r.get("part", 0)}') for r in rows]
+    return [dict(r, line_key=f'{r["shift_id"]}:{r.get("part", 0)}',
+                 other_label="; ".join(f"{item['work']}: {round(item['hours'], 3):g} ч"
+                                       for item in r.get("other_time", [])))
+            for r in rows]
 
 
-def _register_table(rows, columns, on_select=None):
-    table = ui.table(columns=columns, rows=_table_rows(rows), row_key="line_key", selection="single" if on_select else None,
-                     pagination=15, on_select=on_select).classes("w-full").props("flat bordered wrap-cells")
-    if any(r.get("crew_rental") for r in rows):
-        _rental_labels(table)
+def _register_table(rows, columns, *, editable=False):
+    rental = any(r.get("crew_rental") for r in rows)
+    if rental:
+        columns = [dict(c, label="Водитель / исполнитель") if c["name"] == "employee_name" else c for c in columns]
     if any(r.get("other_time") for r in rows):
-        table.columns.append(dict(name="other_time", field="other_time", label="Другие работы", align="left"))
-        table.add_slot("body-cell-other_time", """
-            <q-td :props="props"><div v-for="item in props.row.other_time">
-                {{ item.work }}: {{ +item.hours.toFixed(3) }} ч</div></q-td>""")
+        columns = [*columns, dict(name="other_label", field="other_label", label="Другие работы", align="left")]
+    table = ListTable(columns=columns, rows=_table_rows(rows), row_key="line_key",
+                      selection="single" if editable else None, pagination=15).classes("w-full").props("flat bordered wrap-cells")
+    if rental:
+        _rental_labels(table)
     return table
 
 
@@ -939,24 +951,38 @@ def _register_editor(store, call, args, document, report, refresh_options):
             report(exc)
             return
 
-        async def download(revision):
+        def selection_changed():
+            picked = history_table.selected
+            sent = bool(picked and picked[0]["action"] == "sent")
+            download_button.set_enabled(sent)
+            download_button.set_text(f'Сданная версия {picked[0]["revision"]}' if sent else "Версия не сдана")
+
+        async def download():
+            if not history_table.selected or history_table.selected[0]["action"] != "sent":
+                return
+            revision = history_table.selected[0]["revision"]
             try:
                 data = await call(store.delivered_xlsx, *args, revision)
                 await _deliver(data, f"Сданный реестр {args[2]} {args[1]} v{revision}", False)
             except Exception as exc:
                 report(exc)
 
-        with ui.dialog() as log, ui.card().classes("w-full max-w-lg"):
-            ui.label("История сдачи").classes("text-lg font-semibold")
-            for entry in events:
-                when = datetime.fromisoformat(entry["created_at"]).astimezone()
-                ui.label(f'{when:%d.%m.%Y %H:%M} · {entry["actor_name"]}').classes("font-semibold")
-                if entry["action"] == "sent":
-                    ui.button(f'Сданная версия {entry["revision"]}', icon="download",
-                              on_click=lambda v=entry["revision"]: download(v)).props("flat no-caps")
-                else:
-                    ui.label("Открыт на исправление: " + entry["reason"]).classes("break-words")
-            ui.button("Закрыть", on_click=log.close).props("flat no-caps")
+        with ui.dialog() as log, ui.card().classes("w-full max-w-4xl"):
+            with ui.row().classes("rag-page-heading"):
+                ui.label("История сдачи").classes("rag-page-title")
+                with ui.row().classes("rag-page-actions"):
+                    ui.button("Закрыть", on_click=log.close).props("flat no-caps")
+            fields = (("revision", "Версия"), ("when", "Дата и время"), ("actor_name", "Сотрудник"),
+                      ("state", "Действие"), ("reason", "Причина исправления"))
+            columns = [dict(name=k, field=k, label=label, align="left") for k, label in fields]
+            items = [dict(r, when=datetime.fromisoformat(r["created_at"]).astimezone().strftime("%Y-%m-%d %H:%M"),
+                          state="Сдан" if r["action"] == "sent" else "Открыт на исправление")
+                     for r in events]
+            history_table = ListTable(columns=columns, rows=items, row_key="revision", selection="single", pagination=15,
+                                      on_select=selection_changed).classes("w-full").props("flat wrap-cells")
+            with history_table.selection_bar():
+                download_button = ui.button("Скачать версию", icon="download", on_click=download).props("no-caps")
+        log.on("hide", log.delete)
         log.open()
 
     async def confirm(action):
@@ -1013,10 +1039,7 @@ def _register_editor(store, call, args, document, report, refresh_options):
                 previous = selected.get(key)
                 if field.value != ("" if previous is None else str(previous)):
                     selected[key] = field.value
-            table.rows = _table_rows(rows)
-            table.selected = []
-            table.update()
-            change.disable()
+            table.update_rows(_table_rows(rows))
             editor.close()
 
         with ui.dialog() as editor, ui.card().classes("w-full max-w-lg"):
@@ -1066,10 +1089,7 @@ def _register_editor(store, call, args, document, report, refresh_options):
                 document = await call(store.refresh, *args, document["revision"])
             if rows != document["rows"]:
                 rows[:] = [dict(r) for r in document["rows"]]
-                table.rows = _table_rows(rows)
-                table.selected = []
-                table.update()
-                change.disable()
+                table.update_rows(_table_rows(rows))
             if output in {"excel", "print"}:
                 workbook = await call(store.xlsx, *args, revision=document["revision"])
                 await _deliver(workbook, f"Реестр путевых листов — {args[2]} — {args[1]}", output == "print")
@@ -1081,11 +1101,14 @@ def _register_editor(store, call, args, document, report, refresh_options):
             busy = False
 
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-6xl"):
-        ui.label(f"Реестр путевых листов · {document['month']}").classes("text-lg font-semibold")
-        comment_button(store.journal, call, report, args[0], "register", args[1:],
-                       f"Реестр · {document['month']} · {document['partner']}")
+        with ui.row().classes("rag-page-heading"):
+            ui.label(f"Реестр путевых листов · {document['month']}").classes("rag-page-title")
+            with ui.row().classes("rag-page-actions"):
+                comment_button(store.journal, call, report, args[0], "register", args[1:],
+                               f"Реестр · {document['month']} · {document['partner']}")
+                ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         ui.label(f"{document['organization']} · {document['partner']}")
-        with ui.row().classes("w-full items-center gap-2"):
+        with ui.row().classes("rag-page-tools"):
             ui.badge(DELIVERY_LABELS[document["delivery"]],
                      color={"draft":"grey-7", "sent":"positive", "correction":"negative"}[document["delivery"]])
             if locked:
@@ -1101,15 +1124,15 @@ def _register_editor(store, call, args, document, report, refresh_options):
         if any(r.get("tonnes") for r in rows):
             fields += ["tonnes", "tonne_rate"]
         columns = [dict(name=k, field=k, label=REGISTER_FIELDS[k], align="left") for k in fields]
-        table = _register_table(rows, columns, None if locked else lambda: change.set_enabled(bool(table.selected)))
-        with ui.row():
-            change = ui.button("Изменить строку", icon="edit", on_click=edit_row)
-            change.disable()
-            change.set_visibility(not locked)
+        table = _register_table(rows, columns, editable=not locked)
+        if not locked:
+            with table.selection_bar():
+                ui.button("Изменить строку", icon="edit", on_click=edit_row).props("no-caps")
+            table.on_edit(edit_row)
+        with ui.row().classes("rag-page-tools"):
             if not locked:
                 ui.button("Сохранить реестр", icon="save", on_click=lambda: act())
                 ui.button("Добавить подтверждённые смены", icon="playlist_add", on_click=lambda: act("refresh")).props("flat")
             ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat")
             ui.button("Версия для печати", icon="print", on_click=lambda: act("print")).props("flat")
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
     dialog.open()
