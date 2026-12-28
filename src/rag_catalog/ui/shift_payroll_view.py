@@ -196,6 +196,7 @@ async def open_payroll(journal, call, report):
             if request != version:
                 return
             data = result
+            names_button.set_visibility(data["can_name"])
             payments.rows = [
                 dict(id=r["id"], name=r["name"], day=short_date(r["paid_on"]), kind=CASH_KINDS[r["kind"]],
                      amount=rub(r["cents"]), actor=r["actor"], basis=r["basis"],
@@ -661,6 +662,41 @@ async def open_payroll(journal, call, report):
             if rate:
                 await rate_editor(rate)
 
+    async def name_editor():
+        scope = org.value
+        options = await call(service.name_options, scope)
+        if org.value != scope:
+            return
+        selected = totals.selected[0]["employee"] if totals.selected else None
+        with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
+            ui.label("ФИО для квитков").classes("text-lg")
+            labels = {}
+            for key, item in options.items():
+                suffix = key if not key.startswith("staff:") else "без входа"
+                labels[key] = f'{item["original"]} · {suffix}'
+                if item["name"]:
+                    labels[key] += " · " + item["name"]
+            employee = ui.select(labels, label="Сотрудник или логин", with_input=True,
+                                 value=selected if selected in options else None).classes("w-full")
+            full = ui.input("Фамилия Имя Отчество").props("maxlength=200 clearable").classes("w-full")
+            ui.label("Для расчёта, печати и сверки с 1С во всех месяцах этой организации. "
+                     "Логин не изменится. Очистите поле, чтобы вернуть исходное имя.").classes("text-sm")
+
+            def show_name():
+                full.set_value(options.get(employee.value, {}).get("name", ""))
+
+            employee.on_value_change(show_name)
+            show_name()
+
+            async def submit():
+                if employee.value not in options:
+                    raise ValueError("Выберите сотрудника")
+                await call(service.save_name, scope, employee.value, full.value,
+                           revision=options[employee.value]["revision"])
+
+            save_buttons(modal, submit, "Сохранить ФИО")
+        modal.open()
+
     async def entry_editor(payment=False):
         scope, when = org.value, month.value
         people = await call(service.employees, scope)
@@ -812,6 +848,9 @@ async def open_payroll(journal, call, report):
                     ("Новый тариф", "add_card", lambda: rate_editor()),
                 )
             ]
+            names_button = ui.button("ФИО для квитков", icon="badge", on_click=name_editor).props("flat dense")
+            names_button.set_visibility(False)
+            actions.append(names_button)
         with ui.tabs().classes("w-full") as tabs:
             result_tab = ui.tab("Предварительный расчёт")
             cash_tab = ui.tab("Выдачи и возвраты")

@@ -51,6 +51,28 @@ def payroll(accounts, tmp_path):
     return journal, MonthlyPayroll(journal), tokens
 
 
+def test_payroll_names_are_scoped_versioned_and_do_not_rename_login(payroll):
+    j, service, tokens = payroll
+    args = tokens["cloud"], "default"
+    initial = service.name_options(*args)["driver"]
+    service.add_item(*args, "2026-10", "driver", "bonus", 100, "test")
+    name = "Петров Пётр Петрович"
+    service.save_name(*args, "driver", name, revision=None)
+    assert service.employees(*args)["driver"] == name
+    sheet = service.sheet(*args, "2026-10")
+    assert name in render(sheet, "org", "2026-10", employee="driver")
+    assert service.name_options(*args)["driver"]["original"] == initial["original"]
+    with pytest.raises(ValueError):
+        service.save_name(*args, "driver", "", revision=None)
+    j.auth.set_payroll_delegate("dispatch", organization_id="default", enabled=True)
+    with pytest.raises(PermissionError):
+        service.save_name(tokens["dispatch"], "default", "both", name, revision=None)
+    with pytest.raises(ValueError):
+        service.save_name(*args, "absent", name, revision=None)
+    service.save_name(*args, "driver", "", revision=service.name_options(*args)["driver"]["revision"])
+    assert service.employees(*args)["driver"] == initial["original"]
+
+
 def test_cash_recalculation_with_bank_and_refund(payroll):
     _, service, t = payroll
     period = t["cloud"], "default", "2024-10"

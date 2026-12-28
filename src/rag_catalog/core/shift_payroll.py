@@ -57,6 +57,9 @@ def migrate(conn):
     if limited:
         conn.execute("ALTER TABLE shift_hour_prices RENAME TO shift_hour_prices_limited")
     for ddl in (
+        """CREATE TABLE IF NOT EXISTS shift_pay_names (id INTEGER PRIMARY KEY, org TEXT NOT NULL,
+           employee TEXT NOT NULL, name TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP)""",
+        """CREATE INDEX IF NOT EXISTS shift_pay_name_history ON shift_pay_names(org,employee,id)""",
         """CREATE TABLE IF NOT EXISTS shift_pay_norms (id INTEGER PRIMARY KEY, org TEXT NOT NULL,
            month TEXT NOT NULL, days TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP)""",
         """CREATE INDEX IF NOT EXISTS shift_norm_period ON shift_pay_norms(org,month,id)""",
@@ -279,8 +282,51 @@ class MonthlyPayroll:
             raise PermissionError("Организация недоступна")
         return user
 
+    @staticmethod
+    def _names(conn, org):
+        return {r["employee"]: dict(r) for r in conn.execute("""
+            SELECT employee,id,name FROM shift_pay_names WHERE id IN
+            (SELECT max(id) FROM shift_pay_names WHERE org=? GROUP BY employee)""", (org,))}
+
+    @staticmethod
+    def _can_name(user):
+        return bool(user.get("is_payroll_owner") or
+                    (user.get("is_payroll_admin") and user.get("is_platform_admin")))
+
+    def name_options(self, token, org):
+        if not self._can_name(self._manager(token, org)):
+            raise PermissionError("ФИО меняет владелец или администратор зарплаты")
+        people = self._directory(org)
+        with self.journal._connection() as conn:
+            names = self._names(conn, org)
+        return {key: dict(original=value, name=names.get(key, {}).get("name", ""),
+                          revision=names.get(key, {}).get("id")) for key, value in people.items()}
+
+    def save_name(self, token, org, employee, name, *, revision):
+        actor = self._manager(token, org)
+        if not self._can_name(actor):
+            raise PermissionError("ФИО меняет владелец или администратор зарплаты")
+        name = " ".join(str(name or "").split())
+        if len(name) > 200 or (name and (not name.isprintable() or len(name.split()) < 2)):
+            raise ValueError("Укажите фамилию и имя, до 200 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._name(conn, org, employee)
+            current = self._names(conn, org).get(employee, {})
+            if revision != current.get("id"):
+                raise ValueError("ФИО уже изменено. Откройте форму заново")
+            if name != current.get("name", ""):
+                conn.execute("INSERT INTO shift_pay_names(org,employee,name,actor) VALUES(?,?,?,?)",
+                             (org, employee, name, actor["username"]))
+
     def employees(self, token, org):
         self._manager(token, org)
+        people = self._directory(org)
+        with self.journal._connection() as conn:
+            names = self._names(conn, org)
+        return {key: names.get(key, {}).get("name") or value for key, value in people.items()}
+
+    def _directory(self, org):
         people = {u["username"]: u.get("display_name") or u["username"] for u in self.journal.auth.list_users()
                   if org in u["organization_roles"] and u["status"] == "active"}
         with self.journal._connection() as conn:
@@ -650,8 +696,8 @@ class MonthlyPayroll:
                 raise ValueError("Запись недоступна или уже отменена. Обновите расчёт.")
 
     def sheet(self, token, org, month):
-        self._manager(token, org)
-        return self._calculate(org, month)
+        user = self._manager(token, org)
+        return dict(self._calculate(org, month), can_name=self._can_name(user))
 
     def _calculate(self, org, month, *, transaction=None):
         first = period(month)
@@ -666,7 +712,7 @@ class MonthlyPayroll:
             return people.setdefault(
                 key,
                 dict(
-                    name=name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0,
+                    name=names.get(key, {}).get("name") or name, minutes=0, pending=0, piece=0, salary=0, credit=0, debit=0, voluntary=0, memo=0,
                     repair_minutes=0, pending_repair=0, unpriced=0, other_time={},
                     method="tariff", rate=None, since="", pay_revision=None,
                     trips=0, pending_trips=0, missing_trips=0, unpriced_trips=0,
@@ -677,6 +723,7 @@ class MonthlyPayroll:
         with (nullcontext(transaction) if transaction is not None else self.journal._connection()) as conn:
             if transaction is None:
                 conn.execute("BEGIN")
+            names = self._names(conn, org)
             schedule = payment_days(conn, org)
             cash = [dict(r) for r in conn.execute("""
                 SELECT id,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,stamp,
