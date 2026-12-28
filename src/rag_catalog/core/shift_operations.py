@@ -269,6 +269,9 @@ def price_lines(conn, values, old, items):
     return json.dumps(result, ensure_ascii=False)
 
 
+CROSS_ROLE_NOTICE = "Сотрудник совпадает только в разных ролях: исполнитель и водитель для заказчика"
+
+
 def conflicts(conn, rows, scope, params, *, matches=None):
     if not rows:
         return
@@ -316,6 +319,7 @@ def conflicts(conn, rows, scope, params, *, matches=None):
             by_resource.setdefault(key, []).append(other)
     for row in rows:
         warnings = set()
+        cross_role = False
         for key in resources(row):
             for other in by_resource.get(key, ()):
                 if row.get("id") == other["id"]:
@@ -329,11 +333,19 @@ def conflicts(conn, rows, scope, params, *, matches=None):
                         row["work_date"] == other["work_date"] and row["shift_number"] == other["shift_number"]
                     )
                 if overlap:
+                    if key[0] == "сотрудник":
+                        # Only an overlap in the same role blocks a copy or grid edit.
+                        if not any((row.get(field) or "").casefold() == key[1] == (other[field] or "").casefold()
+                                   for field in ("employee", "assigned_employee")):
+                            cross_role = True
+                            continue
                     warnings.add(key[0])
                     if matches is None:
                         break
                     matches.setdefault(other["id"], {}).setdefault(row["id"], set()).add(key[0])
         row["conflict"] = ", ".join(sorted(warnings))
+        if cross_role and not warnings and matches is None:
+            row["conflict"] = CROSS_ROLE_NOTICE
 
 
 def describe_work_lines(lines):

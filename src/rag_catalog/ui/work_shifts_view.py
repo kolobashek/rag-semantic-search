@@ -14,7 +14,7 @@ from nicegui import run, ui
 
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
-from rag_catalog.core.shift_operations import CATEGORIES, empty_note, printable_shift
+from rag_catalog.core.shift_operations import CATEGORIES, CROSS_ROLE_NOTICE, empty_note, printable_shift
 from rag_catalog.core.shift_trash import RETENTION_DAYS
 from rag_catalog.core.shift_workplaces import label as workplace_label
 from rag_catalog.core.work_shifts import STATUS_LABELS, _minutes, copy_number_issue
@@ -836,7 +836,10 @@ def render_work_shifts(state: PageState) -> None:
                     clashes = await call(journal.conflict_preview, organization_id=org.value,
                                          shift_id=None if new else row["id"], **values)
                     if version == checks and dialog.value:
-                        warning.set_text("Пересечение смен: " + clashes)
+                        advisory = clashes == CROSS_ROLE_NOTICE
+                        warning.classes(remove="text-negative text-warning",
+                                        add="text-warning" if advisory else "text-negative")
+                        warning.set_text(clashes + ". Можно сохранить." if advisory else "Пересечение смен: " + clashes)
                         warning.set_visibility(bool(clashes))
                 except ValueError:
                     pass  # The save action validates incomplete dates and times.

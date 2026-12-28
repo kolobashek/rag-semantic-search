@@ -26,6 +26,33 @@ def listing(journal, token="alice", **kwargs):
     return journal.list(token, date_from="2026-10-01", date_to="2026-10-31", **kwargs)
 
 
+@pytest.mark.parametrize("repair", [True, False])
+def test_customer_driver_can_work_elsewhere(journal, payload, repair):
+    token = "dispatcher"
+    bill = journal.save(token, dict(payload, employee="alice", assigned_employee="bob"))
+    journal.transition(token, bill["id"], 1, "approved")
+    work = dict(payload, employee="bob", workplace="Site B", entry_type="attendance",
+                equipment="", waybill_number="", hours=0 if repair else 9, repair_hours=9 if repair else 0)
+    if not repair:
+        journal.save_reference(token, "equipment", "Truck B", organization_id="default",
+                               equipment_category="truck", licence_kind="road", licence_mark="C")
+        journal.set_categories(token, "default", "bob", ["truck"], licences={
+            "road": dict(marks=["C"], since="2026-01-01", until="2030-01-01")})
+        work.update(entry_type="vehicle", equipment="Truck B", waybill_number="002")
+    old = journal.save(token, dict(work, work_date="2026-10-05"))
+    source = old["id"], old["revision"]
+    check = dict(organization_id="default", work_date=payload["work_date"], shift_number=1)
+    assert "разных ролях" in journal.conflict_preview(token, **check, employee="bob")
+    assert journal.conflict_preview(token, **check, assigned_employee="bob") == "сотрудник"
+    assert journal.conflict_preview(token, **check, employee="alice") == "сотрудник"
+    assert journal.conflict_preview(token, **check, employee="bob", equipment="Truck A") == "техника"
+    copy = journal.save(token, work, copy_from=source)
+    journal.transition(token, copy["id"], 1, "approved")
+    assert journal.get(token, bill["id"])["employee"] == "alice"
+    with pytest.raises(ValueError, match="пересекается со сменой"):
+        journal.save(token, dict(work, workplace="Site C", waybill_number="" if repair else "003"), copy_from=source)
+
+
 def test_journal_global_multi_sort_filter_and_totals(journal, payload):
     for driver, place, bill, hours in [
         ("alice", "Яма", "11", 2), ("alice", "Ёлка", "10", 4),

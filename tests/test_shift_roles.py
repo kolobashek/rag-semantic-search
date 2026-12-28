@@ -311,7 +311,7 @@ def test_rate_snapshots_units_substitution_and_overlap(accounts,tmp_path):
     with pytest.raises(PermissionError):
         j.add_rate(tokens["driver"],**rate_args)
     warning=j.conflict_preview(t,organization_id="default",**{k:next_day[k] for k in ("work_date","shift_number","employee","equipment","time_from","time_to")})
-    assert set(warning.split(", "))=={"госномер","сотрудник","техника"}
+    assert set(warning.split(", "))=={"госномер","техника"}
     j.save(t,next_day)
     assert all(v["conflict"] for v in j.list(t,date_from="2026-10-07",date_to="2026-10-08")["rows"])
     assert not j.list(tokens["driver"],date_from="2026-10-07",date_to="2026-10-08")["rows"][0]["conflict"]
