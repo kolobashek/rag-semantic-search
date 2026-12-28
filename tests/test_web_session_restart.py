@@ -143,7 +143,7 @@ def test_cookie_restores_login_after_simulation_and_restart(tmp_path):
                 page.wait_for_function(
                     "window.did_handshake && window._ragKbInit && typeof window.ragSessionActivity === 'function'"
                 )
-                page.get_by_role("button", name="Применить фильтры", exact=True).wait_for(timeout=8000)
+                page.get_by_role("button", name="Показать смены", exact=True).wait_for(timeout=8000)
                 activity = []
                 page.on("request", lambda req: activity.append(req.method) if req.url == refresh else None)
                 page.clock.set_fixed_time(datetime.now(timezone.utc) + timedelta(minutes=61))

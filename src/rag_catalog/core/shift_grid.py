@@ -6,7 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from . import shift_meters
 
-MAX_ROWS = 100
+MAX_ROWS = 200
 FIELDS = ("work_date", "shift_number", "waybill_number", "employee", "hours", "repair_hours",
           "equipment", "workplace", "partner", "organization", "breaks", "trip_count", "time_from", "time_to",
           *shift_meters.FIELDS)

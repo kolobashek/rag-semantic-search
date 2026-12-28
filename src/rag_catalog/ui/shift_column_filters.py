@@ -218,7 +218,68 @@ def _range_inputs(key, values):
     return read
 
 
-def column_menu(key, title, values, choices, dates, change, *, admin):
+def clear_column(key, values):
+    """Clear just one visible condition, including its associated range or mode."""
+    if key == "work_date":
+        return {"dates": None}
+    if key == "status_label":
+        return {"status": "", "review": ""}
+    if key == "waybill_number":
+        return {"waybill_query": "", "has_waybill": None}
+    if key in _NUMERIC:
+        patch = {"ranges": {k: v for k, v in values["ranges"].items() if k != key}}
+        if key == "hours":
+            patch["work_hours"] = ""
+        return patch
+    field = _FIELDS.get(key, key)
+    return {field: _DEFAULTS[field]}
+
+
+def journal_filter_dialog(values, choices, labels, change, reset, *, admin):
+    """Edit frequent conditions together. Leave specialised numeric filters intact."""
+    controls = {}
+
+    async def apply():
+        patch = {key: control.value if control.value is not None else _DEFAULTS[key]
+                 for key, control in controls.items()}
+        patch["waybill_query"] = "" if patch["has_waybill"] is False else (number.value or "").strip()
+        dialog.close()
+        await change(patch)
+
+    async def clear():
+        dialog.close()
+        await reset()
+
+    with ui.dialog() as dialog, ui.card().classes("rag-journal-panel w-full max-w-xl"):
+        with ui.row().classes("items-center w-full"):
+            ui.label("Фильтры журнала").classes("text-lg font-semibold mr-auto")
+            ui.button(icon="close", on_click=dialog.close).props('flat round dense aria-label="Закрыть фильтры"')
+        with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full overflow-auto p-1"):
+            for key in ("workplace", "employee_name", "equipment", "organization", "partner", "status_label",
+                        "shift_number", "conflict"):
+                if key == "employee_name" and not admin:
+                    continue
+                field = _FIELDS.get(key, key)
+                options = choices[key]
+                initial = values[field] if values[field] in options else None
+                controls[field] = ui.select(options, label=labels[key], value=initial, clearable=True,
+                                            with_input=key in _EMPTY or key == "employee_name").props(
+                    "dense outlined").classes("min-w-0 w-full")
+            if admin:
+                controls["review"] = ui.select(REVIEW_LABELS, label="Замечания",
+                    value=values["review"] or None, clearable=True).props("dense outlined").classes("min-w-0 w-full")
+            controls["has_waybill"] = ui.select({True: "С номером", False: "Без номера"}, label="Путевой лист",
+                value=values["has_waybill"], clearable=True).props("dense outlined").classes("min-w-0 w-full")
+            number = ui.input("№ путевого листа", value=values["waybill_query"], placeholder="Номер или его часть").props(
+                "dense outlined stack-label clearable maxlength=200").classes("w-full min-w-0")
+            number.bind_enabled_from(controls["has_waybill"], "value", backward=lambda v: v is not False)
+        with ui.row().classes("items-center justify-between w-full gap-2"):
+            ui.button("Снять все условия", icon="filter_alt_off", on_click=clear).props("flat no-caps")
+            ui.button("Применить фильтры", icon="filter_alt", on_click=apply).props("no-caps")
+    dialog.open()
+
+
+def column_menu(key, title, values, choices, dates, change, *, admin, target=None):
     """Keep edits local until a choice or Apply. Escape and outside clicks discard them."""
     field = _FIELDS.get(key, key)
 
@@ -228,18 +289,7 @@ def column_menu(key, title, values, choices, dates, change, *, admin):
             await change(patch)
 
     async def reset():
-        if key == "work_date":
-            return await commit({"dates": None})
-        if key == "status_label":
-            return await commit({"status": "", "review": ""})
-        if key == "waybill_number":
-            return await commit({"waybill_query": "", "has_waybill": None})
-        if key in _NUMERIC:
-            patch = {"ranges": {k: v for k, v in values["ranges"].items() if k != key}}
-            if key == "hours":
-                patch["work_hours"] = ""
-            return await commit(patch)
-        await commit({field: _DEFAULTS[field]})
+        await commit(clear_column(key, values))
 
     async def apply():
         try:
@@ -250,8 +300,9 @@ def column_menu(key, title, values, choices, dates, change, *, admin):
             return
         await commit(patch)
 
+    target = target or f"#shift-filter-{key}"
     with ui.menu(value=True).props(
-            f'no-parent-event target="#shift-filter-{key}" anchor="bottom left" self="top left" :transition-duration=0').classes(
+            f'no-parent-event target="{target}" anchor="bottom left" self="top left" :transition-duration=0').classes(
                 "rag-column-filter") as menu:
         with ui.column().classes("w-full gap-1 p-2" if key == "status_label" else "w-full gap-2 p-3"):
             with ui.row().classes("w-full items-center gap-1"):

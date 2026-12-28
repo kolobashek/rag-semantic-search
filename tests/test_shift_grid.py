@@ -83,13 +83,14 @@ def test_full_grid_in_reverse_order_chains_counters_without_repair(grid):
         dict(row, work_date=str(date(2026, 1, 1) + timedelta(days=n // 2)), shift_number=str(1 + n % 2),
              waybill_number=str(n + 1).zfill(4), hours="8", repair_hours="2", meter_start=str(100 + n * 8),
              meter_hours="8", meter_end=str(108 + n * 8), carry=n > 0)
-        for n in range(100)
+        for n in range(200)
     ]
-    assert journal.save_grid("dispatcher", "default", records[::-1]) == 100
-    query = dict(equipment=row["equipment"], day="2026-03-01", shift=1)
-    assert journal.grid_previous("dispatcher", "default", [query], [])[0]["end"] == "900"
+    assert journal.save_grid("dispatcher", "default", records[::-1]) == 200
+    assert len(journal.grid_drafts("dispatcher", [(n, 1) for n in range(1, 201)])) == 200
+    query = dict(equipment=row["equipment"], day="2026-05-01", shift=1)
+    assert journal.grid_previous("dispatcher", "default", [query], [])[0]["end"] == "1700"
     with journal._connection() as conn:
-        assert tuple(conn.execute("SELECT SUM(work_minutes),SUM(repair_minutes) FROM shifts").fetchone()) == (48000, 12000)
+        assert tuple(conn.execute("SELECT SUM(work_minutes),SUM(repair_minutes) FROM shifts").fetchone()) == (96000, 24000)
 
 
 @pytest.mark.parametrize("change, message", [
@@ -114,8 +115,8 @@ def test_grid_only_managed_current_drafts(grid):
         journal.save_grid("ivan", "default", [row])
     with pytest.raises(PermissionError):
         journal.save_grid("dispatcher", "south", [row])
-    with pytest.raises(ValueError):
-        journal.save_grid("dispatcher", "default", [row] * 101)
+    with pytest.raises(ValueError, match="до 200 строк"):
+        journal.save_grid("dispatcher", "default", [row] * 201)
     journal.save_grid("dispatcher", "default", [row])
     journal.transition("dispatcher", 1, 1, "approved")
     with pytest.raises(ValueError, match="черновики"):

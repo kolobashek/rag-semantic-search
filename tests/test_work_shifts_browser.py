@@ -106,7 +106,7 @@ def test_hire_date_editor_targets_selected_organization(office, pages):
                                            hire_date=day)["ok"]
     journal.set_categories(token, "default", driver, ["truck"], licences=TRUCK_DOC)
     sign_in(page, url, root, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -131,7 +131,7 @@ def test_offline_hire_date_in_directory(office, pages):
     _, url, _, password = office
     page, _ = pages
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -164,7 +164,7 @@ def test_directory_employer_follows_journal_and_requires_hire_date(office, pages
         assert auth.create_employee_organization(admin_username=root, organization_id=key, name="Журнал " + name)["ok"]
         journal.save_reference(token, "organization", name, organization_id=key)
     sign_in(page, url, root, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("tab", name="Сотрудники").click()
@@ -262,7 +262,7 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     form.get_by_role("button",name="Сохранить",exact=True).click()
     form.wait_for(state="hidden")
     expect(page.get_by_role("row").filter(has_text="INLINE-19").get_by_role("cell", name="7", exact=True)).to_be_visible()
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     person = form.get_by_role("row").filter(has_text="Тестовый машинист")
@@ -282,6 +282,7 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
     expect(number).to_have_value("000456")
     child.get_by_role("button", name="Отмена", exact=True).click()
     form.get_by_role("button", name="Закрыть", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button",name="Табель",exact=True).click()
     entries = page.get_by_role("dialog").get_by_role("row").filter(has_text="Тестовый машинист")
     expect(entries).to_have_count(2)
@@ -392,7 +393,7 @@ def test_payroll_button_for_designated_admin_but_not_other_admin(office, pages):
     allowed_page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
     allowed_page.locator(".rag-payroll-view").get_by_role("tab", name="Тарифы", exact=True).wait_for()
     sign_in(denied_page, url, ADMIN, password)
-    denied_page.get_by_text("Фильтры и действия", exact=True).click()
+    denied_page.get_by_role("button", name="Документы", exact=True).click()
     denied_page.get_by_role("button", name="Табель", exact=True).wait_for()
     assert not denied_page.locator('[data-rag-usage="navigation.payroll"]').count()
     denied_page.goto(url + "/payroll")
@@ -409,8 +410,7 @@ def test_personal_payroll_access_for_dispatcher(office, pages):
     auth.set_payroll_delegate("payroll-dispatch", organization_id="north", enabled=True)
     for page, username in [(allowed_page, "payroll-dispatch"), (denied_page, "other-dispatch")]:
         sign_in(page, url, username, password)
-        page.get_by_text("Фильтры и действия", exact=True).click()
-        page.get_by_role("button", name="Справочники", exact=True).wait_for()
+        page.get_by_role("button", name="Ещё", exact=True).wait_for()
     allowed_page.locator('.rag-nav-tab[data-rag-usage="navigation.payroll"]').click()
     allowed_page.locator(".rag-payroll-view").get_by_role("tab", name="Тарифы", exact=True).wait_for()
     assert not denied_page.locator('[data-rag-usage="navigation.payroll"]').count()
@@ -487,7 +487,7 @@ def test_company_and_date_filter_only_the_assigned_employee_in_attendance(office
     expect(actual).to_have_value("Новый сотрудник Беты (без входа)")
     expect(child).to_have_count(0)
     form.get_by_role("button", name="Отмена", exact=True).click()
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     form.get_by_role("tab", name="Сотрудники").click()
     row = form.get_by_role("row").filter(has_text="Новый сотрудник Беты")
@@ -660,6 +660,7 @@ def test_directory_shortcut_double_click_and_equipment_batch(office, pages):
                          registration_number=plate, **TRUCK)
     j.save_employee(token, organization_id="north", create=True, offline=True, display_name="Сотрудник группы")
     sign_in(page, url, ADMIN, password)
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_label("Название или номер").fill("Машина группы")
@@ -702,6 +703,7 @@ def test_dispatcher_restores_archived_equipment_by_plate(office, pages):
     journal.save_reference(token, "equipment", "Тест Т-25", record_id=ref["id"], revision=ref["revision"],
                            archived=True, **machine)
     sign_in(page, url, "fleet-dispatch", password)
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_label("Название или номер").fill("5252")
@@ -739,6 +741,7 @@ def test_copy_shift_prefills_number_and_date_and_keeps_original(office, pages):
     sign_in(page, url, ADMIN, password)
     page.get_by_role("row").filter(has_text="Машина копирования").get_by_role("checkbox").click()
     copy = page.get_by_role("button", name="Копировать смену", exact=True)
+    page.get_by_role("button", name="Другие действия с выбранными сменами", exact=True).click()
     copy.click()
     form = page.get_by_role("dialog").first
     expect(form.get_by_text(f'Черновик · копия смены №{row["id"]}')).to_be_visible()
@@ -752,6 +755,7 @@ def test_copy_shift_prefills_number_and_date_and_keeps_original(office, pages):
     expect(form.get_by_text("Измените номер или дату.", exact=False)).to_be_visible()
     form.get_by_role("button", name="Отмена", exact=True).click()
     assert j.list(token, date_from=day, date_to=day, employee=person)["count"] == 1
+    page.get_by_role("button", name="Другие действия с выбранными сменами", exact=True).click()
     copy.click()
     number.fill("00452")
     expect(save).to_be_enabled()
@@ -793,6 +797,7 @@ def test_rental_editor_and_reopening_the_shift_with_an_empty_roster(office, page
                              categories=["dozer"], licences={"tractor": dict(marks=["E"], since="2001-01-01", until="2090-01-01")})
     actual = j.save_employee(t, organization_id=org, offline=True, create=True, display_name="Работник")
     sign_in(page, url, "rent-dispatch", password)
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_label("Название или номер").fill("Бульдозер 25")
@@ -935,13 +940,16 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     page.locator(".rag-column-filter").get_by_label("Объект", exact=True).fill("Участок 2")
     page.get_by_role("option", name="Участок 2", exact=True).click()
     expect(rows).to_have_count(2)
-    page.get_by_text("Часы по объектам и сотрудникам", exact=True).click()
+    page.get_by_role("button", name="Сводка", exact=True).click()
     expect(page.get_by_role("row").filter(has_text="Участок 2")).to_have_count(4)
+    page.get_by_role("button", name="Закрыть сводку").click()
     for i in (0, 1):
         rows.nth(i).get_by_role("checkbox").click()
     expect(page.get_by_text("Выбрано: 2 · Работа: 3 ч · Ремонт: 2 ч", exact=True)).to_be_visible()
-    for name in ("Удалить выбранные", "Изменить выбранные"):
-        expect(page.get_by_role("button", name=name, exact=True)).to_be_enabled()
+    expect(page.get_by_role("button", name="Изменить выбранные", exact=True)).to_be_enabled()
+    page.get_by_role("button", name="Другие действия с выбранными сменами", exact=True).click()
+    expect(page.get_by_role("button", name="Удалить выбранные", exact=True)).to_be_enabled()
+    page.keyboard.press("Escape")
     expect(page.get_by_role("button", name="Оформить путевой лист", exact=True)).to_be_hidden()
     page.get_by_role("button", name="Подтвердить", exact=True).click()
     dialog = page.get_by_role("dialog")
@@ -1028,6 +1036,8 @@ def test_drag_sort_levels_preview_cancel_direction_and_persistence(office, pages
     expect(chips).to_contain_text(["1. Работа, ч", "2. Объект", "3. Дата"])
     expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 1, 0)])
     page.set_viewport_size({"width": 390, "height": 844})
+    page.get_by_role("button", name="Полная таблица", exact=True).click()
+    page.get_by_role("button", name="Сортировка · 3", exact=True).click()
     session = page.context.new_cdp_session(page)
     session.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
     for kind, (x, y) in (("touchStart", center(chips.first)), ("touchMove", center(chips.last))):
@@ -1040,6 +1050,7 @@ def test_drag_sort_levels_preview_cancel_direction_and_persistence(office, pages
     expect(rows).to_have_text([re.compile(f"SORT-{i}") for i in (2, 0, 1)])
     chips.first.locator("button").first.press("Alt+ArrowRight")
     expect(chips).to_contain_text(["1. Дата", "2. Объект", "3. Работа, ч"])
+    expect(chips.nth(1).locator("button").first).to_be_focused()
     chips.first.locator(".rag-sort-remove").click()
     expect(chips).to_contain_text(["1. Объект", "2. Работа, ч"])
 
@@ -1077,13 +1088,14 @@ def test_journal_calendar_periods_and_manual_dates(office, pages, tmp_path):
             expect(rows).to_have_count(sum(first <= day <= last for day in (last_year, today)))
     expect(rows).to_contain_text(f"RANGE-{last_year}")
     end.fill(today.isoformat())
-    page.get_by_role("button", name="Применить фильтры").click()
+    page.get_by_role("button", name="Показать смены").click()
     expect(rows).to_have_count(2)
     page.reload()
     expect(rows).to_have_count(2)
     expect(start).to_have_value(first.isoformat())
     expect(end).to_have_value(today.isoformat())
     page.set_viewport_size({"width": 390, "height": 780})
+    page.get_by_role("button", name="Полная таблица", exact=True).click()
     period.click()
     page.get_by_role("button", name="Сегодня", exact=True).click()
     expect(rows).to_have_count(1)
@@ -1123,14 +1135,14 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     expect(popup).to_be_hidden()
     page.get_by_role("button", name="Фильтр: Статус", exact=True).click()
     page.get_by_role("option", name="Черновик", exact=True).click()
-    caption = page.locator(".q-expansion-item .q-item__label--caption").filter(has_text="Шумилов")
+    caption = page.locator(".rag-conditions:visible").filter(has_text="Шумилов")
     expect(caption).to_contain_text("Черновик")
     page.reload()
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("LOOKUP-1")
     expect(caption).to_contain_text("Черновик")
     expect(search).to_be_hidden()
-    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Шумилов Виктор Семёнович")
+    expect(page.locator(".rag-conditions:visible")).to_contain_text("Шумилов Виктор Семёнович")
     employee.click()
     search.fill("петров")
     page.get_by_role("option").filter(has_text="Шумилов Андрей").click()
@@ -1144,9 +1156,9 @@ def test_search_employee_in_journal_by_partial_name(office, pages):
     employee.click()
     popup.get_by_role("button", name="Сбросить", exact=True).click()
     expect(rows).to_have_count(2)
-    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_contain_text("Черновик")
+    expect(page.locator(".rag-conditions:visible")).to_contain_text("Черновик")
     page.get_by_role("button", name="Сбросить фильтры", exact=True).click()
-    expect(page.locator(".q-expansion-item .q-item__label--caption")).to_have_count(0)
+    expect(page.locator(".rag-conditions:visible")).to_have_count(0)
 
 
 def test_journal_page_survives_new_browser_session(office, pages):

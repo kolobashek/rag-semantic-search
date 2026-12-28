@@ -22,6 +22,7 @@ def test_private_comment_dialog_and_driver_isolation(office, pages):
                                    partner="Заказчик", workplace="Склад", hours=8, waybill_number="TEST-11"))
     sign_in(page, url, ADMIN, password)
     page.get_by_role("row").filter(has_text="TEST-11").get_by_role("checkbox").click()
+    page.get_by_role("button", name="Другие действия с выбранными сменами", exact=True).click()
     page.get_by_role("button", name="Комментарии к смене", exact=True).click()
     dialog = page.get_by_role("dialog").last
     dialog.get_by_label("Новый комментарий").fill("Проверить <b>табель</b>")
@@ -39,6 +40,9 @@ def test_private_comment_dialog_and_driver_isolation(office, pages):
     dialog.get_by_role("button", name="Закрыть", exact=True).click()
     dialog.get_by_role("button", name="Отмена", exact=True).click()
     page.get_by_role("button", name="Оформить путевой лист").click()
+    expect(dialog.get_by_role("button", name="Комментарии", exact=True)).to_be_disabled()
+    dialog.get_by_label("Бланк", exact=True).click()
+    page.get_by_role("option", name="Автокран", exact=True).click()
     dialog.get_by_role("button", name="Комментарии", exact=True).click()
     expect(dialog.get_by_text("Пока нет комментариев")).to_be_visible()
     assert journal.get(token, row["id"])["revision"] == row["revision"]
@@ -63,7 +67,7 @@ def test_employee_and_equipment_card_comments(office, pages):
     journal.add_comment(token, "north", "equipment", eq["id"], "Осмотр 27")
     journal.add_comment(token, "north", "employee", offline, "Проверка стажа")
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     desk.get_by_role("row").filter(has_text="Машина 27").get_by_role("checkbox").click()

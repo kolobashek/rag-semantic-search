@@ -1,5 +1,6 @@
 """Bind a supplier's crew to specific issuer, machine and named waybill driver."""
 
+import json
 from datetime import datetime, timezone
 
 from . import shift_equipment
@@ -10,24 +11,29 @@ def migrate(conn):
         conn.execute("ALTER TABLE shift_crew_rentals ADD COLUMN provider_id INTEGER REFERENCES shift_references(id)")
 
 
+# Both approval and the journal resolve live agreements against the issuer,
+# machine and the provider's dated staff. The caller supplies targets t.
+_ACTIVE_CREW = """
+    JOIN shift_references c ON c.organization_id=t.org AND c.kind='organization'
+        AND c.name_key=t.company AND c.archived=0
+    JOIN shift_references e ON e.organization_id=t.org AND e.kind='equipment' AND e.archived=0
+    JOIN shift_crew_rentals l ON l.company_id=c.id AND l.equipment_id=e.id AND l.closed_at=''
+    LEFT JOIN shift_references r ON r.id=l.provider_id AND r.kind='organization'
+        AND r.organization_id=t.org AND r.archived=0
+    WHERE (l.provider_id IS NULL OR EXISTS(
+        SELECT 1 FROM shift_employment_periods p WHERE p.employer_id=r.id AND p.employee=l.employee
+        AND p.hired_on<=t.day AND (p.dismissed_on='' OR p.dismissed_on>=t.day)))"""
+
+
 def active(conn, org, company, day, equipment=""):
     """Legacy individual agreements have no provider; bulk agreements require its dated roster."""
     result = {}
     requested = equipment.strip().casefold()
     current = shift_equipment.current_key(conn, org, requested) if requested else ""
-    for machine, employee, key in conn.execute("""
-        SELECT e.name_key,l.employee,l.id FROM shift_crew_rentals l
-        JOIN shift_references e ON e.id=l.equipment_id
-        JOIN shift_references c ON c.id=l.company_id
-        WHERE e.kind='equipment' AND e.organization_id=? AND e.archived=0
-          AND (?='' OR e.name_key=?) AND c.kind='organization' AND c.organization_id=?
-          AND c.name_key=? AND c.archived=0 AND l.closed_at=''
-          AND (l.provider_id IS NULL OR EXISTS(
-              SELECT 1 FROM shift_employment_periods p JOIN shift_references r ON r.id=p.employer_id
-              WHERE r.id=l.provider_id AND r.kind='organization' AND r.organization_id=e.organization_id
-              AND r.archived=0 AND p.employee=l.employee AND p.hired_on<=?
-              AND (p.dismissed_on='' OR p.dismissed_on>=?)))""",
-            (org, equipment, current, org, company.strip().casefold(), day, day)):
+    for machine, employee, key in conn.execute(f"""
+        SELECT e.name_key, l.employee, l.id FROM (SELECT ? AS org, ? AS company, ? AS day) t
+        {_ACTIVE_CREW} AND (?='' OR e.name_key=?)""",
+            (org, company.strip().casefold(), day, equipment, current)):
         result.setdefault(requested or machine, {})[employee] = key
     if not equipment and result:
         for alias, current in conn.execute("""SELECT h.name_key,r.name_key FROM shift_equipment_names h
@@ -35,6 +41,39 @@ def active(conn, org, company, day, equipment=""):
             if current in result:
                 result[alias] = result[current]
     return result
+
+
+def mark_mismatches(conn, rows):
+    """Explain a blocked approval for one page of manager-visible vehicle shifts."""
+    if not rows:
+        return
+    # A different customer machine rules out a crew rental. Compare the saved
+    # link even in that case, as the approval check also rejects stale links.
+    targets = [(row["id"], row["organization_id"], row["organization"].strip().casefold(),
+                row["work_date"], row["equipment"].strip().casefold(),
+                row["assigned_employee"] or row["employee"])
+               for row in rows if row["equipment"] and row["assigned_equipment"] in ("", row["equipment"])]
+    matches = {sid: (rental_id, provider) for sid, rental_id, provider in conn.execute(f"""
+        WITH targets AS (
+            SELECT json_extract(value,'$[0]') AS sid, json_extract(value,'$[1]') AS org,
+                   json_extract(value,'$[2]') AS company, json_extract(value,'$[3]') AS day,
+                   json_extract(value,'$[4]') AS machine, json_extract(value,'$[5]') AS driver
+            FROM json_each(?))
+        SELECT t.sid, l.id, r.name FROM targets t {_ACTIVE_CREW}
+        AND l.employee=t.driver
+        AND e.name_key=coalesce((
+            SELECT m.name_key FROM shift_equipment_names h JOIN shift_references m ON m.id=h.equipment_id
+            WHERE h.organization_id=t.org AND m.organization_id=t.org AND h.name_key=t.machine LIMIT 1
+        ), t.machine)
+        AND NOT EXISTS (
+            SELECT 1 FROM shift_employment_periods p WHERE p.employer_id=c.id AND p.employee=t.driver
+            AND p.hired_on<=t.day AND (p.dismissed_on='' OR p.dismissed_on>=t.day))""", (json.dumps(targets),))}
+    for row in rows:
+        current, provider = matches.get(row["id"], (None, None))
+        saved = row["crew_rental_id"]
+        if current != saved:
+            kind = "inactive" if not current else "changed" if saved else "missing"
+            row["rental_mismatch"] = dict(kind=kind, provider=provider or "")
 
 
 def inspect_row(conn, row, check_assignment):

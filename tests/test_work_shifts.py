@@ -231,7 +231,7 @@ def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
     first, second = versions = [(row["id"], 1) for row in rows]
     with pytest.raises(PermissionError):
         journal.transition_many("alice", versions, "approved")
-    for invalid in [[], [first, first], [first, (second[0], 2)], [(i, 1) for i in range(51)]]:
+    for invalid in [[], [first, first], [first, (second[0], 2)], [(0, 1)]]:
         with pytest.raises(ValueError):
             journal.transition_many("dispatcher", invalid, "approved")
     assert all(len(journal.history("admin", r["id"])) == 1 for r in rows)
@@ -242,6 +242,31 @@ def test_bulk_transition_rolls_back_status_revision_and_audit(journal, payload):
         journal.transition_many("dispatcher", reopen, "draft")
     journal.transition_many("dispatcher", reopen, "draft", "Сверка")
     assert all(journal.history("admin", r["id"])[-1]["reason"] == "Сверка" for r in rows)
+
+
+def test_full_shift_batch_boundary_and_last_revision_conflict(journal, payload):
+    rows = [journal.save("admin", dict(payload, employee="alice", equipment=f"Truck {n}", waybill_number=str(n)))
+            for n in range(1, 201)]
+    versions = [(r["id"], r["revision"]) for r in rows]
+    with pytest.raises(ValueError, match="до 200 смен"):
+        journal.transition_many("dispatcher", versions + [(201, 1)], "approved")
+
+    # Another operator changes only the last shift after the dispatcher made the selection.
+    changed, = journal.batch_edit("admin", versions[-1:], {"partner": "New client"})
+    with pytest.raises(ValueError, match="Смена №200"):
+        journal.transition_many("dispatcher", versions, "approved")
+    with pytest.raises(ValueError, match="Смена №200"):
+        journal.batch_edit("dispatcher", versions, {"workplace": "Site B"})
+    with journal._connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM shift_events").fetchone()[0] == 201
+        assert conn.execute("SELECT COUNT(*) FROM shifts WHERE revision=1 AND status='draft'").fetchone()[0] == 199
+    assert journal.get("admin", 200) == changed
+
+    versions[-1] = (changed["id"], changed["revision"])
+    edited = journal.batch_edit("dispatcher", versions, {"workplace": "Site B"})
+    assert len(edited) == 200 and all(r["workplace"] == "Site B" for r in edited)
+    approved = journal.transition_many("dispatcher", [(r["id"], r["revision"]) for r in edited], "approved")
+    assert len(approved) == 200 and all(r["status"] == "approved" for r in approved)
 
 
 def test_imported_cargo_and_review_visibility(journal, payload):
@@ -1012,6 +1037,8 @@ def test_batch_equipment_is_atomic_scoped_and_preserves_numbers(company_journal)
     original = machines()
     versions = [(r["id"], r["revision"]) for r in original]
     patch = dict(equipment_category="dozer", licence_kind="tractor", licence_mark="E")
+    with pytest.raises(ValueError, match="до 50 разных единиц техники"):
+        j.batch_equipment(t, [(n, 1) for n in range(1, 52)], patch)
     with pytest.raises(PermissionError):
         j.batch_equipment(tokens["northie"], versions, patch)
     with pytest.raises(ValueError):

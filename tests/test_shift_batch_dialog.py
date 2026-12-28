@@ -28,9 +28,25 @@ def test_batch_preview_counts_each_changed_shift_once():
     assert _affected(rows, dict(employee="a", partner="Второй")) == rows
 
 
-@pytest.mark.parametrize("ids", [[], [1, 1], list(range(51)), [1, 2]])
-def test_batch_dialog_rejects_empty_duplicate_large_and_mixed_scopes(ids):
+@pytest.mark.parametrize("ids", [[], [1, 1], list(range(1, 202))])
+def test_batch_dialog_rejects_empty_duplicate_and_oversize_selections(ids):
     errors = []
-    rows = [dict(id=i, organization_id=str(i)) for i in ids]
+    rows = [dict(id=i, organization_id="north", revision=1) for i in ids]
     asyncio.run(show_batch_edit(SimpleNamespace(), None, rows, None, errors.append))
     assert len(errors) == 1 and isinstance(errors[0], ValueError)
+    assert "до 200 разных смен" in str(errors[0])
+
+
+def test_batch_dialog_accepts_200_and_still_checks_scope_and_permissions():
+    rows = [dict(id=i, organization_id="north", revision=1) for i in range(1, 201)]
+    errors = []
+
+    async def no_access(*args, **kwargs):
+        return {}
+
+    journal = SimpleNamespace(organizations=None)
+    asyncio.run(show_batch_edit(journal, no_access, rows, None, errors.append))
+    assert len(errors) == 1 and isinstance(errors[0], PermissionError)
+    rows[-1]["organization_id"] = "south"
+    asyncio.run(show_batch_edit(journal, no_access, rows, None, errors.append))
+    assert len(errors) == 2 and "одной организации" in str(errors[-1])

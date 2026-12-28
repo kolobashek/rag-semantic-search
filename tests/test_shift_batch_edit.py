@@ -138,7 +138,7 @@ def test_batch_checks_all_ids_revisions_and_scopes_before_writing(desk, operatio
     apply = getattr(journal, operation)
     args = ({"partner": "Client B"},) if operation == "batch_edit" else ()
     for bad in (None, [], [first, first], [(first[0], True)], [(first[0], 0)], [(first[0], None)],
-                [(first[0],)], [(True, 1)], [(i, 1) for i in range(1, 52)], [first, (second[0], 2)],
+                [(first[0],)], [(True, 1)], [(i, 1) for i in range(1, 202)], [first, (second[0], 2)],
                 [first, (south["id"], 1)]):
         with pytest.raises(ValueError):
             apply("admin", bad, *args)

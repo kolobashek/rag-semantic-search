@@ -191,6 +191,7 @@ def test_review_and_waybill_filters_keep_status_and_other_columns(office, pages,
     assert max(overflow) <= 1, overflow
     popup.get_by_role("button", name="Закрыть фильтр").click()
     page.set_viewport_size({"width": 390, "height": 844})
+    page.get_by_role("button", name="Полная таблица", exact=True).click()
     open_filter("Статус")
     popup.screenshot(path=str(tmp_path / "reviews-mobile.png"))
     assert popup.evaluate("el => el.scrollWidth <= el.clientWidth")

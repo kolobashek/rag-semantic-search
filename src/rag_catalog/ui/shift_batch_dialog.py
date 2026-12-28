@@ -5,6 +5,8 @@ from datetime import date
 
 from nicegui import ui
 
+from rag_catalog.core.work_shifts import MAX_SHIFT_BATCH
+
 _FIELDS = {
     "partner": ("Контрагент", "Новый контрагент"),
     "workplace": ("Объект", "Новый объект"),
@@ -39,8 +41,8 @@ def _affected(rows, changes):
 
 async def show_batch_edit(journal, call, rows, refresh, report):
     rows = [dict(row) for row in rows]
-    if not 1 <= len(rows) <= 50 or len({r["id"] for r in rows}) != len(rows):
-        report(ValueError("Выберите от 1 до 50 разных смен."))
+    if not 1 <= len(rows) <= MAX_SHIFT_BATCH or len({r["id"] for r in rows}) != len(rows):
+        report(ValueError(f"Выберите от 1 до {MAX_SHIFT_BATCH} разных смен."))
         return
     scope = rows[0]["organization_id"]
     if any(row["organization_id"] != scope for row in rows):

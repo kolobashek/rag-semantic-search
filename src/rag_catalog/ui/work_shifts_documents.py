@@ -333,7 +333,15 @@ async def show_waybill_library(journal, call, managed_orgs, report):
     await refresh()
 
 
-async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_journal, report):
+def _waybill_context(shift):
+    day = date.fromisoformat(shift["work_date"]).strftime("%d.%m.%Y")
+    driver = shift["employee_name"] or "Исполнитель не указан"
+    return (f"{day} · {driver}\n"
+            f"{shift['equipment']} · {shift['partner'] or 'Без контрагента'}")
+
+
+async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_journal, report,
+                             *, return_label="В журнал"):
     scope = shift["organization_id"]
     try:
         store = await run.io_bound(WaybillDocuments, journal)
@@ -351,7 +359,6 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
 
     def preference_controls():
         if manager:
-            rule_scope.set_text(f'{shift["equipment"]} · {shift["partner"] or "Без контрагента"}')
             remember.set_text("Запомнить для техники и контрагента" if shift["partner"] else "Запомнить для техники без контрагента")
             remember.set_enabled(template.value in current_options and template.value != preferred)
             clear.set_visibility(bool(preferred))
@@ -360,17 +367,15 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         authors.clear()
         with authors:
             ui.label(shift_signatures(events)).classes("text-sm whitespace-pre-line break-words")
-            edits = [e for e in reversed(events) if e["waybill_template"] == template.value]
-            if edits:
-                with ui.expansion("Путевой лист · " + event_signature(edits[0])).classes("w-full"):
-                    for event in edits:
-                        ui.label(event["reason"] + " · " + event_signature(event)).classes("text-sm break-words")
+            for event in reversed(events):
+                if template.value and event["waybill_template"] == template.value:
+                    ui.label(event["reason"] + " · " + event_signature(event)).classes("text-sm break-words")
 
     async def selection_changed():
         key = template.value
         show_authors()
         preference_controls()
-        usage.set_text("")
+        usage.set_text("Выберите бланк для этой смены." if options and key is None else "")
         if key:
             try:
                 description = await call(store.usage, scope, key)
@@ -381,6 +386,8 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
 
     async def set_preference(reset=False):
         nonlocal preferred
+        if not reset and template.value not in current_options:
+            return
         try:
             key = None if reset else template.value
             await call(store.set_preference, shift["id"], key, expected_pair=(shift["equipment"], shift["partner"]))
@@ -395,6 +402,7 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         saved = await edit_shift(shift_id=shift["id"], expected_revision=revision)
         if saved:
             shift.update(saved)
+            context.set_text(_waybill_context(shift))
             events[:] = await call(journal.history, shift["id"])
             show_authors()
             if manager:
@@ -425,37 +433,45 @@ async def show_shift_waybill(journal, call, shift, edit_shift, manager, refresh_
         try:
             labels = await call(store.fields, scope, key)
             draft = await call(store.draft, shift["id"], key)
-            _waybill_editor(store, call, shift["id"], key, options[key], labels, draft, edit_requisites, after_save,
-                            report, comment_org=scope if manager else None)
+            _waybill_editor(store, call, shift, key, options[key], labels, draft, edit_requisites, after_save,
+                            report, dialog.close, return_label, comment_org=scope if manager else None)
         except Exception as exc:
             report(exc)
 
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg"):
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg gap-3"):
         ui.label(f"Путевой лист · смена №{shift['id']}").classes("text-lg font-semibold")
-        initial = preferred if preferred in options else next(iter(options), None)
-        recent = next((key for key in issued if key in options), initial)
-        template = ui.select(mark_saved(issued), label="Бланк", value=recent).classes("w-full")
-        authors = ui.column().classes("w-full gap-1")
-        usage = ui.label().classes("text-sm")
+        context = ui.label(_waybill_context(shift)).classes("whitespace-pre-line break-words w-full")
+        recent = next((key for key in issued if key in options), None)
+        if recent is None:
+            recent = preferred if preferred in options else None
+        if recent is None and len(options) == 1:
+            recent = next(iter(options))
+        template = ui.select(mark_saved(issued), label="Бланк", value=recent).props("outlined dense").classes("w-full")
+        usage = ui.label().classes("text-sm").props("role=status")
         if manager:
-            rule_scope = ui.label().classes("text-sm")
-            with ui.row():
-                remember = ui.button(on_click=lambda: set_preference()).props("flat")
-                clear = ui.button("Сбросить выбор по умолчанию", on_click=lambda: set_preference(True)).props("flat")
+            with ui.row().classes("gap-2"):
+                remember = ui.button(on_click=lambda: set_preference()).props("outline no-caps")
+                clear = ui.button("Сбросить выбор по умолчанию", on_click=lambda: set_preference(True)).props("flat no-caps")
+        with ui.expansion("Автор и история изменений", icon="history").classes("w-full").props("dense"):
+            authors = ui.column().classes("w-full gap-1")
         template.on_value_change(selection_changed)
         if not options:
             ui.label("Добавьте форму в разделе «Бланки путевых листов».")
-        with ui.row():
-            ui.button("Открыть бланк", on_click=open_editor).set_enabled(bool(options))
+        with ui.row().classes("gap-2"):
+            open_button = ui.button("Открыть бланк", on_click=open_editor).props("no-caps")
+            open_button.bind_enabled_from(template, "value", backward=bool)
             if manager and options:
-                ui.button("Комментарии", icon="forum", on_click=waybill_comments).props("flat no-caps")
-            ui.button("Закрыть", on_click=dialog.close).props("flat")
+                comments = ui.button("Комментарии", icon="forum", on_click=waybill_comments).props("flat no-caps")
+                comments.bind_enabled_from(template, "value", backward=bool)
+            ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+    dialog.on("hide", dialog.delete)
     dialog.open()
     await selection_changed()
 
 
-def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requisites, refresh_journal, report,
-                    *, comment_org=None):
+def _waybill_editor(store, call, shift, key, title, labels, draft, edit_requisites, refresh_journal, report,
+                    close_choice, return_label, *, comment_org=None):
+    shift_id = shift["id"]
     manual = {}
     fields = {}
     lock = asyncio.Lock()
@@ -465,6 +481,32 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
         progress.set_visibility(active)
         for control in actions:
             control.set_enabled(not active)
+        dialog.props["persistent"] = active or has_changes()
+
+    def has_changes():
+        return any((field.value or "") != draft["values"].get(k, "") for k, field in manual.items())
+
+    def manual_changed():
+        dirty = has_changes()
+        dialog.props["persistent"] = dirty or lock.locked()
+        status = f"Версия {draft['revision']}" if draft["revision"] else "Новый бланк"
+        saved_status.set_text("Есть несохранённые изменения" if dirty else status)
+
+    async def leave(*, change_template=False):
+        if lock.locked():
+            return
+        if has_changes():
+            with ui.dialog() as prompt, ui.card():
+                ui.label("Закрыть бланк без сохранения изменений?").classes("font-semibold")
+                with ui.row():
+                    ui.button("Продолжить ввод", on_click=lambda: prompt.submit(False)).props("no-caps")
+                    ui.button("Не сохранять", on_click=lambda: prompt.submit(True)).props("flat no-caps")
+            prompt.on("hide", prompt.delete)
+            if not await prompt:
+                return
+        dialog.close()
+        if not change_template:
+            close_choice()
 
     async def edit_record():
         nonlocal draft
@@ -476,6 +518,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
             saved = await edit_requisites(draft["shift_revision"])
             if saved is None:
                 return
+            context.set_text(_waybill_context(shift))
             latest = await call(store.draft, shift_id, key)
             if latest["revision"] != draft["revision"] or latest["shift_revision"] != saved["revision"]:
                 raise ValueError("Документ уже изменился. Откройте его заново.")
@@ -483,6 +526,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
                 if name not in manual or (field.value or "") == draft["values"].get(name, ""):
                     field.set_value(latest["values"].get(name, ""))
             draft = latest
+            manual_changed()
         except Exception as exc:
             report(exc)
         finally:
@@ -500,7 +544,7 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
                 workbook = await call(store.preview, shift_id, key, values, draft["revision"], draft["shift_revision"])
                 await _deliver(workbook, f"{title} — смена {shift_id}", output != "excel")
                 return
-            if not locked and (not draft["revision"] or any(value != draft["values"].get(k, "") for k, value in values.items())):
+            if not locked and (not draft["revision"] or has_changes()):
                 draft = await call(store.save, shift_id, key, values, draft["revision"], draft["shift_revision"])
                 saved_status.set_text(f"Сохранено · версия {draft['revision']}")
                 await refresh_journal()
@@ -515,9 +559,10 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
             lock.release()
             set_busy(False)
 
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl"):
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-2xl gap-2"):
         ui.label(f"{title} · смена №{shift_id}").classes("text-lg font-semibold")
-        with ui.row().classes("w-full items-center"):
+        context = ui.label(_waybill_context(shift)).classes("text-sm whitespace-pre-line break-words w-full")
+        with ui.row().classes("w-full items-center gap-2"):
             actions = []
             if locked:
                 ui.label(locked).classes("text-sm break-words")
@@ -540,20 +585,23 @@ def _waybill_editor(store, call, shift_id, key, title, labels, draft, edit_requi
                     field.props("readonly")
                     with field.add_slot("append"):
                         edit_button = ui.button(icon="edit", on_click=edit_record).props("flat dense round")
+                        edit_button.props["aria-label"] = f"Изменить в смене · {label}"
                         edit_button.tooltip("Изменить в карточке смены")
                         actions.append(edit_button)
                 else:
                     manual[k] = field
-                    field.on_value_change(lambda: saved_status.set_text("Есть несохранённые изменения"))
-        with ui.row():
+                    field.on_value_change(manual_changed)
+        with ui.row().classes("gap-2"):
             if not locked:
                 actions.append(ui.button("Сохранить", icon="save", on_click=lambda: act()))
             actions.extend([
                 ui.button("Предпросмотр", icon="visibility", on_click=lambda: act("preview")).props("flat"),
                 ui.button("Скачать Excel", icon="download", on_click=lambda: act("excel")).props("flat"),
                 ui.button("Печать" if locked else "Сохранить и распечатать", icon="print", on_click=lambda: act("print")).props("flat"),
-                ui.button("Закрыть", on_click=dialog.close).props("flat"),
+                ui.button("Сменить бланк", on_click=lambda: leave(change_template=True)).props("outline no-caps"),
+                ui.button(return_label, icon="arrow_back", on_click=leave).props("flat no-caps"),
             ])
+    dialog.on("hide", dialog.delete)
     dialog.open()
 
 
@@ -803,7 +851,8 @@ async def _review_shifts(journal, store, call, args, edit_shift, refresh_journal
             if shift["revision"] != row["revision"] or shift["organization_id"] != args[0]:
                 await reload_rows()
                 raise ValueError("Смена изменилась. Выберите строку заново.")
-            await show_shift_waybill(journal, call, shift, edit_from_review, True, updated, report)
+            await show_shift_waybill(journal, call, shift, edit_from_review, True, updated, report,
+                                     return_label="К реестру")
         except Exception as exc:
             report(exc)
 

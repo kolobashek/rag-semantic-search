@@ -100,7 +100,7 @@ def test_employee_advance_statement_and_stop(office, pages):
     page, _ = pages
     auth.set_payroll_owner(ADMIN)
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Ещё", exact=True).click()
     page.get_by_role("button", name="Справочники", exact=True).click()
     desk = page.get_by_role("dialog").first
     child = page.get_by_role("dialog").last

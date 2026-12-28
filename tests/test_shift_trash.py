@@ -128,7 +128,7 @@ def test_restore_authorization_revision_and_atomic_rollback(journal):
     with pytest.raises(ValueError, match="одной организации"):
         trash.restore("admin", [first, south])
     for selection in ([], [first, first], [first, (second[0], 1)], [(True, 2)], [(1, True)], [(1,)],
-                      [(n, 2) for n in range(1, 52)]):
+                      [(n, 2) for n in range(1, 202)]):
         with pytest.raises(ValueError):
             trash.restore("admin", selection)
     assert journal.history("admin", first[0])[-1]["action"] == "delete"

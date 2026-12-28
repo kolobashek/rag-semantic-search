@@ -34,7 +34,7 @@ def test_imported_form_is_available_without_selecting_a_shift(office, pages):
     _, url, auth, password = office
     manager, driver = pages
     sign_in(manager, url, ADMIN, password)
-    manager.get_by_text("Фильтры и действия", exact=True).click()
+    manager.get_by_role("button", name="Документы", exact=True).click()
     manager.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = manager.get_by_role("dialog")
     library.get_by_role("button", name="Импорт из Excel").click()
@@ -55,7 +55,7 @@ def test_imported_form_is_available_without_selecting_a_shift(office, pages):
     assert auth.admin_create_user(username="forms-driver", password=password, roles=["driver"],
                                   organization_id="north", must_change_password=False)
     sign_in(driver, url, "forms-driver", password)
-    driver.get_by_text("Фильтры и действия", exact=True).click()
+    driver.get_by_role("button", name="Документы", exact=True).click()
     driver.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = driver.get_by_role("dialog")
     expect(library.get_by_role("button", name="Создать бланк")).to_be_hidden()
@@ -81,7 +81,7 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
         "partner": "Заказчик 75", "waybill_number": "ПЛ-75",
     })
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов", exact=True).click()
     library = page.get_by_role("dialog").filter(has=page.get_by_text("Бланки путевых листов", exact=True))
     library.get_by_role("button", name="Создать бланк", exact=True).click()
@@ -131,19 +131,20 @@ def test_dispatcher_issues_waybill_and_edits_register(office, pages):
         editor.get_by_role("button", name="Скачать Excel").click()
     values = [cell.value for row in downloaded_book(document).active for cell in row]
     assert route in values and "ПЛ-75" in values
-    editor.get_by_role("button", name="Закрыть").click()
-    choice.get_by_role("button", name="Закрыть").click()
+    editor.get_by_role("button", name="В журнал", exact=True).click()
+    expect(choice).to_be_hidden()
 
     page.get_by_role("row").filter(has_text="ПЛ-75").get_by_role("checkbox").click()
     page.get_by_role("button", name="Оформить путевой лист").click()
     expect(choice.get_by_text("Крановщик (сохранён)", exact=True)).to_be_visible()
     choice.get_by_role("button", name="Открыть бланк").click()
     expect(editor.get_by_label("Маршрут", exact=True)).to_have_value(route)
-    editor.get_by_role("button", name="Закрыть").click()
-    choice.get_by_role("button", name="Закрыть").click()
+    editor.get_by_role("button", name="В журнал", exact=True).click()
+    expect(choice).to_be_hidden()
 
     shift = journal.get(token, shift["id"])
     journal.transition(token, shift["id"], shift["revision"], "approved")
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
     select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
     select.get_by_role("button", name="Открыть реестр").click()
@@ -211,7 +212,7 @@ def test_month_book_preview_filters_issuers_and_exports_visible_registers(office
         journal.transition(token, shift["id"], shift["revision"], "approved")
 
     sign_in(page, url, admin, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
     select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
     select.get_by_label("Месяц", exact=True).fill("2025-08")
@@ -258,7 +259,7 @@ def test_review_draft_month_edit_and_reopen_waybill(office, pages):
         work_date="2025-11-19", shift_number=1, equipment="Т25", workplace="Карьер",
         partner="Заказчик 38", waybill_number="ПЛ-38", hours=3, repair_hours=8))
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Реестры путевых листов", exact=True).click()
     select = page.get_by_role("dialog").filter(has=page.get_by_text("Реестры путевых листов", exact=True))
     select.get_by_label("Месяц", exact=True).fill("2025-11")
@@ -284,7 +285,7 @@ def test_review_draft_month_edit_and_reopen_waybill(office, pages):
     expect(editor.get_by_label("Маршрут", exact=True)).to_have_value("Карьер 38")
     editor.get_by_role("button", name="Сохранить", exact=True).click()
     expect(page.get_by_text("Путевой лист сохранён", exact=True)).to_be_visible()
-    editor.get_by_role("button", name="Закрыть").click()
+    editor.get_by_role("button", name="Сменить бланк").click()
     choice.get_by_role("button", name="Открыть бланк").click()
     expect(editor.get_by_label("Маршрут", exact=True)).to_have_value("Карьер 38")
     editor.get_by_label("Маршрут", exact=True).fill("Карьер 39")
@@ -295,6 +296,9 @@ def test_review_draft_month_edit_and_reopen_waybill(office, pages):
     assert "Карьер 39" in {cell.value for row in downloaded_book(downloaded).active for cell in row}
     assert store.draft(token, shift["id"], key)["revision"] == 2
     assert journal.get(token, shift["id"])["status"] == "draft"
+    editor.get_by_role("button", name="К реестру").click()
+    expect(choice).to_be_hidden()
+    expect(preview).to_be_visible()
 
 
 def test_edit_shift_from_waybill_keeps_manual_input_and_uses_employee_and_partner_lists(office, pages):
@@ -320,13 +324,29 @@ def test_edit_shift_from_waybill_keeps_manual_input_and_uses_employee_and_partne
                                      work_date=date.today().isoformat(), shift_number=2, equipment=equipment,
                                      workplace="Карьер", partner="Первый заказчик", waybill_number="ПЛ-224", hours=8))
     sign_in(page, url, ADMIN, password)
-    choose_waybill(page, shift, template).get_by_role("button", name="Открыть бланк").click()
+    choice = choose_waybill(page, shift)
+    expect(choice.get_by_role("button", name="Открыть бланк")).to_be_disabled()
+    expect(choice.get_by_role("button", name="Запомнить для техники и контрагента")).to_be_disabled()
+    expect(choice.get_by_text("Выберите бланк для этой смены.")).to_be_visible()
+    expect(choice).to_contain_text(date.today().strftime("%d.%m.%Y"))
+    expect(choice).to_contain_text("Первый водитель")
+    expect(choice).to_contain_text("Самосвал 224")
+    expect(choice).to_contain_text("Первый заказчик")
+    expect(choice.get_by_text("Автор смены —")).to_be_hidden()
+    choice.get_by_text("Автор и история изменений").click()
+    expect(choice.get_by_text("Автор смены —")).to_contain_text(ADMIN)
+    choice.get_by_label("Бланк", exact=True).click()
+    page.get_by_role("option", name=template, exact=True).click()
+    choice.get_by_role("button", name="Открыть бланк").click()
     editor = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Изменить данные смены"))
     expect(editor.get_by_label("Организация", exact=True)).to_have_value(ORG)
     expect(editor.get_by_label("Контрагент", exact=True)).to_have_value("Первый заказчик")
     expect(editor.get_by_label("Фактически работал", exact=True)).to_have_value("Первый водитель")
     route = "Северный склад — участок 224"
     editor.get_by_label("Маршрут", exact=True).fill(route)
+    editor.get_by_role("button", name="Сменить бланк").click()
+    page.get_by_role("button", name="Продолжить ввод").click()
+    expect(editor.get_by_label("Маршрут", exact=True)).to_have_value(route)
     editor.get_by_role("button", name="Изменить данные смены").click()
     shift_form = page.get_by_role("dialog").filter(has=page.get_by_text(f"Смена №{shift['id']}", exact=True))
     expect(shift_form.get_by_text("Автор смены —")).to_contain_text(ADMIN)
@@ -339,6 +359,8 @@ def test_edit_shift_from_waybill_keeps_manual_input_and_uses_employee_and_partne
     expect(editor.get_by_label("Маршрут", exact=True)).to_have_value(route)
     expect(editor.get_by_label("Фактически работал", exact=True)).to_have_value("Второй водитель")
     expect(editor.get_by_label("Контрагент", exact=True)).to_have_value("Получатель 224")
+    expect(editor).to_contain_text("Второй водитель")
+    expect(editor).to_contain_text("Получатель 224")
     assert store.issued_templates(token, shift["id"]) == []
     revised = journal.get(token, shift["id"])
     assert (revised["employee"], revised["partner"], revised["organization"]) == (employees[1], "Получатель 224", ORG)
@@ -364,7 +386,7 @@ def test_edit_form_design_preserves_previously_issued_waybill(office, pages):
                                      workplace="База 225", partner="Получатель 225", waybill_number="ПЛ-225", hours=4))
     store.save(token, shift["id"], key, {"field_1": "Сохранённый рейс"}, 0, shift["revision"])
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов").click()
     library = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Книга всех бланков"))
     library.get_by_label("Бланк", exact=True).click()
@@ -387,7 +409,7 @@ def test_edit_form_design_preserves_previously_issued_waybill(office, pages):
     editor = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Скачать Excel"))
     expect(editor.get_by_label("Маршрут", exact=True)).to_have_value("Сохранённый рейс")
     expect(editor.get_by_label("Дополнительный груз", exact=True)).to_have_count(0)
-    editor.get_by_role("button", name="Закрыть").click()
+    editor.get_by_role("button", name="Сменить бланк").click()
     choice.get_by_label("Бланк", exact=True).click()
     page.get_by_role("option", name=name, exact=True).click()
     choice.get_by_role("button", name="Открыть бланк").click()
@@ -403,7 +425,7 @@ def test_dispatcher_previews_and_edits_cell_in_standard_form(office, pages):
     token = auth.create_session(username=ADMIN)
     store = WaybillDocuments(WorkShiftJournal(Path(auth.db_path).parent / "work_shifts.db", auth))
     sign_in(page, url, ADMIN, password)
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     page.get_by_role("button", name="Бланки путевых листов").click()
     library = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Книга всех бланков"))
     library.get_by_label("Бланк", exact=True).click()

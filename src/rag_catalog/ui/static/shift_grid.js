@@ -567,6 +567,7 @@ export default {
       <label class="sg-count">Строк
         <input type="number" min="1" :max="limit" :value="rows.length" aria-label="Количество строк"
           @change="e => { resize(Number(e.target.value)); e.target.value = rows.length }" @keydown.enter="$event.target.blur()" />
+        <span class="q-ml-xs">из {{limit}}</span>
       </label>
     </div>
     <div v-if="anchor !== null" class="sg-plan" role="region" aria-label="Продолжение дат" :inert="saving || stopped">

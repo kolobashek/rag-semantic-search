@@ -63,3 +63,71 @@ def test_bind_scoped_rollback_and_strict_licences(imported):
         j.transition_many(t, [(1, 2), (2, 2)], "approved")
     assert j.get(t, 1)["status"] == "draft"
     assert j.get(t, 2)["status"] == "draft"
+
+
+def test_rental_warning_matches_approval_is_read_only_and_manager_only(imported):
+    j, token, _, _, provider, _, rows = imported
+    dates = dict(date_from="2026-10-12", date_to="2026-10-13")
+    submitted = j.transition(token, *rows[1], "submitted")
+    j.bind_rental(token, [rows[0]], provider)
+    current, bound = j.list(token, **dates, breakdown=True)["rows"]
+    assert current["id"] == submitted["id"] and current["status"] == "submitted"
+    assert current["rental_mismatch"] == {"kind": "missing", "provider": "Provider"}
+    assert "rental_mismatch" not in bound
+    assert all("rental_mismatch" not in row for row in j.list("ivan", **dates)["rows"])
+    assert "Provider" not in j.export_csv(token, **dates).decode("utf-8-sig")
+    with pytest.raises(ValueError, match="аренды"):
+        j.transition(token, current["id"], current["revision"], "approved")
+    assert j.get(token, current["id"]) == submitted
+
+    draft = j.transition(token, current["id"], current["revision"], "draft")
+    j.bind_rental(token, [(draft["id"], draft["revision"])], provider)
+    assert all("rental_mismatch" not in row for row in j.list(token, **dates)["rows"])
+    j.transition(token, draft["id"], draft["revision"] + 1, "approved")
+
+
+def test_rental_warning_follows_dates_and_machine_history(imported):
+    j, token, data, _, provider, period, rows = imported
+    dates = dict(date_from="2026-10-12", date_to="2026-10-13")
+    j.bind_rental(token, [rows[0]], provider)
+    machine = next(r for r in j.references(token) if r["name"] == data["equipment"])
+    j.save_reference(token, "equipment", "Updated truck", record_id=machine["id"], revision=machine["revision"],
+                     equipment_category="truck", licence_kind="road", licence_mark="C")
+    assert j.list(token, **dates)["rows"][0]["rental_mismatch"]["kind"] == "missing"
+    j.save_employment(token, organization_id="default", employee="ivan", employer_id=provider, period_id=period,
+                      revision=1, hired_on="2026-10-12", dismissed_on="2026-10-12")
+    assert all("rental_mismatch" not in row for row in j.list(token, **dates)["rows"])
+    with pytest.raises(ValueError, match="нет периода работы"):
+        j.transition(token, *rows[1], "approved")
+
+
+def test_rental_warning_distinguishes_revoked_and_replaced_crew(imported):
+    j, token, data, _, provider, _, rows = imported
+    dates = dict(date_from="2026-10-12", date_to="2026-10-13")
+    j.bind_rental(token, rows, provider)
+    j.transition(token, rows[0][0], 2, "approved")
+    issuer = next(r["id"] for r in j.references(token) if r["name"] == "North")
+
+    def change(pairs):
+        machine = next(r for r in j.references(token) if r["name"] == data["equipment"])
+        j.save_reference(token, "equipment", "Truck", record_id=machine["id"], revision=machine["revision"],
+                         registration_number="A1", equipment_category="truck", licence_kind="road",
+                         licence_mark="C", crew_rentals=pairs)
+        pending, approved = j.list(token, **dates)["rows"]
+        assert "rental_mismatch" not in approved
+        with pytest.raises(ValueError, match="аренды"):
+            j.transition(token, pending["id"], pending["revision"], "approved")
+        return pending["rental_mismatch"]
+
+    assert change([])["kind"] == "inactive"
+    assert change([(issuer, "ivan")])["kind"] == "changed"
+
+
+def test_direct_employment_overrides_active_crew_on_shift_date(imported):
+    j, token, _, _, provider, _, rows = imported
+    j.bind_rental(token, [rows[0]], provider)
+    issuer = next(r["id"] for r in j.references(token) if r["name"] == "North")
+    j.save_employment(token, organization_id="default", employee="ivan", employer_id=issuer, hired_on="2026-10-13")
+    current = j.list(token, date_from="2026-10-13", date_to="2026-10-13")["rows"][0]
+    assert "rental_mismatch" not in current
+    j.transition(token, *rows[1], "approved")

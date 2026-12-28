@@ -1,8 +1,56 @@
 """Confirm crew rental for selected draft waybills without changing who worked."""
 
 from collections import defaultdict
+from datetime import date
 
 from nicegui import ui
+
+
+def show_rental_mismatch(row, *, on_draft=None, on_bind=None):
+    """Offer the existing single-shift confirmation or preview, never a direct write."""
+    notice = row["rental_mismatch"]
+    kind = notice["kind"]
+    submitted = row["status"] == "submitted"
+    next_step = on_draft if submitted else on_bind
+
+    async def proceed():
+        dialog.close()
+        await next_step()
+
+    messages = {
+        "missing": "В смене нет привязки к действующей аренде с экипажем.",
+        "changed": "Для этой машины и водителя действует другая аренда.",
+        "inactive": "Сохранённая аренда не подходит для этой смены.",
+    }
+    with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg gap-3").style("background:var(--rag-surface-strong)"):
+        ui.label("Проверить аренду").classes("text-lg font-semibold")
+        ui.label(f'Смена №{row["id"]} · {date.fromisoformat(row["work_date"]):%d.%m.%Y}').classes("text-sm")
+        with ui.column().classes("w-full gap-2"):
+            for label, value in (
+                ("Водитель в путевом листе", row["assigned_employee_name"] or row["employee_name"]),
+                ("Техника", row["equipment"]),
+                ("Организация в путевом листе", row["organization"]),
+                ("Арендодатель", notice["provider"]),
+            ):
+                if value:
+                    with ui.column().classes("w-full gap-0"):
+                        ui.label(label).classes("text-xs").style("color:var(--rag-muted)")
+                        ui.label(value).classes("font-medium break-words max-w-full")
+        ui.label(messages[kind] + " Подтверждение заблокировано.").classes("font-medium")
+        if kind == "inactive" or not notice["provider"]:
+            ui.label("В «Справочниках» откройте «Техника» → «Аренда с экипажем». "
+                     "Сверьте назначение и периоды работы водителя на дату смены. "
+                     "Затем проверьте данные в карточке смены и сохраните её.")
+        elif submitted:
+            ui.label("Если данные верны, верните смену в черновик. Затем выберите «Привязать аренду», "
+                     "проверьте арендодателя и подтвердите смену.")
+        else:
+            ui.label("Если данные верны, привяжите аренду к черновику, затем подтвердите смену.")
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
+            if next_step and kind != "inactive" and notice["provider"]:
+                ui.button("В черновик" if submitted else "Привязать аренду", on_click=proceed).props("no-caps")
+    dialog.open()
 
 
 async def show_crew_rental(journal, call, rows, refresh, error):

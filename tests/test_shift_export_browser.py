@@ -36,7 +36,7 @@ def test_download_filtered_shift_journal_in_all_formats(office, pages):
     expect(rows).to_have_count(1)
     expect(rows).to_contain_text("EXPORT-1")
 
-    page.get_by_text("Фильтры и действия", exact=True).click()
+    page.get_by_role("button", name="Документы", exact=True).click()
     export = page.get_by_role("button", name="Выгрузить", exact=True)
     menu = page.locator(".q-menu").filter(has=page.get_by_text("CSV", exact=True))
     formats = {"CSV": ".csv", "XLS": ".xls", "XLSX": ".xlsx", "Word (DOCX)": ".docx",
@@ -51,6 +51,8 @@ def test_download_filtered_shift_journal_in_all_formats(office, pages):
         if extension in (".pdf", ".xls") and not soffice:
             continue
         if downloads:
+            expect(export).to_be_hidden()
+            page.get_by_role("button", name="Документы", exact=True).click()
             export.click()
         with page.expect_download(timeout=90_000) as event:
             menu.get_by_text(title, exact=True).click()

@@ -19,6 +19,7 @@ from .employee_onboarding import normalize_hire_date
 from .roles import can_manage_shifts, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
 
+MAX_SHIFT_BATCH = shift_grid.MAX_ROWS
 STATUS_LABELS = {"draft": "Черновик", "submitted": "На проверке", "approved": "Подтверждено"}
 REVIEW_LABELS = {"with": "С замечаниями", "without": "Без замечаний", "check": "Проверить",
                  "hr": "Кадры", "unresolved": "Не определён исполнитель"}
@@ -201,10 +202,10 @@ def _scope_sql(user, *, management=False):
     return "(" + condition + ")", params
 
 
-def _shift_versions(selections, *, allow_empty=False) -> dict[int, int]:
+def _shift_versions(selections, *, allow_empty=False, limit=MAX_SHIFT_BATCH) -> dict[int, int]:
     """Validate id/revision pairs before any operation on a page of selected shifts."""
-    if not isinstance(selections, (list, tuple)) or len(selections) > 50 or (not selections and not allow_empty):
-        raise ValueError("Выберите от 1 до 50 смен")
+    if not isinstance(selections, (list, tuple)) or len(selections) > limit or (not selections and not allow_empty):
+        raise ValueError(f"Выберите от 1 до {limit} смен")
     if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 or
            any(type(n) is not int or not 1 <= n < 2**63 for n in pair) for pair in selections):
         raise ValueError("Укажите номер и версию каждой смены")
@@ -1664,7 +1665,7 @@ class WorkShiftJournal:
         if not scopes:
             raise PermissionError("Технику изменяет диспетчер организации")
         try:
-            versions = _shift_versions(selections)
+            versions = _shift_versions(selections, limit=50)
         except ValueError:
             raise ValueError("Выберите от 1 до 50 разных единиц техники с актуальными версиями") from None
         fields = {"equipment_category", "licence_kind", "licence_mark"}
@@ -1890,9 +1891,11 @@ class WorkShiftJournal:
             else:
                 for row in summary["rows"]:
                     row["conflict"] = warnings[row["id"]]
+            pending = [r for r in summary["rows"]
+                       if _manager(user, r["organization_id"]) and r["status"] != "approved"]
+            shift_crew.mark_mismatches(conn, [r for r in pending if r["entry_type"] == "vehicle"])
             if not review:
-                targets = [r["id"] for r in summary["rows"]
-                           if _manager(user, r["organization_id"]) and r["status"] != "approved"]
+                targets = [r["id"] for r in pending]
                 reviews = _journal_reviews(conn, "id IN (SELECT value FROM json_each(?))",
                                            (json.dumps(targets),)) if targets else {}
             for row in summary["rows"]:

@@ -35,6 +35,11 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
         expect(page.locator("#app")).to_have_css("background-color", "rgba(0, 0, 0, 0)")
         expect(table.locator("thead")).to_have_css("background-color", surface)
         expect(table.locator("thead")).to_have_css("background-image", "none")
+        assert page.evaluate("""() => {
+            const color = selector => getComputedStyle(document.querySelector(selector)).color;
+            return ['.rag-shift-link', '.rag-shift-filter .q-icon', '.rag-journal-dates input']
+                .every(selector => color(selector) === color('.rag-journal-tools > button'));
+        }""")
 
     check_theme("rgb(217, 218, 219)", "rgb(255, 255, 255)")
     page.screenshot(path=str(tmp_path / "silver.png"))
@@ -73,6 +78,8 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
     check_theme("rgb(23, 24, 25)", "rgb(37, 38, 40)")
     page.screenshot(path=str(tmp_path / "sticky-journal.png"))
     page.set_viewport_size({"width": 390, "height": 720})
+    page.get_by_role("button", name="Полная таблица", exact=True).click()
+    table.locator("tbody tr").nth(15).evaluate("el => el.scrollIntoView({block: 'center'})")
     middle.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
     check_heading(-1)
     table.get_by_role("button", name="Фильтр: Пересечения", exact=True).click()
@@ -80,7 +87,8 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
     popup.get_by_role("button", name="Закрыть фильтр").click()
     expect(popup).to_be_hidden()
     table.get_by_role("button", name="Сортировать: Пересечения", exact=True).click()
-    expect(page.get_by_role("button", name="Убрать сортировку: Пересечения", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Сортировка · 2", exact=True)).to_be_visible()
+    expect(table.locator(".rag-shift-sort.ordered")).to_have_count(2)
     check_heading(-1)
     page.screenshot(path=str(tmp_path / "sticky-journal-mobile.png"))
 
