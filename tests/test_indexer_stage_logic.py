@@ -1103,6 +1103,32 @@ def test_zip_member_cleanup_removes_stale_archive_entries(tmp_path: Path) -> Non
     assert deleted == [Path(stale_key)]
 
 
+@pytest.mark.parametrize("empty_inventory", [False, True])
+def test_disk_cleanup_keeps_cloud_entries(tmp_path: Path, empty_inventory: bool) -> None:
+    idx = RAGIndexer.__new__(RAGIndexer)
+    idx.state_db = IndexStateDB(str(tmp_path / "index_state.db"))
+    missing = tmp_path / "removed.pdf"
+    cloud_entries = [
+        {"full_path": "cloud:scan", "cloud_file_id": "scan"},
+        {"full_path": "cloud:legacy"},
+        {"full_path": str(tmp_path / "download.pdf"), "cloud_file_id": "download"},
+    ]
+    idx.state_db.upsert_many([*cloud_entries, {"full_path": str(missing)}])
+    deleted: list[Path] = []
+    idx._delete_file_vectors = deleted.append
+
+    count = idx._cleanup_deleted_files(
+        [] if empty_inventory else [tmp_path / "present.pdf"],
+        allow_empty_inventory=empty_inventory,
+    )
+
+    assert count == 1
+    assert deleted == [missing]
+    assert idx.state_db.get_entry(str(missing)) is None
+    for entry in cloud_entries:
+        assert idx.state_db.get_entry(entry["full_path"]) is not None
+
+
 def test_lightweight_cleanup_preserves_members_of_existing_archives(tmp_path: Path) -> None:
     archive = tmp_path / "docs.zip"
     archive.write_bytes(b"archive")

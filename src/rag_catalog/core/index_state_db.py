@@ -808,12 +808,15 @@ class IndexStateDB:
                 return int(cur.rowcount or 0)
 
     def list_deleted_candidates(self, existing_paths: Iterable[str]) -> List[str]:
+        """Only Cloud Drive can determine whether a cloud object was deleted."""
         existing = {str(path or "").strip() for path in existing_paths if str(path or "").strip()}
-        if not existing:
-            return [row["full_path"] for row in self.iter_entries()]
         with self._lock:
             with self._connect() as conn:
-                cur = conn.execute("SELECT full_path FROM state_entries")
+                # Legacy records may have only the cloud: key or only the file ID.
+                cur = conn.execute(
+                    "SELECT full_path FROM state_entries "
+                    "WHERE cloud_file_id = '' AND full_path NOT LIKE 'cloud:%'"
+                )
                 candidates: List[str] = []
                 for row in cur.fetchall():
                     path = str(row["full_path"] or "")
