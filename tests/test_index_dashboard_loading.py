@@ -195,14 +195,15 @@ def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypa
             await user.open("/")
             await user.should_see("Последний отдельный запуск OCR")
             await user.should_see("22.05.2026 10:30:00")
-            await user.should_see("Обработано 31 из 32 файлов")
+            await user.should_see("обработано 31 из 32 файлов")
             await user.should_see("Завершено с ошибками")
             await user.should_not_see("97%")
-            read_inventory.assert_not_called()
+            await user.should_see("Без результата 50")
+            read_inventory.assert_called_once()
             user.find("Подробная статистика OCR").click()
             await user.should_see("Распознано 150 из 200 подходящих файлов (75,0%)")
             await user.should_see("Последний результат OCR с текстом — 20.12.2026 14:18:33")
-            await user.should_see("Обработано 31 из 32 файлов")
+            await user.should_see("обработано 31 из 32 файлов")
             telemetry["active_ocr"] = dict(status="running", found_scanned=8, processed_pdfs=3)
             small["error_files"] = 0
             await state.index_progress_timer.callback()
@@ -210,7 +211,7 @@ def test_ocr_run_and_archive_snapshot_stay_independent_during_live_poll(monkeypa
             await user.should_see("Текущий отдельный запуск OCR")
             await user.should_see("Обработано 3 из 8 файлов")
             await user.should_see("123 / 456")
-            await user.should_not_see("22.05.2026")
+            await user.should_see("22.05.2026")
             await user.should_see("Распознано 150 из 200")
             await user.should_see("20.12.2026 14:18:33")
             read_inventory.assert_called_once()
@@ -247,7 +248,7 @@ def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
             try:
                 await user.should_see("Загружаю статистику индекса")
                 assert await asyncio.to_thread(started.wait, 3)
-                await user.should_not_see("Pipeline индексации", retries=1)
+                await user.should_not_see("Запуски по этапам", retries=1)
                 if outcome == "navigation":
                     state.screen = "shifts"
             finally:
@@ -255,7 +256,7 @@ def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
             assert await asyncio.to_thread(finished.wait, 3)
             if outcome in ("loaded", "external"):
                 await user.should_see("Автозапуск по расписанию выключен")
-                await user.should_see("Pipeline индексации")
+                await user.should_see("Запуски по этапам")
                 await user.should_not_see("Загружаю статистику индекса")
                 if outcome == "external":
                     await user.should_see("Отчёт отдельной очереди")
@@ -265,7 +266,37 @@ def test_slow_dashboard_does_not_block_navigation(monkeypatch, outcome):
                 await user.should_see("Повторить")
             else:
                 await asyncio.sleep(0.1)
-                await user.should_not_see("Pipeline индексации")
+                await user.should_not_see("Запуски по этапам")
                 assert state.stage_status_timer is state.index_progress_timer is None
 
     asyncio.run(exercise())
+
+
+def test_history_calendar_keeps_gaps_and_counts_checks_per_stage():
+    today = datetime(2026, 12, 28).date()
+    rows = [
+        dict(day="2026-09-29", stage="metadata", added=200),
+        dict(day="2026-09-30", stage="metadata", added=0),
+        dict(day="2026-12-27", stage="metadata", added=1, updated=4),
+        dict(day="2026-12-27", stage="small", added=5),
+        dict(day="2026-12-29", stage="small", added=500),
+    ]
+    daily = view._calendar(rows, 90, "changes", today=today)
+    assert len(daily) == 90
+    assert next(iter(daily)) == "2026-09-30"
+    assert daily["2026-09-30"] == 0
+    assert daily["2026-10-01"] is None
+    assert daily["2026-12-27"] == 10
+    assert list(daily)[-1] == "2026-12-28"
+    assert view._calendar(rows, 7, "changes", today=today, stage="small")["2026-12-27"] == 5
+    assert view._phase_name("large", dict(run_note="stage=nightly_quick | ok")) == "Ночная дозагрузка"
+    assert view._phase_name("large", dict(run_note="stage=all | ok")) == "Полный проход"
+
+
+def test_ocr_reasons_show_only_the_intersection_with_missing_content():
+    inventory = dict(uncovered_pending=7, uncovered_empty=9, uncovered_recognized=3, uncovered_error=1,
+                     recognized_files=122, pending_candidates=14)
+    summary = view._uncovered_ocr_summary(inventory, dict(uncovered_by_status={"empty": 13, "deferred_ocr": 12}))
+    assert "Из 25" in summary and "вне выборки OCR 5" in summary
+    assert "без результата OCR 7" in summary and "отсутствует в индексе 3" in summary
+    assert "122" not in summary and "14" not in summary

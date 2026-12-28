@@ -925,28 +925,49 @@ class IndexStateDB:
         }
 
     def dashboard_stats(self) -> Dict[str, Any]:
-        """Only the aggregates shown in the web dashboard; no duplicate or queue scan."""
+        """Aggregate dashboard counters from a single read of the index, including legacy snapshots."""
+        from collections import Counter
+
         with self._connect() as conn:
-            exts = conn.execute("SELECT extension, COUNT(*), SUM(size_bytes) FROM state_entries GROUP BY extension").fetchall()
             columns = {row[1] for row in conn.execute("PRAGMA table_info(state_entries)")}
-            # Old read-only snapshots predate status. Do not migrate them on page load.
+            # Older snapshots have no status. Apply their stage-only coverage rule without migrating.
             covered = self._COVERED_SQL if "status" in columns else "stage IN ('content','partial')"
-            zero = "status='unreadable' AND size_bytes=0" if "status" in columns else "0"
-            stages = conn.execute(f"""
-                SELECT COALESCE(NULLIF(stage, ''), 'metadata') AS s, COUNT(*),
-                       SUM(CASE WHEN {covered} THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN {zero} THEN 1 ELSE 0 END)
-                FROM state_entries GROUP BY s
+            status_sql = "status" if "status" in columns else "'ok'"
+            groups = conn.execute(f"""
+                SELECT extension, stage, {status_sql} AS file_status, {covered} AS covered,
+                       COUNT(*), SUM(size_bytes), SUM(CASE WHEN size_bytes=0 THEN 1 ELSE 0 END)
+                FROM state_entries GROUP BY extension, stage, file_status
             """).fetchall()
-        exts.sort(key=lambda row: (-row[1], row[0]))
+
+        by_ext, by_ext_size, by_stage, covered_by_stage = Counter(), Counter(), Counter(), Counter()
+        uncovered_by_status, uncovered_by_extension, zero_bytes_by_status = Counter(), Counter(), Counter()
+        for ext, stage, status, is_covered, count, size, zero in groups:
+            ext = ext or "(без расширения)"
+            stage = stage or "metadata"
+            status = status or "ok"
+            by_ext[ext] += count
+            by_ext_size[ext] += size or 0
+            by_stage[stage] += count
+            if is_covered:
+                covered_by_stage[stage] += count
+            elif is_covered == 0:  # Match WHERE NOT (...) even for nullable legacy columns.
+                uncovered_by_status[status] += count
+                uncovered_by_extension[ext] += count
+                if zero:
+                    zero_bytes_by_status[status] += zero
+
+        extensions = sorted(by_ext, key=lambda ext: (-by_ext[ext], ext))
         return {
-            "total": sum(row[1] for row in stages),
-            "covered_by_stage": {row[0]: row[2] for row in stages if row[2]},
-            "unreadable_zero_bytes": sum(row[3] for row in stages),
-            "total_size_bytes": sum(row[2] or 0 for row in exts),
-            "by_ext": {row[0] or "(без расширения)": row[1] for row in exts},
-            "by_ext_size": {row[0] or "(без расширения)": row[2] or 0 for row in exts},
-            "by_stage": {row[0] or "metadata": row[1] for row in stages},
+            "total": sum(by_stage.values()),
+            "covered_by_stage": dict(sorted(covered_by_stage.items())),
+            "unreadable_zero_bytes": zero_bytes_by_status["unreadable"],
+            "uncovered_by_status": dict(uncovered_by_status.most_common()),
+            "uncovered_by_extension": dict(uncovered_by_extension.most_common()),
+            "zero_bytes_by_status": dict(zero_bytes_by_status.most_common()),
+            "total_size_bytes": sum(by_ext_size.values()),
+            "by_ext": {ext: by_ext[ext] for ext in extensions},
+            "by_ext_size": {ext: by_ext_size[ext] for ext in extensions},
+            "by_stage": dict(sorted(by_stage.items())),
         }
 
     def stats(self) -> Dict[str, Any]:

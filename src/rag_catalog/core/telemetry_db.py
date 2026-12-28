@@ -1598,22 +1598,25 @@ class TelemetryDB:
         return self.fetch_dicts(
             """
             SELECT
-                date(ts_started) AS day,
+                date(ts_started, 'localtime') AS day,
                 stage,
                 SUM(processed_files) AS files,
                 SUM(added_files) AS added,
+                SUM(updated_files) AS updated,
+                SUM(skipped_files) AS skipped,
+                SUM(error_files) AS errors,
                 SUM(points_added) AS points,
                 COUNT(*) AS runs,
                 CAST(SUM(
                     CAST((julianday(COALESCE(ts_finished, ts_updated)) - julianday(ts_started)) * 86400 AS INTEGER)
                 ) AS INTEGER) AS total_sec
             FROM index_stage_progress
-            WHERE ts_started >= date('now', ?)
+            WHERE date(ts_started, 'localtime') BETWEEN date('now', 'localtime', ?) AND date('now', 'localtime')
               AND ts_finished IS NOT NULL
-            GROUP BY date(ts_started), stage
+            GROUP BY date(ts_started, 'localtime'), stage
             ORDER BY day, stage
             """,
-            [f"-{int(days)} days"],
+            [f"-{max(0, int(days) - 1)} days"],
         )
 
     # ── generic ───────────────────────────────────────────────────────

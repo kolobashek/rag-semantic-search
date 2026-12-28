@@ -41,6 +41,7 @@ from .helpers import (
     _read_ocr_inventory,
     _schedule_display_label,
 )
+from .list_table import ListTable, display
 from .state import (
     PageState,
     _get_telemetry,
@@ -212,6 +213,122 @@ def _ocr_inventory_summary(inventory: dict) -> tuple[str, float, str]:
     return title, ratio, " · ".join(parts).replace(",", " ")
 
 
+_PHASES = {**_STAGE_LABELS, "metadata": "Метаданные", "small": "Быстрый проход", "large": "Полный проход",
+           "all": "Все этапы индексации", "full": "Все этапы индексации", "content": "Содержимое"}
+_METRICS = {"changes": "Добавления и обновления", "files": "Проверки файлов", "added": "Добавления",
+            "updated": "Обновления", "skipped": "Пропуски", "errors": "Ошибки", "points": "Фрагменты текста"}
+
+
+def _number(value):
+    return f"{int(value or 0):,}".replace(",", " ")
+
+
+def _phase_name(key, row):
+    if key == "large" and "stage=nightly_quick" in str(row.get("run_note") or ""):
+        return "Ночная дозагрузка"
+    return _PHASES.get(key, key)
+
+
+def _uncovered_ocr_summary(inventory, stats):
+    if "uncovered_pending" not in inventory:
+        return ""
+    remaining = sum((stats.get("uncovered_by_status") or {}).values())
+    if not remaining:
+        return ""
+    buckets = [
+        ("без результата OCR", inventory["uncovered_pending"]),
+        ("пустой результат", inventory["uncovered_empty"]),
+        ("ошибка", inventory["uncovered_error"]),
+        ("текст распознан, но отсутствует в индексе", inventory["uncovered_recognized"]),
+    ]
+    other = remaining - sum(value for _, value in buckets)
+    if other < 0:
+        return "Данные индекса изменились. Обновите сводку."
+    buckets.append(("вне выборки OCR", other))
+    return f"Из {_number(remaining)} без покрытия — " + " · ".join(
+        f"{label} {_number(value)}" for label, value in buckets if value)
+
+
+def _calendar(rows, period, metric, *, today=None, stage=""):
+    """One local calendar day per tick. Missing history differs from a recorded zero."""
+    last = today or datetime.now().date()
+    days = {(last - timedelta(days=i)).isoformat(): None for i in reversed(range(period))}
+    for row in rows:
+        day = row.get("day")
+        if day not in days or (stage and row.get("stage") != stage):
+            continue
+        value = (int(row.get("added") or 0) + int(row.get("updated") or 0)
+                 if metric == "changes" else int(row.get(metric) or 0))
+        days[day] = (days[day] or 0) + value
+    return days
+
+
+def _render_history(snapshot):
+    with ui.column().classes("rag-card w-full p-4 gap-3"):
+        ui.label("Результаты последних запусков").classes("text-xl font-semibold")
+        ui.label("Для каждого этапа показан последний законченный запуск. Неизменившиеся файлы обычно "
+                 "пропускаются. Один файл может попасть в несколько этапов.").classes("rag-meta")
+        stages = ListTable(rows=[], columns=[dict(name=key, field=key, label=label,
+                           align="left" if key in ("stage", "date", "status") else "right") for key, label in (
+            ("stage", "Этап"), ("date", "Начало"), ("status", "Результат"), ("processed_files", "Проверено"),
+            ("skipped_files", "Пропущено"), ("added_files", "Добавлено"), ("updated_files", "Обновлено"),
+            ("error_files", "Ошибок"), ("points_added", "Фрагментов"), ("last_duration_sec", "Секунд"))],
+            pagination=10).props('wrap-cells no-data-label="История этапов пока пустая"')
+        ui.separator()
+        ui.label("Индексация по дням").classes("text-lg font-semibold")
+        with ui.row().classes("w-full gap-3 items-center"):
+            metric = ui.select(_METRICS, value="changes", label="Показатель").props("dense outlined").classes("w-64 max-w-full")
+            period = ui.select({"7": "7 дней", "30": "30 дней", "90": "90 дней"},
+                               value="30", label="Период").props("dense outlined").classes("w-36")
+            phase = ui.select({"": "Все этапы", "metadata": "Метаданные", "small": "Быстрый проход", "large": "Полный проход и дозагрузка"},
+                              value="", label="Этап").props("dense outlined").classes("w-52")
+        chart_area = ui.column().classes("w-full gap-1 rag-index-chart")
+
+        def rebuild_chart():
+            chart_area.clear()
+            days = _calendar(snapshot["daily"], int(period.value), metric.value, stage=phase.value)
+            dates = [display(d) for d in days]
+            recorded = [v for v in days.values() if v is not None]
+            label = _METRICS[metric.value]
+            with chart_area:
+                ui.label(f"{dates[0]} — {dates[-1]}  ·  Дней с записями: {len(recorded)} из {len(dates)}"
+                         f"  ·  {label}: {_number(sum(recorded))}").classes("font-medium").props("role=status")
+                ui.label("По дате начала этапа, время сервера. Пробел означает отсутствие записей о закончившихся "
+                         "этапах. Повторные обработки считаются отдельно.").classes("rag-meta")
+                if not recorded:
+                    ui.label("Нет записей за выбранный период.").classes("rag-meta")
+                    return
+                ui.echart({
+                    "tooltip": {"trigger": "axis", "renderMode": "richText"},
+                    "xAxis": {"type": "category", "data": dates,
+                              "axisLabel": {"interval": max(0, len(dates) // 9 - 1), "rotate": 25,
+                                            "showMinLabel": True, "showMaxLabel": True, "hideOverlap": True}},
+                    "yAxis": {"type": "value", "minInterval": 1},
+                    "series": [{"name": label, "type": "bar", "data": list(days.values()),
+                                "itemStyle": {"color": "#368ccc"}, "barMaxWidth": 48}],
+                    "grid": {"left": 42, "top": 18, "right": 28, "bottom": 12, "containLabel": True},
+                }).classes("w-full h-64")
+
+        for control in (metric, period, phase):
+            control.on_value_change(rebuild_chart)
+
+        def refresh(telemetry, daily):
+            snapshot["daily"] = daily
+            rows = []
+            for item in telemetry.get("stage_summary") or []:
+                key = item.get("stage", "")
+                status = item.get("status", "")
+                result = {"completed": "Завершён", "cancelled": "Остановлен", "failed": "Сбой"}.get(status, status)
+                if status == "completed" and item.get("error_files"):
+                    result = "Есть ошибки"
+                rows.append(dict(item, stage=_phase_name(key, item), status=result, date=_ocr_local_time(item.get("ts_started"))))
+            stages.update_rows(rows, keep_page=True)
+            rebuild_chart()
+
+        refresh(snapshot["telemetry"], snapshot["daily"])
+        return refresh
+
+
 def _dashboard_progress(cfg: dict) -> dict:
     progress = dict(_read_index_telemetry(cfg, include_inventory=False))
     progress["external"] = external_index_status(cfg, PROJECT_ROOT / "runtime" / "index-handoff.json")
@@ -278,23 +395,232 @@ def render_index_screen(
 
     with panel:
         panel.props('aria-busy=true')
-        ui.label("Индексация").classes("text-2xl font-semibold")
+        ui.label("Индексация").classes("rag-page-title")
         ui.label("Загружаю статистику индекса…").props('role=status').classes("rag-meta")
         for _ in range(3):
             ui.skeleton(type="rect").classes("w-full h-12")
     ui.timer(0.05, load, once=True)
 
 
+def _render_schedules(snapshot, chip):
+    db = snapshot["db"]
+    with ui.row().classes("w-full items-center gap-2"):
+        ui.label("Автоматические запуски").classes("text-xl font-semibold mr-auto")
+        ui.button("Добавить расписание", icon="add", on_click=lambda: editor()).props("unelevated no-caps")
+    ui.label("Время сервера. Планировщик проверяет включённые расписания каждую минуту. "
+             "Ночной проход использует собственные ограничения и пропускает OCR.").classes("rag-meta")
+    table = ListTable(rows=[], row_key="id", selection="single", columns=[
+        dict(name=key, field=key, label=label, align="left") for key, label in (
+            ("mode", "Состояние"), ("name", "Название"), ("task", "Что запустить"),
+            ("when", "Когда"), ("last", "Последняя отметка"))]).props(
+                'wrap-cells no-data-label="Расписаний нет. Добавьте первое расписание или измените фильтры."')
+    records = {}
+
+    def redraw(rows):
+        records.clear()
+        records.update({r["id"]: r for r in rows})
+        count = sum(bool(int(row.get("enabled") or 0)) for row in rows)
+        chip.set_text(f"Активных расписаний: {count}" if count else "Автозапуск по расписанию выключен")
+        data = []
+        for r in rows:
+            cadence = r.get("cadence", "daily")
+            days = " ".join(_DAY_RU.get(d, d) for d in (r.get("days") or []))
+            when = "Каждый час"
+            if cadence != "hourly":
+                week = days or ("Ежедневно" if cadence == "daily" else "Дни не выбраны")
+                when = f"{week} в {r.get('time') or '03:00'}"
+            data.append(dict(id=r["id"], name=_schedule_display_label(r),
+                             task=_PHASES.get(r.get("stage"), r.get("stage")),
+                             mode="Включено" if int(r.get("enabled") or 0) else "Выключено",
+                             when=when, last=_ocr_local_time(r.get("last_run_at")) or "Нет запусков"))
+        table.update_rows(data, keep_page=True)
+
+    def remove():
+        if not table.selected:
+            return
+        selected = table.selected[0]
+        with ui.dialog() as confirm, ui.card().classes("p-4 gap-3"):
+            ui.label(f"Удалить расписание «{selected['name']}»?").classes("text-lg font-semibold")
+            ui.label("Уже запущенные задачи продолжат работу.").classes("rag-meta")
+
+            def delete():
+                db.delete_index_schedule(id=selected["id"])
+                confirm.close()
+                redraw(db.list_index_schedules())
+                ui.notify("Расписание удалено.")
+
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Отмена", on_click=confirm.close).props("flat no-caps")
+                ui.button("Удалить", on_click=delete, color="negative").props("no-caps")
+        confirm.on("hide", confirm.delete)
+        confirm.open()
+
+    def editor(existing=None):
+        data = existing or {}
+        with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4 gap-3"):
+            ui.label("Изменить расписание" if existing else "Новое расписание").classes("text-lg font-semibold")
+            name = ui.input("Название", value=data.get("label") or "").props("dense outlined").classes("w-full")
+            stages = {k: v for k, v in _PHASES.items() if k != "full" and (k != "content" or data.get("stage") == k)}
+            stage = ui.select(stages, value=data.get("stage") or "all", label="Что запустить").props(
+                "dense outlined").classes("w-full")
+            note = ui.label().classes("rag-meta")
+            with ui.row().classes("w-full gap-3"):
+                cadence = ui.select(_CADENCE_LABELS, value=data.get("cadence") or "daily",
+                                    label="Как часто").props("dense outlined").classes("flex-1")
+                time = ui.input("Время сервера", value=data.get("time") or "03:00").props(
+                    "dense outlined type=time").classes("w-36")
+            with ui.column().classes("w-full gap-1") as week:
+                ui.label("Дни недели").classes("font-medium")
+                days = data.get("days") or ([] if data.get("cadence") == "weekly" else _DAY_LABELS)
+                with ui.row().classes("gap-1 w-full"):
+                    checks = {d: ui.checkbox(_DAY_RU[d], value=d in days).props("dense") for d in _DAY_LABELS}
+            enabled = ui.checkbox("Включить автоматический запуск", value=bool(int(data.get("enabled", 1))))
+
+            def explain():
+                hourly = cadence.value == "hourly"
+                time.set_visibility(not hourly)
+                week.set_visibility(not hourly)
+                note.set_text({
+                    "nightly_quick": "Быстрый проход и дозагрузка без OCR. Выберите время ночного запуска.",
+                    "ocr": "Отдельное распознавание сканов с порогом текста из параметров.",
+                    "metadata": "Проверка состава и свойств файлов без извлечения текста.",
+                    "small": "Начальные фрагменты файлов с учётом лимита из параметров.",
+                    "large": "Дозагрузка фрагментов без ограничения их количества.",
+                }.get(stage.value, "Метаданные, быстрый и полный проходы. Для отдельного OCR создайте второе расписание."))
+
+            def save():
+                selected = [d for d, check in checks.items() if check.value]
+                if cadence.value == "hourly" and stage.value == "nightly_quick":
+                    ui.notify("Для ночного прохода выберите день и время.", type="warning")
+                    return
+                if cadence.value != "hourly":
+                    if not selected:
+                        ui.notify("Выберите хотя бы один день недели.", type="warning")
+                        return
+                    try:
+                        datetime.strptime(time.value or "", "%H:%M")
+                    except ValueError:
+                        ui.notify("Укажите время запуска в формате ЧЧ:ММ.", type="warning")
+                        return
+                db.save_index_schedule(id=data.get("id"), label=name.value or "", enabled=enabled.value,
+                                       cadence=cadence.value, time=time.value,
+                                       days=[] if cadence.value == "hourly" else selected, stage=stage.value)
+                dlg.close()
+                redraw(db.list_index_schedules())
+                ui.notify("Расписание сохранено.", type="positive")
+
+            cadence.on_value_change(explain)
+            stage.on_value_change(explain)
+            explain()
+            with ui.row().classes("w-full gap-2 justify-end"):
+                ui.button("Отмена", on_click=dlg.close).props("flat no-caps")
+                ui.button("Сохранить", icon="save", on_click=save).props("unelevated no-caps")
+        dlg.on("hide", dlg.delete)
+        dlg.open()
+
+    def edit():
+        if table.selected:
+            editor(records[table.selected[0]["id"]])
+
+    table.on_edit(edit)
+    with table.selection_bar():
+        ui.button("Изменить расписание", icon="edit", on_click=edit).props("no-caps")
+        ui.button("Удалить", icon="delete", on_click=remove, color="negative").props("outline no-caps")
+    redraw(snapshot["schedules"])
+    return redraw
+
+
+def _render_parameters(state, snapshot):
+    settings_db, settings = snapshot["db"], snapshot["settings"]
+    initial = {
+        "workers": int(settings.get("workers", state.cfg.get("index_read_workers", 0)) or 0),
+        "max_chunks": int(settings.get("max_chunks", state.cfg.get("index_max_chunks", 5)) or 0),
+        "recreate": bool(settings.get("recreate")),
+        "skip_inline_ocr": bool(settings.get("skip_inline_ocr")),
+        "ocr_enabled": bool(settings.get("ocr_enabled")),
+        "ocr_min_text_len": int(settings.get("ocr_min_text_len") or 50),
+        "ocr_engine": str(settings.get("ocr_engine") or state.cfg.get("ocr_engine") or "tesseract"),
+    }
+    ui.label("Параметры запуска").classes("text-xl font-semibold")
+    ui.label("Сохранённые значения применяются к следующим запускам вручную и по расписанию. "
+             "Ночной проход сам подбирает нагрузку и работает без OCR.").classes("rag-meta")
+    with ui.element("div").classes("rag-index-coverage w-full"):
+        with ui.column().classes("gap-3 min-w-0"):
+            ui.label("Чтение файлов").classes("font-semibold")
+            workers = ui.number("Потоки чтения", value=initial["workers"], min=0, max=32, step=1).props(
+                "dense outlined").classes("w-full")
+            ui.label("От 1 до 32. При нуле количество выбирается автоматически.").classes("rag-meta")
+            chunks = ui.number("Фрагментов на файл при быстром проходе", value=initial["max_chunks"],
+                               min=0, max=100000, step=1).props("dense outlined").classes("w-full")
+            ui.label("Ноль снимает ограничение. Полный проход догружает оставшийся текст.").classes("rag-meta")
+        with ui.column().classes("gap-3 min-w-0"):
+            ui.label("Распознавание сканов").classes("font-semibold")
+            mode = ui.select({False: "Отдельным запуском OCR", True: "Во время индексации"},
+                             value=initial["ocr_enabled"], label="Когда распознавать").props(
+                                 "dense outlined").classes("w-full")
+            ui.label("Для отдельного запуска используйте «Запустить OCR» или задайте расписание.").classes("rag-meta")
+            threshold = ui.number("Порог текста в PDF для отдельного OCR", value=initial["ocr_min_text_len"],
+                                  min=1, max=100000, step=1).props("dense outlined").classes("w-full")
+            ui.label("Если символов меньше этого значения, PDF считается сканом.").classes("rag-meta")
+            engine = None
+            if snapshot["gpu"]:
+                engine = ui.select({"tesseract": "Tesseract (CPU)", "rapidocr": "RapidOCR (DirectML)"},
+                                   label="Движок OCR", value=initial["ocr_engine"]).props("dense outlined").classes("w-full")
+            else:
+                ui.label("Движок OCR · " + initial["ocr_engine"]).classes("rag-meta")
+    with ui.expansion("Пересоздание коллекции", icon="warning_amber", value=initial["recreate"]).classes("w-full"):
+        recreate = ui.checkbox("Пересоздавать коллекцию при каждом запуске всех этапов", value=initial["recreate"])
+        ui.label("Существующая коллекция будет заменена. Это касается и ручных запусков, и расписаний всех этапов. "
+                 "Для обычного обновления оставьте выключенным.").classes("text-negative")
+    fields = {"workers": workers, "max_chunks": chunks, "ocr_enabled": mode,
+              "ocr_min_text_len": threshold, "recreate": recreate}
+    if engine is not None:
+        fields["ocr_engine"] = engine
+
+    def change():
+        dirty = any(control.value != initial[k] for k, control in fields.items())
+        actions.set_visibility(dirty)
+
+    def reset():
+        for key, control in fields.items():
+            control.set_value(initial[key])
+        change()
+
+    def save():
+        values = {k: c.value for k, c in fields.items()}
+        for key, low, high in (("workers", 0, 32), ("max_chunks", 0, 100000), ("ocr_min_text_len", 1, 100000)):
+            value = values[key]
+            if value is None or not low <= value <= high or int(value) != value:
+                ui.notify(f"{fields[key].label} · укажите целое число от {low} до {high}.", type="warning")
+                return
+            values[key] = int(value)
+        if values["ocr_enabled"] != initial["ocr_enabled"]:
+            values["skip_inline_ocr"] = not values["ocr_enabled"]
+        saved = settings_db.save_index_settings({**initial, **values})
+        initial.update(values)
+        change()
+        _log_app_event(state, "index", "save_settings", details=saved)
+        ui.notify("Параметры сохранены.", type="positive")
+
+    with ui.row().classes("rag-page-tools justify-end") as actions:
+        ui.label("Есть несохранённые изменения").classes("mr-auto")
+        ui.button("Отменить", icon="close", on_click=reset).props("flat no-caps")
+        ui.button("Сохранить параметры", icon="save", on_click=save).props("unelevated no-caps")
+    actions.set_visibility(False)
+    for control in fields.values():
+        control.on_value_change(change)
+    return initial
+
+
 def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Callable, current: Callable[[], bool]) -> None:
     stats = snapshot["stats"]
     telemetry = snapshot["telemetry"]
     settings_db = snapshot["db"]
-    settings = snapshot["settings"]
 
-    with ui.row().classes("w-full items-center gap-2"):
-        ui.label("Индексация").classes("text-2xl font-semibold")
+    with ui.row().classes("rag-page-heading"):
+        ui.label("Индексация").classes("rag-page-title")
         active_stage_names = [
-            _STAGE_LABELS.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
+            _PHASES.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
             for row in (telemetry.get("active_stages") or [])
         ]
         if telemetry.get("active_ocr"):
@@ -303,9 +629,20 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         active_label = "Запущено: " + ", ".join(active_stage_names) if active_stage_names else external_chip or "Нет активных задач"
         header_active_chip = ui.label(active_label).classes("rag-chip")
         schedule_chip = ui.label().classes("rag-chip")
-        ui.space()
+        with ui.row().classes("rag-page-actions"):
+            ui.button("Обновить", icon="refresh", on_click=lambda: _refresh_progress()).props("flat no-caps")
+    with ui.tabs(value="Состояние").classes("w-full rag-index-tabs").props("align=left dense no-caps inline-label") as tabs:
+        overview = ui.tab("Состояние", icon="analytics")
+        schedule = ui.tab("Расписание", icon="event_repeat")
+        parameters = ui.tab("Параметры", icon="tune")
+        history = ui.tab("История и график", icon="bar_chart")
+
+    def only(tab):
+        return lambda active: active == tab.props["name"]
+
     if snapshot.get("nightly"):
-        ui.label(snapshot["nightly"]).props("role=status").classes("text-sm")
+        ui.label(snapshot["nightly"]).props("role=status").classes("text-sm").bind_visibility_from(
+            tabs, "value", backward=lambda v: v in (overview.props["name"], schedule.props["name"]))
     external_note = ui.label(external_summary).props("role=status").classes("text-sm")
     external_note.set_visibility(bool(external_summary))
 
@@ -315,7 +652,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         for ext, count in list((stats.get("by_ext") or {}).items())[:30]
     )
 
-    def render_metric(label: str, value: str, icon: str = "analytics", tooltip_text: str = "") -> None:
+    def render_metric(label: str, value: str, icon: str = "analytics", tooltip_text: str = ""):
         card = ui.column().classes("rag-card p-4 gap-1 min-w-52 flex-1")
         if tooltip_text:
             card.tooltip(tooltip_text)
@@ -323,20 +660,23 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             with ui.row().classes("items-center gap-2"):
                 ui.icon(icon).classes("text-xl")
                 ui.label(label).classes("rag-meta")
-            ui.label(value).classes("text-xl font-semibold")
+            return ui.label(value).classes("text-xl font-semibold")
 
-    with ui.row().classes("w-full gap-3"):
-        render_metric("Записей в индексе", f"{stats['total']:,}".replace(",", " "), "description", format_tooltip)
-        render_metric("Размер файлов", _format_bytes(stats.get("total_size_bytes")), "storage")
-        render_metric("База изменена", str(stats.get("last_modified") or "нет данных"), "schedule")
+    with ui.row().classes("w-full gap-3").bind_visibility_from(tabs, "value", backward=only(overview)):
+        total_value = render_metric("Записей в индексе", f"{stats['total']:,}".replace(",", " "), "description", format_tooltip)
+        size_value = render_metric("Размер файлов", _format_bytes(stats.get("total_size_bytes")), "storage")
+        modified_value = render_metric("База изменена", str(stats.get("last_modified") or "нет данных"), "schedule")
         overall = telemetry.get("overall") or {}
-        render_metric("Средняя длительность", _format_duration_seconds(overall.get("avg_duration_sec")), "timer")
+        average_value = render_metric("Средняя длительность", _format_duration_seconds(overall.get("avg_duration_sec")), "timer")
 
     # ── Pipeline: запуск, прогресс и OCR ─────────────────────────────
     def _set_phase_running(key: str, running: bool) -> None:
         refs = _phase_refs.get(key)
         if refs is None:
             return
+        if key == "ocr":
+            refs["element"].set_visibility(running)
+            start_ocr.set_visibility(not running)
         refs["play_e"].set_visibility(not running)
         refs["stop_e"].set_visibility(running)
         if running:
@@ -346,7 +686,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
 
     def make_run_handler(stage_key: str) -> Any:
         async def handler() -> None:
-            s = current_index_settings()
+            s = saved_parameters
             try:
                 with _index_launch_window(state.cfg):
                     pid = _launch_indexer(
@@ -374,14 +714,14 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     "force_ocr": bool(s["ocr_enabled"]),
                 },
             )
-            ui.notify(f"Индексация «{_STAGE_LABELS.get(stage_key, stage_key)}» запущена (PID {pid}).", type="positive")
+            ui.notify(f"Индексация «{_PHASES.get(stage_key, stage_key)}» запущена (PID {pid}).", type="positive")
             await _refresh_progress()
             ui.timer(1.0, _refresh_progress, once=True)
 
         return handler
 
     async def run_ocr_now() -> None:
-        s = current_index_settings()
+        s = saved_parameters
         try:
             with _index_launch_window(state.cfg):
                 pid = _launch_ocr(
@@ -522,40 +862,47 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         except Exception as exc:
             ui.notify(f"Ошибка открытия лога этапа: {exc}", type="negative")
 
-    with ui.column().classes("rag-card w-full p-4 gap-3"):
+    with ui.column().classes("rag-card rag-index-overview w-full p-4 gap-3").bind_visibility_from(
+            tabs, "value", backward=only(overview)):
         with ui.row().classes("w-full items-center gap-2"):
-            ui.icon("account_tree").classes("text-2xl text-indigo-500")
-            ui.label("Pipeline индексации").classes("text-xl font-semibold")
-            active_chip = ui.label(active_label).classes("rag-chip")
+            ui.label("Покрытие содержимым").classes("text-xl font-semibold")
             ui.space()
-            ui.button(icon="refresh", on_click=lambda: _refresh_progress()).props("flat dense round").tooltip("Обновить")
-        ui.label(
-            "Запускаемые фазы: metadata, быстрый проход, полный проход и OCR. "
-            "Быстрый проход берёт все файлы с лимитом чанков, полный проход догружает оставшиеся чанки. "
-            "Покрытие содержимым показано отдельно, это агрегат state DB, а не отдельная команда запуска."
-        ).classes("rag-meta")
-
-        _coverage_refs: Dict[str, Any] = {}
-        with ui.element("div").classes("rag-content-coverage w-full"):
-            with ui.row().classes("w-full items-center gap-2"):
-                ui.icon("article").classes("text-indigo-500")
-                ui.label("Покрытие содержимым").classes("font-semibold")
-                _coverage_refs["count"] = ui.label("").classes("rag-meta")
-                ui.space()
-                _coverage_refs["pct"] = ui.label("").classes("rag-meta")
-                ui.button("Full", icon="play_arrow", on_click=make_run_handler("full")).props("outline dense").tooltip(
-                    "Запустить полный пайплайн: metadata → быстрый проход → полный проход. OCR запускается отдельным этапом."
-                )
-            _coverage_refs["bar"] = ui.linear_progress(value=0, show_value=False).props("color=indigo-5").classes("w-full mt-1")
-            _coverage_refs["detail"] = ui.label("").classes("rag-meta")
-
+            blind_button = ui.button("Папки и типы файлов", icon="folder_open",
+                                     on_click=lambda: load_blind_spots()).props("flat dense no-caps")
+        with ui.element("div").classes("rag-index-coverage w-full"):
+            with ui.column().classes("gap-2 min-w-0"):
+                with ui.row().classes("w-full items-center gap-2"):
+                    ui.label("Текст в индексе").classes("font-semibold")
+                    archive_count = ui.label().classes("rag-meta")
+                    archive_pct = ui.label().classes("font-semibold ml-auto")
+                archive_progress = ui.linear_progress(value=0, show_value=False).props("color=primary rounded").classes("w-full")
+                archive_detail = ui.label().classes("text-sm")
+                missing_label = ui.label().classes("font-semibold")
+                missing_reasons = ui.label().classes("text-sm")
+            with ui.column().classes("gap-2 min-w-0").props("role=status"):
+                with ui.row().classes("w-full items-center gap-2"):
+                    ui.label("Распознавание текста · OCR").classes("font-semibold")
+                    ocr_count = ui.label("Сопоставляю результаты с файлами…").classes("rag-meta")
+                ocr_progress = ui.linear_progress(value=0, show_value=False).props("color=primary rounded").classes("w-full")
+                ocr_progress.set_visibility(False)
+                inventory_balance = ui.label().classes("text-sm")
+                intersection = ui.label().classes("text-sm")
+                inventory_note = ui.label().classes("rag-meta")
+        with ui.expansion("Подробная статистика OCR", icon="analytics").classes("w-full rag-ocr-details"):
+            inventory_area = ui.column().classes("w-full gap-1")
+            last_run_label = ui.label().classes("rag-meta")
+            ui.label("OCR учитывает текущие версии файлов, включая распознавание при индексации. Одна и та же запись может входить в оба показателя.").classes("rag-meta")
+        blind_area = ui.column().classes("w-full")
+        blind_area.set_visibility(False)
+        ui.separator()
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.label("Запуски по этапам").classes("text-xl font-semibold mr-auto")
+            ui.button("Запустить все этапы", icon="play_arrow", on_click=make_run_handler("full")).props(
+                "outline no-caps").tooltip("Метаданные, быстрый и полный проходы. Отдельный запуск OCR сюда не входит.")
+            start_ocr = ui.button("Запустить OCR", icon="document_scanner", on_click=run_ocr_now).props("outline no-caps")
+        ui.label("100% относится к списку конкретного задания, включая пропущенные файлы. "
+                 "Для просмотра журнала нажмите на статус.").classes("rag-meta")
         progress_area = ui.column().classes("w-full gap-2")
-        with progress_area:
-            with ui.element("div").classes("rag-pipeline-row rag-pipeline-head"):
-                ui.label("Этап").classes("rag-meta font-semibold")
-                ui.label("Прогресс").classes("rag-meta font-semibold")
-                ui.label("Статистика").classes("rag-meta font-semibold")
-                ui.label("Действия").classes("rag-meta font-semibold text-right")
 
         async def stop_phase(label: str, *, is_ocr: bool = False) -> None:
             ok = await run.io_bound(stop_active_ocr if is_ocr else stop_active_indexer, state.cfg)
@@ -625,13 +972,15 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 pct_label = "—"
                 stats_text = "идёт подготовка списка файлов"
             else:
-                count_label = f"{processed:,} / {total_f:,}".replace(",", " ")
-                pct_label = f"{pct * 100:.0f}%"
+                count_label = f"{processed:,} / {total_f:,}".replace(",", " ") if total_f else ""
+                pct_label = f"{pct:.0%} задания" if total_f else ""
                 stats_text = (
                     f"добавлено {int(row.get('added_files') or 0):,} · обновлено {int(row.get('updated_files') or 0):,} · "
                     f"пропущено {int(row.get('skipped_files') or 0):,} · ошибок {int(row.get('error_files') or 0):,} · "
                     f"точек {int(row.get('points_added') or 0):,}"
                 )
+                if _phase_name("large", row) == "Ночная дозагрузка" and row.get("stage") == "large":
+                    stats_text = "Только ночная порция · " + stats_text
             stats_text = stats_text.replace(",", " ")
             status_icon_name = (
                 "sync" if is_running else
@@ -657,7 +1006,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 if issue_text in {"ok", "stage=metadata", "stage=small", "stage=large", "stage=all"}:
                     issue_text = ""
             shared_row = dict(row)
-            shared_row["stage"] = label
+            shared_row["stage"] = _phase_name(row.get("stage") or label, row)
             if is_ocr:
                 shared_row["_log_path"] = PROJECT_ROOT / "logs" / "ocr.log"
             return {
@@ -670,7 +1019,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 "pct_label": pct_label,
                 "duration_value": duration_value,
                 "time_label": time_label,
-                "show_progress": not is_ocr or (is_running and total_f > 0),
+                "show_progress": total_f > 0 and (not is_ocr or is_running),
                 "last_ts": last_ts,
                 "status_cls": status_cls,
                 "stats_text": stats_text,
@@ -689,11 +1038,11 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         ) -> None:
             d = _phase_row_data(row, label=label, is_ocr=is_ocr)
             shared_row = d["shared_row"]
-            with ui.element("div").classes(f"rag-pipeline-row rag-pipeline-row-card {d['status_cls']}"):
+            with ui.element("div").classes(f"rag-pipeline-row rag-pipeline-row-card {d['status_cls']}") as phase_row:
                 with ui.row().classes("items-center gap-2 min-w-0"):
                     icon_e = ui.icon(d["status_icon_name"]).classes(f"rag-phase-status {d['status_cls']}")
                     with ui.column().classes("gap-0 min-w-0"):
-                        ui.label(label).classes("font-semibold truncate")
+                        phase_name = ui.label(_phase_name(key, row)).classes("font-semibold")
                         time_e = ui.label(d["time_label"]).classes("rag-meta")
                 with ui.column().classes("rag-progress-stack min-w-0"):
                     with ui.row().classes("rag-progress-topline w-full items-center gap-2"):
@@ -706,7 +1055,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                         ui.space()
                         pct_e = ui.label(d["pct_label"]).classes("rag-meta")
                         dur_e = ui.label(_format_duration_seconds(d["duration_value"])).classes("rag-meta")
-                    prog_e = ui.linear_progress(value=d["pct"], show_value=False).props("color=indigo-5" if d["is_running"] else "").classes("w-full rag-progressbar")
+                    prog_e = ui.linear_progress(value=d["pct"], show_value=False).props("color=primary" if d["is_running"] else "").classes("w-full rag-progressbar")
                     prog_e.set_visibility(d["show_progress"])
                     freshness = _freshness_state(d["last_ts"], is_running=d["is_running"], status=d["status_str"])
                     with ui.element("div").classes("rag-freshness") as age:
@@ -722,14 +1071,20 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 with ui.row().classes("rag-pipeline-actions"):
                     play_icon = "replay" if d["status_str"] in {"failed", "cancelled"} else "play_arrow"
                     play_tip = "Повторить этап. Индексатор пройдёт только то, что не закрыто state DB." if d["status_str"] in {"failed", "cancelled"} else "Запустить"
+                    if key == "large":
+                        play_tip = "Запустить полный проход. Лимит ночной дозагрузки здесь не применяется."
                     if is_ocr:
                         play_e = ui.button(icon=play_icon, on_click=run_ocr_now).props("flat dense round").tooltip(play_tip)
                     else:
                         play_e = ui.button(icon=play_icon, on_click=make_run_handler(key)).props("flat dense round").tooltip(play_tip)
                     stop_e = ui.button(icon="stop", on_click=lambda l=label, o=is_ocr: stop_phase(l, is_ocr=o)).props("flat dense round color=negative").tooltip("Остановить")
+                    play_e.props["aria-label"] = f"Запустить этап «{label}»"
+                    stop_e.props["aria-label"] = f"Остановить этап «{label}»"
                     play_e.set_visibility(not d["is_running"])
                     stop_e.set_visibility(d["is_running"])
             _phase_refs[key] = {
+                "element": phase_row,
+                "title": phase_name,
                 "shared_row": shared_row,
                 "icon_e": icon_e,
                 "time_e": time_e,
@@ -751,6 +1106,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 return
             refs = _phase_refs[key]
             d = _phase_row_data(row, label=label, is_ocr=is_ocr)
+            refs["title"].set_text(_phase_name(key, row))
             refs["shared_row"].clear()
             refs["shared_row"].update(d["shared_row"])
             refs["icon_e"]._props["name"] = d["status_icon_name"]
@@ -792,19 +1148,19 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 result[stage_key] = row
             # The large index stage can belong to another job. Never borrow its counters
             # or carry the previous run's completion date into a new OCR run.
-            result["ocr"] = dict(fresh.get("active_ocr") or fresh.get("last_ocr") or {})
+            result["ocr"] = dict(fresh.get("active_ocr") or {})
             return result
 
         def apply_progress(fresh, stats) -> bool:
             active_names = [
-                _STAGE_LABELS.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
+                _PHASES.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
                 for row in (fresh.get("active_stages") or [])
             ]
             if not active_names:
                 # Fallback: check latest_stages for any stage still marked running
                 # (happens when index_runs row lags behind index_stage_progress)
                 active_names = [
-                    _STAGE_LABELS.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
+                    _PHASES.get(str(row.get("stage") or ""), str(row.get("stage") or ""))
                     for row in (fresh.get("latest_stages") or [])
                     if str(row.get("status") or "") == "running"
                 ]
@@ -815,13 +1171,33 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
             external_note.set_text(note)
             external_note.set_visibility(bool(note))
             chip_text = "Запущено: " + ", ".join(active_names) if active_names else chip or "Нет активных задач"
-            active_chip.set_text(chip_text)
             header_active_chip.set_text(chip_text)
             count, coverage_pct, detail = _coverage_display(stats)
-            _coverage_refs["count"].set_text(count)
-            _coverage_refs["detail"].set_text(detail)
-            _coverage_refs["pct"].set_text(f"{coverage_pct * 100:.2f}%".replace(".", ","))
-            _coverage_refs["bar"].set_value(coverage_pct)
+            total_value.set_text(_number(stats.get("total")))
+            size_value.set_text(_format_bytes(stats.get("total_size_bytes")))
+            modified_value.set_text(str(stats.get("last_modified") or "нет данных"))
+            average_value.set_text(_format_duration_seconds((fresh.get("overall") or {}).get("avg_duration_sec")))
+            archive_count.set_text(count if stats.get("total") else "Нет записей")
+            archive_detail.set_text(detail.split(" · без покрытия")[0] if stats.get("total") else "")
+            archive_pct.set_text(f"{coverage_pct:.2%}".replace(".", ",") if stats.get("total") else "—")
+            archive_progress.set_value(coverage_pct)
+            pending = stats.get("uncovered_by_status") or {}
+            missing = sum(pending.values())
+            missing_label.set_text(f"Без текста в индексе · {_number(missing)}" if missing else "")
+            zero = sum((stats.get("zero_bytes_by_status") or {}).values())
+            missing_reasons.set_text(" · ".join(
+                f"{_BLIND_SPOT_REASON_LABELS.get(k, k)} {_number(v)}"
+                for k, v in sorted(pending.items(), key=lambda p: -p[1])) +
+                (f". Из них {_number(zero)} размером 0 байт." if zero else ""))
+            if stats.get("error"):
+                archive_count.set_text("Не удалось прочитать состояние индекса")
+            elif stats.get("found") is False:
+                archive_count.set_text("База индекса пока недоступна")
+            recent = fresh.get("last_ocr") or {}
+            last_run_label.set_text(
+                f"Последний отдельный запуск OCR · {_ocr_local_time(recent.get('ts_started'))} · "
+                f"обработано {_number(recent.get('processed_pdfs'))} из {_number(recent.get('found_scanned'))} файлов"
+                if recent else "Отдельных запусков OCR пока нет.")
             stage_rows = _get_stage_rows(fresh)
             if not _progress_rendered[0]:
                 try:
@@ -829,11 +1205,11 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     with progress_area:
                         with ui.element("div").classes("rag-pipeline-row rag-pipeline-row-card rag-pipeline-head"):
                             ui.label("Этап").classes("rag-meta font-semibold")
-                            ui.label("Прогресс").classes("rag-meta font-semibold")
-                            ui.label("Статистика").classes("rag-meta font-semibold")
+                            ui.label("Прогресс задания").classes("rag-meta font-semibold")
+                            ui.label("Результат запуска").classes("rag-meta font-semibold")
                             ui.label("Действия").classes("rag-meta font-semibold text-right")
                         for stage_key in ["metadata", "small", "large"]:
-                            render_phase_row(key=stage_key, label=_STAGE_LABELS.get(stage_key, stage_key), row=stage_rows[stage_key])
+                            render_phase_row(key=stage_key, label=_PHASES.get(stage_key, stage_key), row=stage_rows[stage_key])
                         render_phase_row(key="ocr", label="OCR", row=stage_rows["ocr"], is_ocr=True)
                     _progress_rendered[0] = True
                 except Exception as exc:
@@ -841,12 +1217,16 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     ui.notify(f"Ошибка отрисовки pipeline: {exc}", type="negative")
             else:
                 for stage_key in ["metadata", "small", "large"]:
-                    update_phase_row(key=stage_key, label=_STAGE_LABELS.get(stage_key, stage_key), row=stage_rows[stage_key])
+                    update_phase_row(key=stage_key, label=_PHASES.get(stage_key, stage_key), row=stage_rows[stage_key])
                 update_phase_row(key="ocr", label="OCR", row=stage_rows["ocr"], is_ocr=True)
+            if "ocr" in _phase_refs:
+                running_ocr = bool(fresh.get("active_ocr"))
+                _phase_refs["ocr"]["element"].set_visibility(running_ocr)
+                start_ocr.set_visibility(not running_ocr)
             return bool(active_names or fresh.get("active_runs"))
 
         active = apply_progress(telemetry, stats)
-        last_poll = last_stats = monotonic()
+        last_poll = last_stats = last_inventory = monotonic()
         refreshing = False
 
         async def _refresh_progress(*, automatic=False) -> None:
@@ -864,6 +1244,18 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                     last_stats = monotonic()
                 if current():
                     active = apply_progress(fresh, stats)
+                    if not automatic or just_finished:
+                        if settings_db is not None:
+                            daily = await run.io_bound(settings_db.get_daily_index_stats, days=90)
+                            schedules = await run.io_bound(settings_db.list_index_schedules)
+                            if current():
+                                refresh_history(fresh, daily)
+                                if not automatic:
+                                    refresh_schedules(schedules)
+                        if current():
+                            ui.timer(0.05, lambda: load_ocr_details(force=True), once=True)
+                    elif active and monotonic() - last_inventory >= 60:
+                        ui.timer(0.05, load_ocr_details, once=True)
             except Exception:
                 _log.exception("Index progress refresh failed")
                 if current():
@@ -875,364 +1267,95 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
         async def poll_progress() -> None:
             await _refresh_progress(automatic=True)
 
-        # Inventory is an on-demand snapshot. Live run polling never resets or refreshes it.
-        async def load_ocr_details():
-            previous_note = inventory_note.text
-            ocr_button.disable()
-            inventory_note.set_text("Сопоставляю файлы индекса и результаты OCR…")
+        inventory_busy = False
+        inventory_pending = False
+
+        async def load_ocr_details(*, force=False):
+            nonlocal inventory_busy, inventory_pending, last_inventory
+            if not current():
+                return
+            if inventory_busy:
+                inventory_pending |= force
+                return
+            inventory_busy = True
+            last_inventory = monotonic()
             try:
-                inventory = await run.io_bound(_read_ocr_inventory, state.cfg)
+                inventory_note.set_text("Сопоставляю результаты с файлами…")
+                inventory = await run.io_bound(_read_ocr_inventory, state.cfg, force=force)
                 if not current():
                     return
                 title, ratio, details = _ocr_inventory_summary(inventory)
-                latest = _ocr_local_time(inventory.get("latest_recognized_at"))
+                ocr_count.set_text(title)
+                ocr_progress.set_visibility(bool(details))
+                ocr_progress.set_value(ratio)
                 inventory_area.clear()
+                inventory_balance.set_text("")
+                intersection.set_text("")
+                inventory_note.set_text("")
+                if not details:
+                    return
+                pending = _number(inventory.get("pending_candidates"))
+                empty = _number(inventory.get("empty_files"))
+                errors = _number(inventory.get("error_files"))
+                inventory_balance.set_text(f"Без результата {pending} · без текста {empty} · с ошибкой {errors}")
+                intersection.set_text(_uncovered_ocr_summary(inventory, stats))
+                latest = _ocr_local_time(inventory.get("latest_recognized_at"))
                 with inventory_area:
-                    ui.label(title).classes("font-semibold")
-                    if details:
-                        ui.linear_progress(value=ratio, show_value=False).props("color=indigo-5").classes("w-full")
-                        if latest:
-                            ui.label(f"Последний результат OCR с текстом — {latest}").classes("text-sm")
-                        ui.label(details).classes("rag-meta")
-                loaded = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-                cache = " (из кэша)" if inventory.get("cached") else ""
-                inventory_note.set_text(f"Статистика по файлам загружена {loaded}{cache}" if details else "")
+                    if latest:
+                        ui.label(f"Последний результат OCR с текстом — {latest}").classes("text-sm")
+                    ui.label(details).classes("rag-meta")
+                stamp = _ocr_local_time(inventory.get("snapshot_at"))
+                inventory_note.set_text(f"Снимок на {stamp}" if stamp else "")
             except Exception:
                 _log.exception("OCR inventory loading failed")
                 if current():
-                    inventory_area.clear()
-                    inventory_note.set_text("Не удалось загрузить статистику OCR по файлам. Повторите запрос.")
+                    if not ocr_progress.visible:
+                        ocr_count.set_text("Нет данных")
+                    inventory_note.set_text("Не удалось обновить статистику OCR. Нажмите «Обновить».")
             finally:
-                if not ocr_button.is_deleted:
-                    if not current():
-                        inventory_note.set_text(previous_note)
-                    ocr_button.enable()
+                inventory_busy = False
+                if inventory_pending and current():
+                    inventory_pending = False
+                    ui.timer(0.1, lambda: load_ocr_details(force=True), once=True)
 
-        with ui.row().classes("w-full items-center gap-2"):
-            ocr_button = ui.button("Подробная статистика OCR", icon="analytics", on_click=load_ocr_details).props("flat dense")
-            inventory_note = ui.label(
-                "Нажмите, чтобы проверить покрытие OCR по файлам архива, включая OCR при индексации."
-            ).props("role=status").classes("rag-meta")
-        inventory_area = ui.column().classes("w-full gap-1")
+        ui.timer(0.15, load_ocr_details, once=True)
         _stop_managed_timer(state.index_progress_timer)
         state.index_progress_timer = ui.timer(5.0, poll_progress, immediate=False)
 
     # ── Слепые зоны + heartbeat ──────────────────────────────────────
-    blind_area = ui.column().classes("w-full")
-
     async def load_blind_spots() -> None:
+        if blind_area.visible:
+            blind_area.set_visibility(False)
+            return
         blind_button.disable()
         try:
             coverage = await run.io_bound(_read_coverage_summary, state.cfg, top_folders=5)
             heartbeat = await run.io_bound(_read_heartbeat_status, state.cfg)
             if current():
                 blind_area.clear()
+                blind_area.set_visibility(True)
                 with blind_area:
                     render_blind_spots_card(coverage, heartbeat)
         except Exception:
             _log.exception("Cannot load coverage details")
             if current() and not blind_button.is_deleted:
-                blind_button.enable()
                 ui.notify("Не удалось получить статистику покрытия.", type="negative")
 
-    with blind_area:
-        blind_button = ui.button("Показать слепые зоны", icon="visibility_off", on_click=load_blind_spots).props("flat")
+        finally:
+            if current() and not blind_button.is_deleted:
+                blind_button.enable()
 
-    # ── Расписание и параметры ───────────────────────────────────────
-    with ui.column().classes("rag-card w-full p-4 gap-3"):
-        with ui.row().classes("w-full items-center gap-2"):
-            ui.icon("settings_suggest").classes("text-2xl text-indigo-500")
-            ui.label("Расписание и параметры").classes("text-xl font-semibold")
-        ui.label(
-            "Здесь задаются автоматические запуски и рабочие параметры pipeline. "
-            "Ручной запуск и прогресс вынесены выше, чтобы не дублировать действия."
-        ).classes("rag-meta")
-
-        with ui.element("div").classes("rag-index-config-layout w-full"):
-            with ui.column().classes("gap-3 min-w-0"):
-                with ui.row().classes("w-full items-center gap-2"):
-                    ui.icon("event_repeat").classes("text-xl text-indigo-500")
-                    ui.label("Расписание").classes("font-semibold")
-                ui.label(
-                    "Планировщик проверяет расписание каждую минуту. Несколько записей можно использовать для разных этапов."
-                ).classes("rag-meta")
-
-                sched_area = ui.column().classes("w-full gap-2")
-
-                def render_schedules(rows=None) -> None:
-                    sched_area.clear()
-                    current = settings_db.list_index_schedules() if rows is None else rows
-                    enabled_count = sum(bool(int(row.get("enabled") or 0)) for row in current)
-                    schedule_chip.set_text(f"Активных расписаний: {enabled_count}" if enabled_count else "Автозапуск по расписанию выключен")
-                    with sched_area:
-                        if not current:
-                            ui.label("Расписаний пока нет. Нажмите «Добавить расписание» чтобы создать.").classes("rag-meta")
-                        for sched in current:
-                            cadence_key = str(sched.get("cadence") or "daily")
-                            days_str = " ".join(_DAY_RU.get(d, d) for d in (sched.get("days") or []))
-                            cadence_str = _CADENCE_LABELS.get(cadence_key, "")
-                            stage_str = _STAGE_LABELS.get(str(sched.get("stage") or "all"), str(sched.get("stage") or ""))
-                            last_run = str(sched.get("last_run_at") or "—")
-                            enabled_val = bool(int(sched.get("enabled") or 0))
-                            color_cls = "" if enabled_val else "opacity-50"
-                            schedule_label = _schedule_display_label(sched)
-                            cadence_display = cadence_str if cadence_key == "hourly" else f"{cadence_str} в {sched.get('time') or '?'}"
-                            with ui.row().classes(f"w-full items-center gap-2 p-2 border border-gray-200 rounded {color_cls}"):
-                                ui.icon("check_circle" if enabled_val else "radio_button_unchecked").classes(
-                                    "text-xl " + ("text-green-500" if enabled_val else "text-gray-400")
-                                )
-                                ui.label(schedule_label).classes("font-semibold min-w-32")
-                                ui.label(stage_str).classes("rag-chip")
-                                ui.label(cadence_display).classes("rag-meta")
-                                if days_str and cadence_key != "hourly":
-                                    ui.label(days_str).classes("rag-meta min-w-20")
-                                ui.space()
-                                ui.label(f"Последний: {last_run[:16] if last_run != '—' else '—'}").classes("rag-meta text-xs")
-                                ui.button(icon="edit", on_click=lambda s=sched: open_sched_dialog(s), color=None).props("flat dense round")
-                                ui.button(icon="delete", on_click=lambda s=sched: delete_sched(str(s.get("id") or "")), color=None).props("flat dense round color=red-5")
-
-                def delete_sched(sched_id: str) -> None:
-                    settings_db.delete_index_schedule(id=sched_id)
-                    render_schedules()
-                    ui.notify("Расписание удалено.", type="warning")
-
-                def open_sched_dialog(existing: Optional[Dict[str, Any]] = None) -> None:
-                    with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4 gap-3"):
-                        ui.label("Изменить расписание" if existing else "Новое расписание").classes("text-lg font-semibold")
-                        dlg_label = ui.input("Название", value=str((existing or {}).get("label") or "")).props("dense outlined").classes("w-full")
-                        with ui.row().classes("w-full gap-3"):
-                            dlg_enabled = ui.checkbox("Включено", value=bool(int((existing or {}).get("enabled", 1))))
-                            dlg_stage = ui.select(
-                                _STAGE_LABELS, value=str((existing or {}).get("stage") or "all"), label="Этап"
-                            ).props("dense outlined").classes("flex-1")
-                        with ui.row().classes("w-full gap-3"):
-                            dlg_cadence = ui.select(
-                                _CADENCE_LABELS, value=str((existing or {}).get("cadence") or "daily"), label="Период"
-                            ).props("dense outlined").classes("flex-1")
-                            dlg_time = ui.input(
-                                "Время (ЧЧ:ММ)", value=str((existing or {}).get("time") or "03:00")
-                            ).props("dense outlined mask='##:##'").classes("w-32")
-                        def refresh_schedule_form() -> None:
-                            is_hourly = str(dlg_cadence.value or "daily") == "hourly"
-                            dlg_time.set_visibility(not is_hourly)
-                            if is_hourly:
-                                dlg_time.set_value("")
-                        refresh_schedule_form()
-                        dlg_cadence.on_value_change(lambda _: refresh_schedule_form())
-                        ui.label("Дни недели (для ежедневного/еженедельного):").classes("rag-meta")
-                        existing_days = (existing or {}).get("days") or _DAY_LABELS[:5]
-                        day_checks = {d: ui.checkbox(_DAY_RU.get(d, d), value=(d in existing_days)) for d in _DAY_LABELS}
-                        with ui.row().classes("w-full gap-2 justify-end"):
-                            ui.button("Отмена", on_click=dlg.close).props("flat")
-
-                            def save_sched() -> None:
-                                days_sel = [d for d, cb in day_checks.items() if cb.value]
-                                settings_db.save_index_schedule(
-                                    id=(existing or {}).get("id"),
-                                    label=str(dlg_label.value or ""),
-                                    enabled=bool(dlg_enabled.value),
-                                    cadence=str(dlg_cadence.value or "daily"),
-                                    time=str(dlg_time.value or "03:00"),
-                                    days=days_sel,
-                                    stage=str(dlg_stage.value or "all"),
-                                )
-                                dlg.close()
-                                render_schedules()
-                                ui.notify("Расписание сохранено.", type="positive")
-
-                            ui.button("Сохранить", icon="save", on_click=save_sched).props("unelevated")
-                    dlg.open()
-
-                render_schedules(snapshot["schedules"])
-                ui.button("Добавить расписание", icon="add", on_click=lambda: open_sched_dialog()).props("outline")
-
-            with ui.column().classes("gap-3 min-w-0"):
-                initial_index_settings = {
-                    "workers": int(settings.get("workers") if settings.get("workers") is not None else state.cfg.get("index_read_workers", 0)),
-                    "max_chunks": int(settings.get("max_chunks") if settings.get("max_chunks") is not None else state.cfg.get("index_max_chunks", 5)),
-                    "recreate": bool(settings.get("recreate")),
-                    "skip_inline_ocr": bool(settings.get("skip_inline_ocr")),
-                    "ocr_enabled": bool(settings.get("ocr_enabled")),
-                    "ocr_min_text_len": int(settings.get("ocr_min_text_len") or 50),
-                    "ocr_engine": str(settings.get("ocr_engine") or state.cfg.get("ocr_engine") or "tesseract"),
-                }
-                with ui.row().classes("w-full items-center gap-2"):
-                    ui.icon("tune").classes("text-xl text-indigo-500")
-                    ui.label("Параметры").classes("font-semibold")
-                with ui.row().classes("w-full gap-3 flex-wrap"):
-                    workers_input = ui.number("Потоки чтения (0 = авто)", value=initial_index_settings["workers"], min=0, max=32, step=1).props("dense outlined").classes("w-40")
-                    max_chunks_input = ui.number("Макс. чанков на файл", value=initial_index_settings["max_chunks"], min=0, max=100000, step=1).props("dense outlined").classes("w-52")
-                    recreate_input = ui.checkbox("Пересоздавать коллекцию", value=initial_index_settings["recreate"])
-                    recreate_input.tooltip(
-                        "Передаёт --recreate индексатору при полном прогоне (all/full) — и ручном, и по расписанию. "
-                        "Для отдельных стадий metadata/small/large не применяется."
-                    )
-                    skip_inline_ocr_input = ui.checkbox("Пропускать OCR внутри индекса", value=initial_index_settings["skip_inline_ocr"])
-
-                ui.separator()
-                with ui.row().classes("w-full items-center gap-2"):
-                    ui.icon("document_scanner").classes("text-xl text-orange-500")
-                    ui.label("OCR настройки").classes("font-semibold")
-                _has_gpu_ocr = snapshot["gpu"]
-
-                with ui.row().classes("w-full gap-3 items-end flex-wrap"):
-                    ocr_enabled_input = ui.checkbox("OCR внутри индексации (--force-ocr)", value=initial_index_settings["ocr_enabled"])
-                    ocr_enabled_input.tooltip(
-                        "Индексатор распознаёт сканы прямо в прогоне (--force-ocr) — ручной запуск и расписание. "
-                        "Выключено: сканы получают status=deferred_ocr и ждут отдельного OCR-прохода."
-                    )
-                    with ui.column().classes("gap-0"):
-                        ocr_min_text_input = ui.number(
-                            "Порог текста для скана (символов)",
-                            value=initial_index_settings["ocr_min_text_len"],
-                            min=1, max=100000, step=10,
-                        ).props("dense outlined").classes("w-64")
-                        ui.label("Если в PDF меньше указанного числа символов — файл считается сканом.").classes("rag-meta text-xs")
-                    if _has_gpu_ocr:
-                        with ui.column().classes("gap-0"):
-                            ocr_engine_input = ui.select(
-                                {"tesseract": "Tesseract (CPU)", "rapidocr": "RapidOCR + GPU (DirectML)"},
-                                label="Движок OCR",
-                                value=initial_index_settings["ocr_engine"],
-                            ).props("dense outlined").classes("w-56")
-                            ui.label("RapidOCR работает на AMD/Intel/NVIDIA без CUDA (DirectML).").classes("rag-meta text-xs")
-                    else:
-                        ocr_engine_input = None
-
-                action_row = ui.row().classes("rag-dirty-actions")
-                action_row.set_visibility(False)
-                dirty_ready = [False]
-
-                def current_index_settings() -> Dict[str, Any]:
-                    return {
-                        "workers": int(workers_input.value if workers_input.value is not None else 4),
-                        "max_chunks": int(max_chunks_input.value or 0),
-                        "recreate": bool(recreate_input.value),
-                        "skip_inline_ocr": bool(skip_inline_ocr_input.value),
-                        "ocr_enabled": bool(ocr_enabled_input.value),
-                        "ocr_min_text_len": int(ocr_min_text_input.value or 50),
-                        "ocr_engine": str(ocr_engine_input.value if ocr_engine_input is not None else "tesseract"),
-                    }
-
-                def refresh_index_dirty() -> None:
-                    if not dirty_ready[0]:
-                        return
-                    action_row.set_visibility(current_index_settings() != initial_index_settings)
-
-                def reset_index_settings() -> None:
-                    workers_input.set_value(initial_index_settings["workers"])
-                    max_chunks_input.set_value(initial_index_settings["max_chunks"])
-                    recreate_input.set_value(initial_index_settings["recreate"])
-                    skip_inline_ocr_input.set_value(initial_index_settings["skip_inline_ocr"])
-                    ocr_enabled_input.set_value(initial_index_settings["ocr_enabled"])
-                    ocr_min_text_input.set_value(initial_index_settings["ocr_min_text_len"])
-                    if ocr_engine_input is not None:
-                        ocr_engine_input.set_value(initial_index_settings["ocr_engine"])
-                    action_row.set_visibility(False)
-
-                def save_index_settings() -> None:
-                    values = current_index_settings()
-                    saved = settings_db.save_index_settings(values)
-                    initial_index_settings.update(values)
-                    action_row.set_visibility(False)
-                    _log_app_event(state, "index", "save_settings", details=saved)
-                    ui.notify("Настройки индексирования сохранены.", type="positive")
-                    render_fn()
-
-                workers_input.on_value_change(lambda _: refresh_index_dirty())
-                max_chunks_input.on_value_change(lambda _: refresh_index_dirty())
-                recreate_input.on_value_change(lambda _: refresh_index_dirty())
-                skip_inline_ocr_input.on_value_change(lambda _: refresh_index_dirty())
-                ocr_enabled_input.on_value_change(lambda _: refresh_index_dirty())
-                ocr_min_text_input.on_value_change(lambda _: refresh_index_dirty())
-                if ocr_engine_input is not None:
-                    ocr_engine_input.on_value_change(lambda _: refresh_index_dirty())
-                dirty_ready[0] = True
-
-                with action_row:
-                    with ui.row().classes("rag-dirty-actions-inner"):
-                        ui.button("Отменить", icon="close", on_click=reset_index_settings).props("flat dense")
-                        ui.button("Сохранить настройки", icon="save", on_click=save_index_settings).props("unelevated dense")
-
-    # ── Статистика по этапам + график ────────────────────────────────
-    with ui.column().classes("rag-card w-full p-4 gap-3"):
-        with ui.row().classes("w-full items-center gap-2"):
-            ui.label("Статистика по этапам").classes("text-xl font-semibold")
-        rows = telemetry.get("stage_summary") or []
-        if rows:
-            table_rows = [
-                {**dict(row), "stage_label": _STAGE_LABELS.get(str(row.get("stage") or ""), str(row.get("stage") or ""))}
-                for row in rows
-            ]
-            ui.table(
-                rows=table_rows,
-                columns=[
-                    {"name": "stage_label", "label": "Этап", "field": "stage_label"},
-                    {"name": "status", "label": "Статус", "field": "status"},
-                    {"name": "processed_files", "label": "Файлов", "field": "processed_files"},
-                    {"name": "added_files", "label": "Добавлено", "field": "added_files"},
-                    {"name": "updated_files", "label": "Обновлено", "field": "updated_files"},
-                    {"name": "error_files", "label": "Ошибок", "field": "error_files"},
-                    {"name": "points_added", "label": "Точек", "field": "points_added"},
-                    {"name": "last_duration_sec", "label": "Последний, сек", "field": "last_duration_sec"},
-                    {"name": "avg_duration_sec", "label": "Среднее, сек", "field": "avg_duration_sec"},
-                ],
-                pagination=10,
-            ).classes("w-full")
-        else:
-            ui.label("История этапов пока пустая.").classes("rag-meta")
-
-        # ── График по дням ──────────────────────────────────────────
-        ui.separator()
-        ui.label("График индексации по дням").classes("font-semibold")
-        with ui.row().classes("w-full gap-3 items-center"):
-            chart_metric = ui.select(
-                {"files": "Файлов обработано", "added": "Файлов добавлено", "points": "Точек (чанков)"},
-                value="files", label="Метрика"
-            ).props("dense outlined").classes("w-56")
-            chart_period = ui.select(
-                {"7": "7 дней", "30": "30 дней", "90": "90 дней"},
-                value="30", label="Период"
-            ).props("dense outlined").classes("w-36")
-            chart_area = ui.column().classes("w-full")
-
-        def rebuild_chart() -> None:
-            chart_area.clear()
-            period_days = int(chart_period.value or 30)
-            metric_key = str(chart_metric.value or "files")
-            cutoff = (datetime.now(timezone.utc).date() - timedelta(days=period_days)).isoformat()
-            daily = [r for r in snapshot["daily"] if str(r.get("day") or "") >= cutoff]
-            if not daily:
-                with chart_area:
-                    ui.label("Нет данных за выбранный период.").classes("rag-meta")
-                return
-            # Группируем по дням, суммируем метрику по всем этапам
-            from collections import defaultdict
-            by_day: Dict[str, int] = defaultdict(int)
-            for d in daily:
-                by_day[str(d.get("day") or "")] += int(d.get(metric_key) or 0)
-            days_sorted = sorted(by_day.keys())
-            values = [by_day[d] for d in days_sorted]
-            metric_label = {"files": "Файлов", "added": "Добавлено", "points": "Точек"}[metric_key]
-            chart_option = {
-                "tooltip": {"trigger": "axis"},
-                "xAxis": {"type": "category", "data": days_sorted, "axisLabel": {"rotate": 30}},
-                "yAxis": {"type": "value", "name": metric_label},
-                "series": [{"name": metric_label, "type": "bar", "data": values,
-                            "itemStyle": {"color": "#6366f1"}}],
-                "grid": {"left": "60px", "right": "20px", "bottom": "60px"},
-            }
-            with chart_area:
-                ui.echart(chart_option).classes("w-full h-64")
-
-        chart_metric.on_value_change(lambda _: rebuild_chart())
-        chart_period.on_value_change(lambda _: rebuild_chart())
-        rebuild_chart()
+    with ui.column().classes("rag-card w-full p-4 gap-3").bind_visibility_from(tabs, "value", backward=only(schedule)):
+        refresh_schedules = _render_schedules(snapshot, schedule_chip)
+    with ui.column().classes("rag-card w-full p-4 gap-3").bind_visibility_from(tabs, "value", backward=only(parameters)):
+        saved_parameters = _render_parameters(state, snapshot)
+    with ui.column().classes("w-full min-w-0").bind_visibility_from(tabs, "value", backward=only(history)):
+        refresh_history = _render_history(snapshot)
 
 
 _BLIND_SPOT_REASON_LABELS: Dict[str, str] = {
     "deferred_ocr": "ждут OCR",
-    "empty": "пустой текст",
+    "empty": "текст не извлечён",
     "unreadable": "нечитаемые",
     "error": "ошибка индексации",
     "reindexing": "переиндексация",
@@ -1240,7 +1363,7 @@ _BLIND_SPOT_REASON_LABELS: Dict[str, str] = {
 }
 
 _HEARTBEAT_KIND_STYLE: Dict[str, tuple[str, str]] = {
-    "running": ("sync", "text-indigo-500"),
+    "running": ("sync", "text-primary"),
     "finished": ("check_circle", "text-green-600"),
     "failed": ("error", "text-red-600"),
     "dead": ("heart_broken", "text-red-600"),

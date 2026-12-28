@@ -1826,6 +1826,9 @@ def _read_index_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "by_ext": {},
         "by_ext_size": {},
         "by_stage": {},
+        "uncovered_by_status": {},
+        "uncovered_by_extension": {},
+        "zero_bytes_by_status": {},
     }
     if not state_file.exists():
         return out
@@ -1843,6 +1846,9 @@ def _read_index_stats(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "by_stage": dict(stats.get("by_stage") or {}),
         "covered_by_stage": dict(stats.get("covered_by_stage") or {}),
         "unreadable_zero_bytes": int(stats.get("unreadable_zero_bytes") or 0),
+        "uncovered_by_status": dict(stats.get("uncovered_by_status") or {}),
+        "uncovered_by_extension": dict(stats.get("uncovered_by_extension") or {}),
+        "zero_bytes_by_status": dict(stats.get("zero_bytes_by_status") or {}),
     })
     try:
         out["last_modified"] = time.strftime("%d.%m.%Y %H:%M", time.localtime(state_file.stat().st_mtime))
@@ -2224,7 +2230,7 @@ def _find_headless_active_ocr(db_path: Path) -> Optional[Dict[str, Any]]:
     }
 
 
-def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _read_ocr_inventory(cfg: Dict[str, Any], *, force: bool = False) -> Dict[str, Any]:
     """Return OCR inventory across index_state and cached OCR results."""
     qdrant_dir = Path(str(cfg.get("qdrant_db_path") or "")).expanduser()
     state_file = qdrant_dir / "index_state.db"
@@ -2232,7 +2238,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
     cache_key = f"{state_file}|{telemetry_file}"
     now = time.monotonic()
     cached = _OCR_INVENTORY_CACHE.get(cache_key)
-    if cached and now - float(cached.get("ts") or 0) < OCR_INVENTORY_CACHE_TTL_SECONDS:
+    if not force and cached and now - float(cached.get("ts") or 0) < OCR_INVENTORY_CACHE_TTL_SECONDS:
         data = dict(cached.get("data") or {})
         data["status_counts"] = dict(data.get("status_counts") or {})
         data["engine_counts"] = dict(data.get("engine_counts") or {})
@@ -2241,6 +2247,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     out: Dict[str, Any] = {
         "found": False,
+        "snapshot_at": datetime.now(timezone.utc).isoformat(),
         "ocr_capable_total": 0,
         "eligible_total": 0,
         "pending_candidates": 0,
@@ -2260,6 +2267,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
     state_rows: Dict[str, Dict[str, Any]] = {}
     candidate_paths: set[str] = set()
+    uncovered_paths: set[str] = set()
     small_pdf_mb_raw = cfg.get("small_pdf_mb")
     min_pdf_size = max(0, int(float(2.0 if small_pdf_mb_raw in (None, "") else small_pdf_mb_raw) * 1_048_576))
     if state_file.exists():
@@ -2267,8 +2275,9 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
             with sqlite3.connect(str(state_file), timeout=30.0) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
-                    """
-                    SELECT full_path, extension, size_bytes, mtime, stage, status, indexed_stage
+                    f"""
+                    SELECT full_path, extension, size_bytes, mtime, stage, status, indexed_stage,
+                           CASE WHEN {IndexStateDB._COVERED_SQL} THEN 0 ELSE 1 END AS uncovered
                     FROM state_entries
                     WHERE lower(extension) IN (?,?,?,?,?,?,?,?,?)
                     """,
@@ -2278,6 +2287,8 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 path = str(row["full_path"] or "").strip()
                 if not path:
                     continue
+                if row["uncovered"]:
+                    uncovered_paths.add(path)
                 ext = str(row["extension"] or "").lower()
                 stage = str(row["stage"] or "")
                 status = str(row["status"] or "")
@@ -2392,6 +2403,10 @@ def _read_ocr_inventory(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "ocr_capable_total": len(state_rows),
             "eligible_total": len(relevant_paths),
             "pending_candidates": len(pending_paths),
+            "uncovered_recognized": len(uncovered_paths & recognized_paths),
+            "uncovered_pending": len(uncovered_paths & pending_paths),
+            "uncovered_empty": len(uncovered_paths & empty_paths),
+            "uncovered_error": len(uncovered_paths & error_paths),
             "recognized_files": len(recognized_paths),
             "latest_recognized_at": latest_recognized_at.isoformat() if latest_recognized_at else None,
             "partial_files": len(partial_paths),
