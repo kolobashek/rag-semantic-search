@@ -402,7 +402,7 @@ def render_index_screen(
     ui.timer(0.05, load, once=True)
 
 
-def _render_schedules(snapshot, chip):
+def _render_schedules(snapshot, chip, update_note):
     db = snapshot["db"]
     with ui.row().classes("w-full items-center gap-2"):
         ui.label("Автоматические запуски").classes("text-xl font-semibold mr-auto")
@@ -416,7 +416,9 @@ def _render_schedules(snapshot, chip):
                 'wrap-cells no-data-label="Расписаний нет. Добавьте первое расписание или измените фильтры."')
     records = {}
 
-    def redraw(rows):
+    def redraw(rows, *, initial=False):
+        if not initial:
+            update_note(rows)
         records.clear()
         records.update({r["id"]: r for r in rows})
         count = sum(bool(int(row.get("enabled") or 0)) for row in rows)
@@ -526,7 +528,7 @@ def _render_schedules(snapshot, chip):
     with table.selection_bar():
         ui.button("Изменить расписание", icon="edit", on_click=edit).props("no-caps")
         ui.button("Удалить", icon="delete", on_click=remove, color="negative").props("outline no-caps")
-    redraw(snapshot["schedules"])
+    redraw(snapshot["schedules"], initial=True)
     return redraw
 
 
@@ -640,9 +642,32 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
     def only(tab):
         return lambda active: active == tab.props["name"]
 
-    if snapshot.get("nightly"):
-        ui.label(snapshot["nightly"]).props("role=status").classes("text-sm").bind_visibility_from(
-            tabs, "value", backward=lambda v: v in (overview.props["name"], schedule.props["name"]))
+    night_note = ui.label(snapshot.get("nightly") or "").props("role=status").classes("text-sm")
+
+    def show_note():
+        night_note.set_visibility(bool(night_note.text) and tabs.value in (overview.props["name"], schedule.props["name"]))
+
+    tabs.on_value_change(show_note)
+    show_note()
+    revision = 0
+
+    def update_note(rows):
+        nonlocal revision
+        revision += 1
+        request = revision
+
+        async def refresh_note():
+            try:
+                note = await run.io_bound(_nightly_summary, settings_db, rows)
+            except Exception:
+                _log.warning("Nightly schedule summary unavailable", exc_info=True)
+                note = "Состояние ночного прохода недоступно."
+            if request == revision and current():
+                night_note.set_text(note)
+                show_note()
+
+        ui.timer(0, refresh_note, once=True)
+
     external_note = ui.label(external_summary).props("role=status").classes("text-sm")
     external_note.set_visibility(bool(external_summary))
 
@@ -1250,7 +1275,9 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                             schedules = await run.io_bound(settings_db.list_index_schedules)
                             if current():
                                 refresh_history(fresh, daily)
-                                if not automatic:
+                                if automatic:
+                                    update_note(schedules)
+                                else:
                                     refresh_schedules(schedules)
                         if current():
                             ui.timer(0.05, lambda: load_ocr_details(force=True), once=True)
@@ -1346,7 +1373,7 @@ def _render_dashboard(state: PageState, snapshot: Dict[str, Any], render_fn: Cal
                 blind_button.enable()
 
     with ui.column().classes("rag-card w-full p-4 gap-3").bind_visibility_from(tabs, "value", backward=only(schedule)):
-        refresh_schedules = _render_schedules(snapshot, schedule_chip)
+        refresh_schedules = _render_schedules(snapshot, schedule_chip, update_note)
     with ui.column().classes("rag-card w-full p-4 gap-3").bind_visibility_from(tabs, "value", backward=only(parameters)):
         saved_parameters = _render_parameters(state, snapshot)
     with ui.column().classes("w-full min-w-0").bind_visibility_from(tabs, "value", backward=only(history)):

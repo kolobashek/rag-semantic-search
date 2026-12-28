@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional
@@ -2235,7 +2236,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any], *, force: bool = False) -> Dict[str
     qdrant_dir = Path(str(cfg.get("qdrant_db_path") or "")).expanduser()
     state_file = qdrant_dir / "index_state.db"
     telemetry_file = _telemetry_db_path(cfg)
-    cache_key = f"{state_file}|{telemetry_file}"
+    cache_key = f"{state_file}|{telemetry_file}|{cfg.get('small_pdf_mb')}"
     now = time.monotonic()
     cached = _OCR_INVENTORY_CACHE.get(cache_key)
     if not force and cached and now - float(cached.get("ts") or 0) < OCR_INVENTORY_CACHE_TTL_SECONDS:
@@ -2272,7 +2273,7 @@ def _read_ocr_inventory(cfg: Dict[str, Any], *, force: bool = False) -> Dict[str
     min_pdf_size = max(0, int(float(2.0 if small_pdf_mb_raw in (None, "") else small_pdf_mb_raw) * 1_048_576))
     if state_file.exists():
         try:
-            with sqlite3.connect(str(state_file), timeout=30.0) as conn:
+            with closing(sqlite3.connect(state_file.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 rows = conn.execute(
                     f"""
@@ -2310,27 +2311,35 @@ def _read_ocr_inventory(cfg: Dict[str, Any], *, force: bool = False) -> Dict[str
         except Exception as exc:
             out["state_error"] = str(exc)
 
+    else:
+        out["state_error"] = "Нет базы индекса"
+    if out.get("state_error"):
+        return out
+
     ocr_rows: List[Dict[str, Any]] = []
     try:
-        result_cols = _db_query_dicts(telemetry_file, "PRAGMA table_info(ocr_file_results)")
-        result_col_names = {str(row.get("name") or "") for row in result_cols}
-        has_line_count = "line_count" in result_col_names
-        line_expr = "line_count" if has_line_count else "0 AS line_count"
-        duration_expr = "duration_ms" if "duration_ms" in result_col_names else "0 AS duration_ms"
-        engine_expr = "engine" if "engine" in result_col_names else "'' AS engine"
-        fallback_expr = "fallback_used" if "fallback_used" in result_col_names else "0 AS fallback_used"
-        timestamp_expr = "ts_processed" if "ts_processed" in result_col_names else "NULL AS ts_processed"
-        ocr_rows = _db_query_dicts(
-            telemetry_file,
-            f"""
-            SELECT file_path, file_mtime, status, pages, char_count, {line_expr},
-                   {duration_expr}, {engine_expr}, {fallback_expr}, {timestamp_expr}
-            FROM ocr_file_results
-            """,
-        )
+        # A failed read must never look like an archive with no OCR results.
+        with closing(sqlite3.connect(telemetry_file.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            result_cols = conn.execute("PRAGMA table_info(ocr_file_results)")
+            result_col_names = {row["name"] for row in result_cols}
+            has_line_count = "line_count" in result_col_names
+            line_expr = "line_count" if has_line_count else "0 AS line_count"
+            duration_expr = "duration_ms" if "duration_ms" in result_col_names else "0 AS duration_ms"
+            engine_expr = "engine" if "engine" in result_col_names else "'' AS engine"
+            fallback_expr = "fallback_used" if "fallback_used" in result_col_names else "0 AS fallback_used"
+            timestamp_expr = "ts_processed" if "ts_processed" in result_col_names else "NULL AS ts_processed"
+            ocr_rows = [dict(row) for row in conn.execute(
+                f"""
+                SELECT file_path, file_mtime, status, pages, char_count, {line_expr},
+                       {duration_expr}, {engine_expr}, {fallback_expr}, {timestamp_expr}
+                FROM ocr_file_results
+                """
+            )]
         out["found"] = True
     except Exception as exc:
         out["telemetry_error"] = str(exc)
+        return out
 
     result_paths: set[str] = set()
     recognized_paths: set[str] = set()

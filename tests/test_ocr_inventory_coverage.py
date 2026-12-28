@@ -38,3 +38,17 @@ def test_ocr_inventory_intersects_current_results_with_uncovered_and_can_refresh
     assert updated["uncovered_pending"] == 1
     assert updated["uncovered_recognized"] == 2
     assert _read_ocr_inventory(cfg)["snapshot_at"] == updated["snapshot_at"]
+
+
+def test_unavailable_inventory_does_not_turn_into_a_backlog_or_create_a_db(tmp_path):
+    with sqlite3.connect(tmp_path / "index_state.db") as db:
+        db.execute("CREATE TABLE state_entries(full_path, extension, size_bytes, mtime, stage, status, indexed_stage)")
+        db.execute("INSERT INTO state_entries VALUES ('one','.pdf',5,1,'metadata','deferred_ocr','small')")
+    path = tmp_path / "missing.db"
+    cfg = dict(telemetry_db_path=str(path), qdrant_db_path=str(tmp_path))
+    result = _read_ocr_inventory(cfg)
+    assert result["telemetry_error"] and not result["found"]
+    assert not path.exists()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE ocr_file_results(path TEXT)")
+    assert _read_ocr_inventory(cfg)["telemetry_error"]
