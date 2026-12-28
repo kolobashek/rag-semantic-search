@@ -3045,6 +3045,23 @@ def _install_css(initial_theme: str = "light") -> None:
           text-transform: uppercase;
         }
         .q-table tbody tr:hover { background: var(--rag-hover); }
+        .rag-job-zone { display: none; }
+        @media (max-width: 640px) {
+          .rag-job-table .q-table thead { display: none; }
+          .rag-job-table .q-table, .rag-job-table .q-table tbody { display: block; }
+          .rag-job-table .q-table tbody tr {
+            display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px;
+            padding: 10px; height: auto; border-bottom: 1px solid var(--rag-border);
+          }
+          .rag-job-table .q-table tbody tr td {
+            height: auto; padding: 0; border: 0; min-width: 0; overflow-wrap: anywhere;
+          }
+          .rag-job-table .q-table tbody tr td:first-child { grid-column: 1 / -1; }
+          .rag-job-table .q-table tbody tr td:nth-child(2) { grid-row: 3; grid-column: 1 / -1; }
+          .rag-job-table .q-table tbody tr td:nth-child(2) .w-24 { width: 100%; }
+          .rag-job-table .q-table tbody tr td:nth-child(2):has(span:only-child) { display: none; }
+          .rag-job-zone { display: inline; }
+        }
         .rag-fleet .q-btn__content { text-align: left; overflow-wrap: anywhere; }
         .rag-fleet .q-table td { overflow-wrap: anywhere; }
         .rag-fleet .fleet-key, .rag-fleet-tabs .q-tabs__arrow { display: none; }

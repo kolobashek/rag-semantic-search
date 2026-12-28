@@ -238,7 +238,7 @@ def _jobs_table() -> ListTable:
     columns = [dict(name=key, field=key, label=label, align="left") for key, label in (
         ("label", "Вид задачи"), ("progress", "Прогресс, %"), ("status", "Статус"), ("time", "Время, UTC"),
     )]
-    table = ListTable(columns=columns, rows=[], row_key="id", pagination=25).props(
+    table = ListTable(columns=columns, rows=[], row_key="id", pagination=25).classes("rag-job-table").props(
         'flat wrap-cells no-data-label="Задач нет"')
     table.add_slot("body-cell-label", """
         <q-td :props="props">
@@ -270,7 +270,7 @@ def _jobs_table() -> ListTable:
     """)
     table.add_slot("body-cell-time", """
         <q-td :props="props">
-          <div class="whitespace-nowrap">{{ props.value }}</div>
+          <div class="whitespace-nowrap">{{ props.value }}<span class="rag-job-zone"> UTC</span></div>
           <div class="rag-meta text-xs">{{ props.row.relative }}
             <span v-if="props.row.duration"> · {{ props.row.duration }}</span>
           </div>
