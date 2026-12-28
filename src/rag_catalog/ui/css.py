@@ -52,6 +52,10 @@ def _navigation_skeleton() -> str:
 def _install_css(initial_theme: str = "light") -> None:
     global _INTERACTION_SCRIPT_CACHE
 
+    # Keep empty and filled labels on the same baseline across all forms.
+    for field in (ui.input, ui.number, ui.textarea, ui.select):
+        field.default_props("stack-label")
+
     theme = "dark" if str(initial_theme or "").strip().lower() == "dark" else "light"
     ui.add_head_html(f"""<script>
         (() => {{
@@ -213,12 +217,30 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .q-field__native,
         .q-field__input,
-        .q-field__label,
         .q-item,
         .q-table,
         .q-table th,
         .q-table td {
           color: var(--rag-text);
+        }
+        .q-field .q-field__label {
+          color: var(--rag-muted);
+          font-weight: 400;
+          letter-spacing: .01em;
+        }
+        .q-field--labeled .q-field__native,
+        .q-field--labeled .q-field__input {
+          font-weight: 600;
+        }
+        .q-field--labeled ::placeholder {
+          color: var(--rag-muted);
+          font-weight: 400;
+        }
+        .q-field--focused .q-field__label {
+          color: color-mix(in srgb, var(--rag-accent) 70%, var(--rag-text));
+        }
+        .q-field--error .q-field__label {
+          color: var(--rag-danger);
         }
         .q-field--outlined .q-field__control:before {
           border-color: var(--rag-border);

@@ -226,6 +226,14 @@ def test_inline_offline_employee_equipment_work_and_timesheet(office, pages):
         child.get_by_label("Название",exact=True).fill(name)
         if action == "Добавить технику":
             child.get_by_label("Госномер",exact=True).fill("А123ВС")
+            empty = child.locator(".q-field").filter(has_text="Бортовой номер").first
+            expect(empty).to_have_class(re.compile(r"\bq-field--float\b"))
+            name_field = child.locator(".q-field").filter(has_text="Название").first
+            label = name_field.locator(".q-field__label")
+            value = name_field.locator(".q-field__native")
+            expect(label).to_have_css("font-weight", "400")
+            expect(value).to_have_css("font-weight", "600")
+            assert label.evaluate("e => getComputedStyle(e).color") != value.evaluate("e => getComputedStyle(e).color")
             child.get_by_label("Бортовой номер",exact=True).fill("Б-019")
             for label,option in [("Категория техники","Погрузчики"),("Требуемое удостоверение","Удостоверение тракториста-машиниста"),
                                  ("Требуемая категория прав","C")]:
