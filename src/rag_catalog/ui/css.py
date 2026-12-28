@@ -64,25 +64,14 @@ def _install_css(initial_theme: str = "light") -> None:
             const theme = stored === 'dark' || stored === 'light' ? stored : {theme!r};
             document.documentElement.dataset.ragTheme = theme;
             document.documentElement.style.colorScheme = theme;
-            document.documentElement.style.background = theme === 'dark' ? '#0c0c0f' : '#fafaf7';
           }} catch (_) {{
-            document.documentElement.style.background = {('#0c0c0f' if theme == 'dark' else '#fafaf7')!r};
+            document.documentElement.dataset.ragTheme = {theme!r};
           }}
         }})();
         </script>
         <style>
-          html, body, #app, .q-layout, .q-page-container {{
-            background: #fafaf7;
-            color: #14141a;
-          }}
-          html[data-rag-theme="dark"],
-          html[data-rag-theme="dark"] body,
-          html[data-rag-theme="dark"] #app,
-          html[data-rag-theme="dark"] .q-layout,
-          html[data-rag-theme="dark"] .q-page-container {{
-            background: #0c0c0f;
-            color: #f4f4f7;
-          }}
+          html {{ background: #d9dadb; color: #202226; }}
+          html[data-rag-theme="dark"] {{ background: #171819; color: #fafafa; }}
         </style>""")
 
     ui.add_head_html('<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">')
@@ -98,70 +87,15 @@ def _install_css(initial_theme: str = "light") -> None:
           --rag-font-display: 'Manrope', system-ui, -apple-system, sans-serif;
           --rag-font-text: 'Inter', system-ui, sans-serif;
           --rag-font-mono: 'JetBrains Mono', ui-monospace, monospace;
-          --rag-bg: #fafaf7;
-          --rag-surface: #ffffff;
-          --rag-surface-strong: #ffffff;
-          --rag-sunken: #f4f3ee;
-          --rag-border: #e6e3da;
-          --rag-border-strong: #d8d3c4;
-          --rag-text: #14141a;
-          --rag-muted: #6c6c78;
-          --rag-muted-2: #9a9aa2;
-          --rag-hover: rgba(20, 20, 26, 0.06);
-          --rag-accent: #3d63ff;
-          --rag-accent-hover: #2949e6;
-          --rag-accent-2: #10b981;
-          --rag-danger: #dc2626;
-          --rag-warn: #f59e0b;
-          --rag-header-bg: rgba(250, 250, 247, 0.88);
-          --rag-drawer-bg: #ffffff;
-          --rag-search-bg: #ffffff;
-          --rag-suggest-bg: #ffffff;
-          --rag-chip-bg: #ffffff;
-          --rag-group-bg: #ffffff;
-          --rag-bookmark-bg: #ffffff;
-          --rag-bookmark-hover-bg: #f4f3ee;
-          --rag-bookmark-remove-bg: #ffffff;
           --rag-bookmark-remove-hover-bg: #fff1f1;
-          --rag-context-bg: #ffffff;
-          --rag-code-bg: #f4f3ee;
-          --rag-shadow: 0 8px 24px -18px rgba(20, 20, 26, 0.34);
         }
         body.body--dark {
-          --rag-bg: #0c0c0f;
-          --rag-surface: #15151a;
-          --rag-surface-strong: #1b1b22;
-          --rag-sunken: #08080a;
-          --rag-border: #23232b;
-          --rag-border-strong: #2e2e38;
-          --rag-text: #f4f4f7;
-          --rag-muted: #8a8a96;
-          --rag-muted-2: #5a5a64;
-          --rag-hover: rgba(255, 255, 255, 0.06);
-          --rag-accent: #6385ff;
-          --rag-accent-hover: #4f6dff;
-          --rag-header-bg: rgba(12, 12, 15, 0.9);
-          --rag-drawer-bg: #15151a;
-          --rag-search-bg: #15151a;
-          --rag-suggest-bg: #15151a;
-          --rag-chip-bg: #1b1b22;
-          --rag-group-bg: #15151a;
-          --rag-bookmark-bg: #15151a;
-          --rag-bookmark-hover-bg: #23232b;
-          --rag-bookmark-remove-bg: #15151a;
           --rag-bookmark-remove-hover-bg: rgba(127, 29, 29, 0.42);
-          --rag-context-bg: #15151a;
-          --rag-code-bg: #08080a;
-          --rag-shadow: 0 12px 32px -20px rgba(0, 0, 0, 0.8);
-          background-image: none;
         }
         body {
-          background: var(--rag-bg);
           color: var(--rag-text);
           font-family: var(--rag-font-text);
-          font-size: 87.5%;
           letter-spacing: 0;
-          background-image: none;
           overflow-x: hidden;
         }
         #popup.nicegui-error-popup[aria-hidden="false"] {
@@ -199,10 +133,9 @@ def _install_css(initial_theme: str = "light") -> None:
         .q-page {
           overflow-x: hidden;
         }
-        .q-page,
         .q-drawer,
         .q-drawer__content {
-          background: var(--rag-bg);
+          background: var(--rag-drawer-bg);
           color: var(--rag-text);
         }
         .q-field__control,
@@ -211,6 +144,7 @@ def _install_css(initial_theme: str = "light") -> None:
         .q-table__container,
         .q-table__top,
         .q-table__bottom,
+        .q-tab-panels,
         .q-card {
           background: var(--rag-surface);
           color: var(--rag-text);
@@ -2199,29 +2133,15 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .rag-login-brand {
           position: relative; overflow: hidden;
-          background: #08080c; color: #fff;
+          background: #171819; color: #fff;
+          --rag-dot: #ffffff24;
           padding: 40px 56px;
           display: flex; flex-direction: column;
         }
-        .rag-login-brand-liquid {
-          position: absolute; inset: 0; pointer-events: none; z-index: 0;
-          background:
-            radial-gradient(ellipse 60% 50% at 20% 30%, color-mix(in srgb, #3d63ff 25%, transparent), transparent),
-            radial-gradient(ellipse 50% 40% at 80% 70%, color-mix(in srgb, #22d3ee 18%, transparent), transparent);
-        }
-        .rag-login-brand-grid {
-          position: absolute; inset: 0; pointer-events: none; z-index: 0;
-          background-image:
-            linear-gradient(rgba(255,255,255,.04) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(255,255,255,.04) 1px, transparent 1px);
-          background-size: 40px 40px;
-          mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, black 30%, transparent 100%);
-        }
-        .rag-login-brand > * { position: relative; z-index: 1; }
         .rag-login-form-panel {
           display: flex; flex-direction: column;
           padding: 24px 32px;
-          background: var(--rag-bg);
+          background: var(--rag-surface);
         }
         .rag-login-stat-block {
           display: flex; flex-direction: column; gap: 4px;
@@ -2629,6 +2549,10 @@ def _install_css(initial_theme: str = "light") -> None:
         }
         .q-btn.rag-btn-sm { min-height: 30px; font-size: 12px; }
         .q-btn.rag-btn-lg { min-height: 44px; font-size: 15px; border-radius: 10px; }
+        .q-btn.text-primary, .q-tab.text-primary {
+          --q-primary: var(--rag-action);
+        }
+        .q-btn.bg-primary { --q-primary: #336fc3; }
         .q-btn.bg-primary,
         .q-btn[class*="bg-indigo"] {
           transition: transform .12s ease, box-shadow .2s ease, filter .16s ease;
@@ -2745,78 +2669,77 @@ def _install_css(initial_theme: str = "light") -> None:
            styles above without changing screen behavior.
            ================================================================ */
         :root {
-          --rag-bg: #f4f7fb;
-          --rag-surface: rgba(255, 255, 255, .86);
-          --rag-surface-strong: #ffffff;
-          --rag-sunken: #edf2f8;
-          --rag-border: rgba(71, 85, 105, .18);
-          --rag-border-strong: rgba(71, 85, 105, .30);
-          --rag-text: #14213d;
-          --rag-muted: #526079;
-          --rag-muted-2: #6f7d93;
+          --rag-bg: #d9dadb;
+          --rag-dot: rgba(0, 0, 0, .135);
+          --rag-action: #245eab;
+          --rag-surface: #fff;
+          --rag-sunken: #f1f2f3;
+          --rag-border: rgba(38, 40, 42, .14);
+          --rag-border-strong: rgba(38, 40, 42, .28);
+          --rag-text: #202226;
+          --rag-muted: #60646b;
+          --rag-muted-2: #696d74;
           --rag-hover: rgba(69, 85, 255, .08);
           --rag-accent: #4f5cff;
           --rag-accent-hover: #3948ef;
           --rag-accent-2: #05a9c7;
           --rag-danger: #c81e3a;
           --rag-warn: #b76400;
-          --rag-header-bg: rgba(244, 247, 251, .78);
-          --rag-drawer-bg: rgba(255, 255, 255, .94);
-          --rag-search-bg: rgba(255, 255, 255, .94);
-          --rag-shadow: 0 18px 50px -34px rgba(28, 39, 74, .46);
-          --rag-glow: 0 0 0 1px rgba(79, 92, 255, .08), 0 24px 80px -50px rgba(79, 92, 255, .8);
+          --rag-shadow: 0 2px 4px #0000000a, 0 12px 26px -3px #0000001c;
         }
+        html[data-rag-theme="dark"] body:not(.body--light),
         body.body--dark {
-          --rag-bg: #070a12;
-          --rag-surface: rgba(17, 24, 39, .78);
-          --rag-surface-strong: #131c2d;
-          --rag-sunken: #0b111e;
-          --rag-border: rgba(148, 163, 184, .17);
-          --rag-border-strong: rgba(148, 163, 184, .30);
-          --rag-text: #edf4ff;
-          --rag-muted: #a8b3c7;
-          --rag-muted-2: #8794aa;
+          --rag-bg: #171819;
+          --rag-dot: #ffffff24;
+          --rag-action: #8ac2ff;
+          --rag-surface: #252628;
+          --rag-sunken: #1d1e20;
+          --rag-border: #ffffff24;
+          --rag-border-strong: #ffffff38;
+          --rag-text: #fafafa;
+          --rag-muted: #b8b8ba;
+          --rag-muted-2: #a4a4a8;
           --rag-hover: rgba(111, 124, 255, .12);
           --rag-accent: #7480ff;
           --rag-accent-hover: #8993ff;
           --rag-accent-2: #20c8e5;
           --rag-danger: #ff6681;
           --rag-warn: #ffb454;
-          --rag-header-bg: rgba(7, 10, 18, .76);
-          --rag-drawer-bg: rgba(11, 17, 30, .96);
-          --rag-search-bg: rgba(17, 24, 39, .91);
-          --rag-shadow: 0 22px 64px -38px rgba(0, 0, 0, .96);
-          --rag-glow: 0 0 0 1px rgba(116, 128, 255, .10), 0 26px 90px -52px rgba(83, 102, 255, .9);
+          --rag-shadow: 0 12px 26px #0003;
         }
-        html,
-        body,
-        #app,
-        .q-layout,
-        .q-page-container,
-        .q-page {
-          background-color: var(--rag-bg) !important;
-          color: var(--rag-text);
+        :root, body {
+          --rag-suggest-bg: var(--rag-surface);
+          --rag-chip-bg: var(--rag-surface);
+          --rag-group-bg: var(--rag-surface);
+          --rag-bookmark-bg: var(--rag-surface);
+          --rag-bookmark-hover-bg: var(--rag-sunken);
+          --rag-bookmark-remove-bg: var(--rag-surface);
+          --rag-context-bg: var(--rag-surface);
+          --rag-code-bg: var(--rag-sunken);
+          --rag-surface-strong: var(--rag-surface);
+          --rag-header-bg: var(--rag-surface);
+          --rag-drawer-bg: var(--rag-surface);
+          --rag-search-bg: var(--rag-surface);
+          --rag-glow: 0 0 0 1px var(--rag-border);
         }
         body {
           min-width: 320px;
+          min-height: 100vh;
           font-size: 15px;
           line-height: 1.5;
-          background-image:
-            radial-gradient(circle at 12% -8%, color-mix(in srgb, var(--rag-accent) 13%, transparent), transparent 34rem),
-            radial-gradient(circle at 92% 4%, color-mix(in srgb, var(--rag-accent-2) 9%, transparent), transparent 30rem) !important;
-          background-attachment: fixed !important;
+          background-color: var(--rag-bg) !important;
         }
-        body::before {
-          content: '';
-          position: fixed;
-          inset: 0;
-          z-index: -1;
-          pointer-events: none;
-          opacity: .32;
-          background-image: linear-gradient(color-mix(in srgb, var(--rag-border) 30%, transparent) 1px, transparent 1px),
-                            linear-gradient(90deg, color-mix(in srgb, var(--rag-border) 24%, transparent) 1px, transparent 1px);
-          background-size: 48px 48px;
-          mask-image: linear-gradient(to bottom, black, transparent 62%);
+        /* Paint once, beneath the transparent layout, so the grid stays aligned. */
+        #app, .q-layout, .q-page-container, .q-page {
+          background: transparent !important;
+          color: var(--rag-text);
+        }
+        @media screen {
+          body, body.body--dark, .rag-login-brand {
+            background-image: radial-gradient(circle, var(--rag-dot) .78px, transparent 1.15px);
+            background-size: 12px 12px;
+            background-position: center top;
+          }
         }
         ::selection {
           color: #fff;
@@ -2938,12 +2861,12 @@ def _install_css(initial_theme: str = "light") -> None:
         .ds-card {
           border-color: var(--rag-border);
           border-radius: 14px;
-          background: linear-gradient(145deg, color-mix(in srgb, var(--rag-surface) 97%, white 3%), var(--rag-surface));
+          background: var(--rag-surface);
           box-shadow: var(--rag-shadow);
         }
-        body.body--dark .rag-card,
-        body.body--dark .ds-card {
-          background: linear-gradient(145deg, rgba(19, 28, 45, .88), rgba(12, 18, 31, .82));
+        .q-dialog .q-card, .q-table__container {
+          background: var(--rag-surface);
+          box-shadow: var(--rag-shadow);
         }
         .rag-card:hover { border-color: color-mix(in srgb, var(--rag-accent) 24%, var(--rag-border)); }
         .q-field--outlined .q-field__control,

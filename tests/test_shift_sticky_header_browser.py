@@ -27,6 +27,17 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
     table = page.locator(".rag-shift-journal table.q-table")
     expect(table.locator("tbody tr")).to_have_count(32)
     expect(table.locator("thead")).to_have_count(1)
+
+    def check_theme(canvas, surface):
+        expect(page.locator("body")).to_have_css("background-color", canvas)
+        expect(page.locator("body")).to_have_css("background-size", "12px 12px")
+        assert "radial-gradient" in page.locator("body").evaluate("el => getComputedStyle(el).backgroundImage")
+        expect(page.locator("#app")).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        expect(table.locator("thead")).to_have_css("background-color", surface)
+        expect(table.locator("thead")).to_have_css("background-image", "none")
+
+    check_theme("rgb(217, 218, 219)", "rgb(255, 255, 255)")
+    page.screenshot(path=str(tmp_path / "silver.png"))
     middle = page.locator(".rag-shift-journal .q-table__middle")
     assert middle.evaluate("el => el.scrollWidth > el.clientWidth && el.scrollHeight <= el.clientHeight + 1")
     table.locator("tbody tr").nth(15).evaluate("el => el.scrollIntoView({block: 'center'})")
@@ -59,7 +70,7 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
     page.get_by_role("button", name="Сменить цветовую тему", exact=True).click()
     expect(page.locator("body.body--dark")).to_be_visible()
     check_heading(1)
-    assert table.locator("thead").evaluate("el => getComputedStyle(el).backgroundColor.startsWith('rgb(')")
+    check_theme("rgb(23, 24, 25)", "rgb(37, 38, 40)")
     page.screenshot(path=str(tmp_path / "sticky-journal.png"))
     page.set_viewport_size({"width": 390, "height": 720})
     middle.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
@@ -82,3 +93,5 @@ def test_journal_header_tracks_window_and_real_table_columns(office, pages, tmp_
         const grid = document.querySelector('.rag-shift-journal table.q-table');
         return Math.abs(grid.tHead.getBoundingClientRect().top - grid.getBoundingClientRect().top) <= 1;
     }""", timeout=5000)
+    page.emulate_media(media="print")
+    expect(page.locator("body")).to_have_css("background-image", "none")

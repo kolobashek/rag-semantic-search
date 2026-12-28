@@ -3050,9 +3050,6 @@ def _build_page(
 
             # ── LEFT: brand panel ───────────────────────────────────────────
             with ui.element("div").classes("rag-login-brand"):
-                ui.element("div").classes("rag-login-brand-liquid")
-                ui.element("div").classes("rag-login-brand-grid")
-
                 # Top: logo + version badge
                 with ui.element("div").style("display:flex;align-items:center;justify-content:space-between;margin-bottom:auto"):
                     with ui.element("div").style("display:flex;align-items:center;gap:12px"):

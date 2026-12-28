@@ -152,7 +152,7 @@ def test_dark_theme_has_prepaint_before_frontend_boot() -> None:
     assert "localStorage.getItem('rag-theme')" in css_source
     assert "document.documentElement.dataset.ragTheme" in css_source
     assert 'html[data-rag-theme="dark"]' in css_source
-    assert "#0c0c0f" in css_source
+    assert "#171819" in css_source and "#d9dadb" in css_source
     assert "_install_css(state.theme)" in page_source
     assert "localStorage.setItem('rag-theme'" in page_source
 

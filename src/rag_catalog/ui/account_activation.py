@@ -18,11 +18,18 @@ _PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Активация аккаунта | RAG Cloud</title>
 <style nonce="__NONCE__">
-*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#18212e;font:16px system-ui,sans-serif}
-main{max-width:440px;margin:64px auto;padding:24px}h1{font-size:24px}label{display:block;margin:20px 0 8px}
+*{box-sizing:border-box}body{--dot:rgba(0,0,0,.135);margin:0;background:#d9dadb;color:#202226;font:16px system-ui,sans-serif}
+@media screen{body{background-image:radial-gradient(circle,var(--dot) .78px,transparent 1.15px);background-size:12px 12px}}
+main{max-width:440px;margin:64px auto;padding:24px;background:white;border-radius:13px;box-shadow:0 12px 26px -3px #0000001c}
+h1{font-size:24px}label{display:block;margin:20px 0 8px}
 input,button{width:100%;font:inherit;padding:12px;border:1px solid #8795a5;border-radius:6px}
 button{margin-top:24px;background:#1269b0;color:white;cursor:pointer}button:disabled{opacity:.6}
 #message{line-height:1.5;overflow-wrap:anywhere}a{color:#1269b0}header{font-weight:700;color:#1269b0}
+@media (prefers-color-scheme:dark){
+body{--dot:#ffffff24;background-color:#171819;color:#fafafa;color-scheme:dark}
+main{background:#252628;box-shadow:0 12px 26px #0003}
+a,header{color:#8ac2ff}
+}
 </style></head><body><main><header>RAG Cloud</header><h1>Установите пароль</h1>
 <form id="activation">
 <label for="password">Новый пароль (8–128 символов)</label>
