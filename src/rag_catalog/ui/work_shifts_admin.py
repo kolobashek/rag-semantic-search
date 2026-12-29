@@ -1003,9 +1003,41 @@ async def show_shift_administration(state, journal):
     return dialog
 
 
-async def show_month_sheet(journal, call, report):
+async def show_month_sheet(journal, call, report, *, refresh_payroll_journal=None):
     if journal is None:
         return
+
+    async def open_salary_sheet():
+        from .salary_timesheet import show_salary_timesheet
+
+        when = month.value
+        try:
+            if not when:
+                raise ValueError("Выберите месяц табеля")
+            organizations = await call(MonthlyPayroll(journal).organizations)
+            if not organizations:
+                raise PermissionError("Нет доступа к расчёту зарплаты")
+            if len(organizations) > 1:
+                with ui.dialog() as picker, ui.card().classes("w-full max-w-sm"):
+                    ui.label("Табель окладников").classes("text-lg")
+                    org = ui.select(organizations, label="Организация журнала").classes("w-full")
+                    with ui.row().classes("w-full justify-end"):
+                        ui.button("Отмена", on_click=picker.close).props("flat no-caps")
+                        ui.button("Открыть", on_click=lambda: picker.submit(org.value)).props("no-caps").bind_enabled_from(
+                            org, "value", backward=bool)
+                scope = await picker
+                picker.delete()
+                if not scope:
+                    return
+            else:
+                scope = next(iter(organizations))
+            await show_salary_timesheet(journal, call, report, scope, when)
+            if not table.is_deleted:
+                await refresh()
+                await refresh_payroll_journal(keep_selected=True)
+        except Exception as exc:
+            report(exc)
+
     with ui.dialog() as dialog, ui.card().classes("w-full max-w-5xl"):
         with ui.row().classes("rag-page-heading"):
             ui.label("Табель фактической работы").classes("rag-page-title")
@@ -1014,6 +1046,8 @@ async def show_month_sheet(journal, call, report):
         with ui.row().classes("rag-page-tools"):
             month = ui.input("Месяц",value=date.today().strftime("%Y-%m")).props("type=month")
             attendance = ui.checkbox("Только явки без техники")
+            if refresh_payroll_journal:
+                ui.button("Табель окладников", icon="calendar_month", on_click=open_salary_sheet).props("no-caps")
         cols = [(k,k) for k in ("Сотрудник","Вид времени","Дни и часы","Часы","Подтверждено, ч")]
         table = ListTable(columns=[dict(name=str(i),label=label,field=str(i),align="left") for i,(_,label) in enumerate(cols)],
                          rows=[],row_key="employee",pagination=20).props("flat wrap-cells").classes("w-full")

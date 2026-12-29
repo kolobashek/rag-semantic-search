@@ -188,6 +188,18 @@ def _setting(conn, org, employee, month):
                            ORDER BY since DESC,id DESC LIMIT 1""", (org, employee, month)).fetchone()
 
 
+def _employment_periods(conn, org, *, first="", last=""):
+    periods = {}
+    for row in conn.execute("""
+        SELECT p.employee,p.id,p.employer_id,p.hired_on,p.dismissed_on,p.revision,r.name AS employer,r.archived
+        FROM shift_employment_periods p JOIN shift_references r ON r.id=p.employer_id
+        WHERE r.kind='organization' AND r.organization_id=?
+            AND (?='' OR p.hired_on<=?) AND (p.dismissed_on='' OR p.dismissed_on>=?)
+        ORDER BY p.hired_on DESC,p.id DESC""", (org, last, last, first)):
+        periods.setdefault(row["employee"], []).append(dict(row))
+    return periods
+
+
 def _hour_parts(row, method):
     for line in shift_time.lines(row):
         if not line["pay"]:
@@ -327,12 +339,51 @@ class MonthlyPayroll:
             names = self._names(conn, org)
         return {key: names.get(key, {}).get("name") or value for key, value in people.items()}
 
-    def _directory(self, org):
-        people = {u["username"]: u.get("display_name") or u["username"] for u in self.journal.auth.list_users()
-                  if org in u["organization_roles"] and u["status"] == "active"}
-        with self.journal._connection() as conn:
-            people.update(conn.execute("SELECT id,name FROM shift_staff WHERE organization_id=? AND archived=0", (org,)))
+    def _directory(self, org, *, hire_dates=None, transaction=None):
+        people = {}
+        users = (self.journal.auth.list_users(hire_date_orgs=[org]) if hire_dates is not None
+                 else self.journal.auth.list_users())
+        for user in users:
+            if org in user["organization_roles"] and user["status"] == "active":
+                key = user["username"]
+                people[key] = user.get("display_name") or key
+                if hire_dates is not None and (hired := user.get("hire_dates", {}).get(org)):
+                    hire_dates[key] = hired
+        with (nullcontext(transaction) if transaction is not None else self.journal._connection()) as conn:
+            for row in conn.execute("""SELECT id,name,hire_date FROM shift_staff
+                                       WHERE organization_id=? AND archived=0""", (org,)):
+                people[row["id"]] = row["name"]
+                if hire_dates is not None and row["hire_date"]:
+                    hire_dates[row["id"]] = row["hire_date"]
         return people
+
+    def employment_options(self, token, org):
+        self._manager(token, org)
+        hire_dates = {}
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN")
+            people = self._directory(org, hire_dates=hire_dates, transaction=conn)
+            names = self._names(conn, org)
+            employers = dict(conn.execute("""SELECT id,name FROM shift_references
+                WHERE organization_id=? AND kind='organization' AND archived=0 ORDER BY name""", (org,)))
+            periods = _employment_periods(conn, org)
+        return dict(people={key: names.get(key, {}).get("name") or name for key, name in people.items()},
+                    employers=employers, periods=periods, hire_dates=hire_dates)
+
+    def _save_employment(self, conn, actor, org, employee, data):
+        if not isinstance(data, dict) or not isinstance(employee, str) or not employee:
+            raise ValueError("Укажите сотрудника и период работы")
+        return self.journal._write_employment(
+            conn, actor, organization_id=org, employee=employee, payroll=True,
+            employer_id=data.get("employer_id"), hired_on=data.get("hired_on"),
+            dismissed_on=data.get("dismissed_on") or "", period_id=data.get("period_id"),
+            revision=data.get("revision"))
+
+    def save_employment(self, token, org, employee, employment):
+        actor = self._manager(token, org)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._save_employment(conn, actor, org, employee, employment)
 
     def card_days(self, token, employee):
         user = self.journal.auth.get_user_by_session(token)
@@ -479,7 +530,7 @@ class MonthlyPayroll:
         method = "tariff" if str(amount) in ("0", "0.0", "0.00") else "salary"
         self.set_pay_method(token, org, month, employee, method, amount)
 
-    def set_pay_method(self, token, org, month, employee, method, amount=None, *, revision=...):
+    def set_pay_method(self, token, org, month, employee, method, amount=None, *, revision=..., employment=None):
         user = self._manager(token, org)
         period(month)
         if not isinstance(employee, str) or not employee:
@@ -493,6 +544,12 @@ class MonthlyPayroll:
             current = _setting(conn, org, employee, month)
             if revision is not ... and revision != (current["id"] if current else None):
                 raise ValueError("Способ оплаты уже изменён. Обновите расчёт.")
+            if employment is not None:
+                if method != "salary":
+                    raise ValueError("Укажите оклад для сохранения трудоустройства вместе с оплатой")
+                self._save_employment(conn, user, org, employee, employment)
+                if _method(current) == method and current["cents"] == cents:
+                    return
             conn.execute(
                 "INSERT INTO shift_salaries(org,employee,name,since,cents,actor,method) VALUES(?,?,?,?,?,?,?)",
                 (org, employee, name, month, cents, user["username"], method),
@@ -873,6 +930,8 @@ class MonthlyPayroll:
                         p["receipt_days"].add(r["pay_day"])
             types = self.types(conn, org)
             time_types = shift_time.kinds(conn, org)
+            employment = (_employment_periods(conn, org, first=str(first), last=month_end)
+                          if any(p["salary"] for p in people.values()) else {})
             time_rates = [dict(r) for r in conn.execute("""SELECT * FROM shift_time_rates WHERE id IN (
                 SELECT max(id) FROM shift_time_rates WHERE org=? AND since<=?
                 GROUP BY code,target,equipment,workplace,driver_group,since) ORDER BY since DESC,id DESC""",
@@ -937,6 +996,7 @@ class MonthlyPayroll:
         for employee, person_row in people.items():
             person_row.update(roster.fields(org, employee, month_end))
             person_row["driver_title"] = roster.titles.get(person_row["driver_group"], "")
+            person_row["employment_periods"] = employment.get(employee, []) if person_row["salary"] else []
         for row in (*hourly, *by_trip, *items, *cash, *advances):
             row.update(roster.fields(org, row["employee"], row.get("day", month_end)))
         for p in people.values():

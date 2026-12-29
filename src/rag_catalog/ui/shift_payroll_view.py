@@ -25,6 +25,7 @@ from rag_catalog.core.shift_payroll import (
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .list_table import ListTable
+from .salary_employment import SalaryEmploymentFields, edit_salary_employment
 from .shift_pay_import_view import payment_import
 from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, short_month, trip_label
 
@@ -39,6 +40,16 @@ def columns(labels):
 
 def driver_group_label(row):
     return row["driver_group_name"] or "Без группы"
+
+
+def employment_columns(person):
+    rows = person["employment_periods"]
+    if not rows:
+        return dict(employer="Не указан" if person["salary"] else "—", hired_on="—", dismissed_on="—")
+    employers = [r["employer"] for r in rows]
+    return dict(employer=employers[0] if len(set(employers)) == 1 else " · ".join(employers),
+                hired_on=" · ".join(short_date(r["hired_on"]) for r in rows),
+                dismissed_on=" · ".join(short_date(r["dismissed_on"]) if r["dismissed_on"] else "—" for r in rows))
 
 
 def tariff_group_label(row):
@@ -75,6 +86,7 @@ async def open_payroll(journal, call, report):
         key = totals.selected[0]["employee"] if totals.selected else None
         person = data.get("people", {}).get(key)
         slip.set_enabled(bool(person))
+        hiring.set_visibility(bool(person and person["salary"]))
         record.set_enabled(bool(person and person["balance"]))
         record.set_text("Записать возврат" if person and person["debt"] else
                         "Записать доплату" if person and person["paid"] and person["due"] else "Записать выдачу")
@@ -341,6 +353,7 @@ async def open_payroll(journal, call, report):
                                          for k, v in p["other_time"].items() if k != "repair"),
                     method=PAY_METHODS[p["method"]],
                     rate=rub(p["rate"]),
+                    **employment_columns(p),
                     trips=p["trips"],
                     pending_trips=p["pending_trips"],
                     base=rub(p["base"]),
@@ -798,9 +811,36 @@ async def open_payroll(journal, call, report):
             save_buttons(modal, submit, "Сохранить ФИО")
         modal.open()
 
+    async def timesheet():
+        from .salary_timesheet import show_salary_timesheet
+
+        scope, when = org.value, month.value
+        try:
+            await show_salary_timesheet(journal, call, report, scope, when)
+            if not desk.is_deleted and (org.value, month.value) == (scope, when):
+                await refresh()
+        except Exception as exc:
+            report(exc)
+
+    async def edit_employment():
+        if not totals.selected:
+            return
+        scope, when = org.value, month.value
+        employee = totals.selected[0]["employee"]
+        try:
+            saved = await edit_salary_employment(journal, call, report, scope, employee, when)
+            if saved and not desk.is_deleted and (org.value, month.value) == (scope, when):
+                await refresh()
+        except Exception as exc:
+            report(exc)
+
     async def entry_editor(payment=False):
         scope, when = org.value, month.value
-        people = await call(service.employees, scope)
+        if payment:
+            options = await call(service.employment_options, scope)
+            people = options["people"]
+        else:
+            people = await call(service.employees, scope)
         if (org.value, month.value) != (scope, when) or not data:
             return
         people.update({k: p["name"] for k, p in data["people"].items() if k not in people})
@@ -808,12 +848,17 @@ async def open_payroll(journal, call, report):
         settings = data["people"]
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label(f"{'Оплата с месяца' if payment else 'Операция за месяц'} · {short_month(when)}").classes("text-lg")
-            employee = ui.select(people, label="Сотрудник", with_input=True).classes("w-full")
+            selected = totals.selected[0]["employee"] if payment and totals.selected else None
+            employee = ui.select(people, label="Сотрудник", with_input=True, value=selected).classes("w-full")
             if payment:
                 method = ui.radio(PAY_METHODS, value="tariff").props("inline").classes("w-full")
                 amount = ui.input().props("inputmode=decimal").classes("w-full")
                 labels = {"salary": "Оклад, ₽", "hour": "Ставка за час, ₽", "trip": "Ставка за рейс, ₽"}
                 note = ui.label().classes("text-sm")
+                with ui.column().classes("w-full gap-1") as employment:
+                    ui.label("Трудоустройство").classes("font-medium")
+                    ui.label("Если данных пока нет, оставьте поля пустыми.").classes("rag-meta")
+                    fields = SalaryEmploymentFields(options, when)
 
                 def show_rate():
                     setting = settings.get(employee.value, {})
@@ -821,6 +866,7 @@ async def open_payroll(journal, call, report):
                     amount.set_label(labels.get(method.value, "Ставка, ₽"))
                     amount.set_value(rub(current) if current else "")
                     amount.set_visibility(method.value in labels)
+                    employment.set_visibility(method.value == "salary" and bool(employee.value))
                     note.set_text({
                         "tariff": "Действуют тарифы работ по дате, технике и объекту.",
                         "salary": "Расчёт по утверждённой норме месяца.",
@@ -829,6 +875,7 @@ async def open_payroll(journal, call, report):
                     }[method.value])
 
                 def show_method():
+                    fields.select_employee(employee.value)
                     method.set_value(settings.get(employee.value, {}).get("method", "tariff"))
                     show_rate()
 
@@ -876,7 +923,8 @@ async def open_payroll(journal, call, report):
                     raise ValueError("Выберите сотрудника")
                 if payment:
                     await call(service.set_pay_method, scope, when, employee.value, method.value, amount.value,
-                               revision=settings.get(employee.value, {}).get("pay_revision"))
+                               revision=settings.get(employee.value, {}).get("pay_revision"),
+                               employment=fields.changes() if method.value == "salary" else None)
                 else:
                     await call(
                         service.add_item,
@@ -1024,6 +1072,7 @@ async def open_payroll(journal, call, report):
                                            value=-1, on_change=filter_day).props("outlined dense").classes("min-w-36")
                     sort_order = ui.select(PRINT_ORDERS, label="Порядок печати", value="name").props(
                         "outlined dense").classes("w-64 max-w-full")
+                    action("Табель", "calendar_month", timesheet)
                     action("Комплект на утверждение", "print", lambda: document(mode="bundle"), primary=True)
                     action("Ведомость", "table_view", lambda: document())
                     action("Все квитки", "receipt", lambda: document(mode="slips"))
@@ -1047,6 +1096,9 @@ async def open_payroll(journal, call, report):
                                 ("payday", "Дата выплаты"),
                                 ("method", "Оплата"),
                                 ("rate", "Ставка, ₽"),
+                                ("employer", "Работодатель"),
+                                ("hired_on", "Дата приёма"),
+                                ("dismissed_on", "Дата увольнения"),
                                 ("approved", "Работа утверждена, ч"),
                                 ("trips", "Рейсы"),
                                 ("pending", "Работа без подтверждения, ч"),
@@ -1074,6 +1126,7 @@ async def open_payroll(journal, call, report):
                 totals.on_filter_change(summarize_people)
                 with totals.selection_bar():
                     record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
+                    hiring = ui.button("Трудоустройство", icon="work", on_click=edit_employment).props("flat no-caps")
                     slip = ui.button("Квиток", icon="receipt_long",
                                      on_click=lambda: document(totals.selected[0]["employee"]) if totals.selected else None
                                      ).props("flat no-caps")

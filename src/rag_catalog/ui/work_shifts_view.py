@@ -1674,7 +1674,8 @@ def render_work_shifts(state: PageState) -> None:
                                         "click", documents.close).props("flat no-caps")
                             registers_button.disable()
                             sheet_button = ui.button("Табель", icon="calendar_month",
-                                on_click=lambda: show_month_sheet(journal, call, error)).on(
+                                on_click=lambda: show_month_sheet(journal, call, error,
+                                    refresh_payroll_journal=refresh if can_use_payroll(state.current_user) else None)).on(
                                     "click", documents.close).props("flat no-caps")
                             sheet_button.disable()
                         ui.separator()

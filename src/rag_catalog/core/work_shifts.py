@@ -454,6 +454,8 @@ class WorkShiftJournal:
             shift_workplaces.migrate(conn)
             shift_time.migrate(conn)
             shift_payroll.migrate(conn)
+            conn.execute("""CREATE TABLE IF NOT EXISTS shift_salary_attendance (
+                shift_id INTEGER PRIMARY KEY REFERENCES shifts(id))""")
             migrate_waybill_documents(conn)
             migrate_waybill_registers(conn)
             for kind in (REFERENCE_LABELS if seed_references else ()):
@@ -638,8 +640,11 @@ class WorkShiftJournal:
                                           period_id=period_id, revision=revision)
 
     def _write_employment(self, conn, user, *, organization_id, employee, employer_id, hired_on,
-                          dismissed_on="", period_id=None, revision=None, new_employee=False):
-        if not _manager(user, organization_id):
+                          dismissed_on="", period_id=None, revision=None, new_employee=False, payroll=False):
+        if payroll:
+            if new_employee or not can_use_payroll(user, organization_id):
+                raise PermissionError("Нет доступа к трудоустройству в этой организации")
+        elif not _manager(user, organization_id):
             raise PermissionError("Периоды работы ведёт диспетчер организации")
         if not hired_on:
             raise ValueError("Укажите дату приёма в организацию")
@@ -647,7 +652,9 @@ class WorkShiftJournal:
         end = _day(dismissed_on) if dismissed_on else ""
         if end and end < start:
             raise ValueError("Дата увольнения не может быть раньше даты приёма")
-        if not new_employee:
+        if payroll:
+            shift_payroll.MonthlyPayroll(self)._name(conn, organization_id, employee, past=period_id is not None)
+        elif not new_employee:
             self._employee_name(conn, user, organization_id, employee, previous=employee if period_id else "")
         old = None
         if period_id is not None:
@@ -984,6 +991,15 @@ class WorkShiftJournal:
         conn.execute(f"UPDATE shifts SET {setters}, revision=revision+1 WHERE id=?", (*changed.values(), old["id"]))
         return self._event(conn, old["id"], user, "edit")
 
+    @staticmethod
+    def _insert_shift(conn, values):
+        values["created_at"] = values["updated_at"]
+        fields = ",".join(values)
+        placeholders = ",".join("?" for _ in values)
+        return conn.execute(
+            f"INSERT INTO shifts({fields}) VALUES({placeholders})", tuple(values.values()),
+        ).lastrowid
+
     def save(self, token: str, data: dict, *, shift_id: int | None = None, revision: int | None = None,
              source_event_id: str = "", require_equipment_category=False, copy_from: tuple[int, int] | None = None) -> dict:
         user = self._user(token)
@@ -1111,12 +1127,7 @@ class WorkShiftJournal:
                     self._save_references(conn, values, old)
                 if shift_id is not None:
                     return self._edit(conn, user, old, values)
-                values["created_at"] = values["updated_at"]
-                fields = ",".join(values)
-                placeholders = ",".join("?" for _ in values)
-                shift_id = conn.execute(
-                    f"INSERT INTO shifts({fields}) VALUES({placeholders})", tuple(values.values()),
-                ).lastrowid
+                shift_id = self._insert_shift(conn, values)
                 if source_event_id:
                     conn.execute("INSERT INTO shift_create_requests(source_event_id, actor, shift_id) VALUES(?,?,?)",
                                  (source_event_id, user["username"], shift_id))

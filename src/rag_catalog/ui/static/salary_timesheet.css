@@ -1,0 +1,223 @@
+.rag-salary-sheet {
+  --st-name-width: clamp(196px, 20vw, 276px);
+  --st-total-width: 82px;
+  --st-saved: color-mix(in srgb, #00a467 58%, var(--rag-text));
+  --st-weekend: color-mix(in srgb, var(--rag-muted) 9%, var(--rag-surface));
+  --st-focus: color-mix(in srgb, var(--rag-action) 12%, var(--rag-surface));
+  display: flex;
+  flex-flow: column nowrap;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+  gap: 8px;
+  color: var(--rag-text);
+  font-variant-numeric: tabular-nums;
+}
+.rag-salary-sheet > .st-empty {
+  display: grid;
+  place-content: center;
+  gap: 6px;
+  min-height: 160px;
+  text-align: center;
+  color: var(--rag-muted);
+}
+.rag-salary-sheet > .st-empty strong { color: var(--rag-text); font-size: 16px; }
+.rag-salary-sheet .st-tools, .rag-salary-sheet .st-footer, .rag-salary-sheet .st-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rag-salary-sheet .st-tools > input, .rag-salary-sheet .st-tools select {
+  min-width: 0;
+  width: clamp(166px, 18vw, 250px);
+  height: 36px;
+  border: 1px solid var(--rag-border-strong);
+  border-radius: 7px;
+  padding: 0 9px;
+  color: var(--rag-text);
+  background: var(--rag-surface);
+  font: inherit;
+}
+.rag-salary-sheet .st-tools > input::placeholder { color: var(--rag-muted); }
+.rag-salary-sheet .st-presets { display: flex; gap: 4px; }
+.rag-salary-sheet .st-presets button, .rag-salary-sheet .st-person button {
+  min-width: 36px;
+  height: 32px;
+  padding-inline: 7px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--rag-surface);
+  border: 1px solid var(--rag-border-strong);
+  color: var(--rag-action);
+  cursor: pointer;
+}
+.rag-salary-sheet .st-person button {
+  float: right;
+  min-width: 28px;
+  border: 0;
+  background: transparent;
+}
+.rag-salary-sheet .st-person button:hover, .rag-salary-sheet .st-presets button:enabled:hover {
+  background: var(--st-focus);
+}
+.rag-salary-sheet .st-presets button:disabled { color: var(--rag-muted); opacity: .7; cursor: default; }
+.rag-salary-sheet .st-count { margin-left: auto; }
+.rag-salary-sheet .st-feedback, .rag-salary-sheet .st-count {
+  color: var(--rag-muted);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.rag-salary-sheet .st-alert, .rag-salary-sheet .st-person .st-missing { color: var(--rag-warn); }
+.rag-salary-sheet .st-scroll {
+  flex: 1 1 auto;
+  min-height: 145px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 50px var(--st-total-width) 39px var(--st-name-width);
+  border: 1px solid var(--rag-border-strong);
+  border-radius: 9px;
+  background: var(--rag-surface);
+}
+.rag-salary-sheet table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-size: 14px;
+  line-height: 1.35;
+}
+.rag-salary-sheet th, .rag-salary-sheet td {
+  position: relative;
+  min-width: 56px;
+  padding: 0;
+  background: var(--rag-surface);
+  border-bottom: 1px solid var(--rag-border);
+  border-right: 1px solid var(--rag-border);
+  text-align: center;
+}
+.rag-salary-sheet th { font-weight: 600; }
+.rag-salary-sheet th small {
+  display: block;
+  color: var(--rag-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.rag-salary-sheet .st-person, .rag-salary-sheet .st-total {
+  position: sticky;
+  z-index: 1;
+}
+.rag-salary-sheet .st-person {
+  left: 0;
+  text-align: left;
+  min-width: var(--st-name-width);
+  width: var(--st-name-width);
+  max-width: var(--st-name-width);
+  padding: 7px 6px 7px 12px;
+  overflow-wrap: anywhere;
+  border-right-color: var(--rag-border-strong);
+}
+.rag-salary-sheet .st-total {
+  right: 0;
+  width: var(--st-total-width);
+  min-width: var(--st-total-width);
+  border-left: 1px solid var(--rag-border-strong);
+  border-right: 0;
+  font-weight: 600;
+}
+.rag-salary-sheet thead th, .rag-salary-sheet tfoot :is(th,td) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 50px;
+  background: var(--rag-sunken);
+}
+.rag-salary-sheet tfoot :is(th,td) {
+  top: auto;
+  bottom: 0;
+  height: 38px;
+  font-weight: 600;
+  border-top: 1px solid var(--rag-border-strong);
+  border-bottom: 0;
+}
+.rag-salary-sheet :is(thead,tfoot) :is(.st-person,.st-total) { z-index: 3; }
+.rag-salary-sheet .st-weekend { background: var(--st-weekend); }
+.rag-salary-sheet thead .st-weekend { color: var(--rag-warn); }
+.rag-salary-sheet thead .st-today {
+  background: var(--st-focus);
+  color: var(--rag-action);
+  box-shadow: inset 0 -3px var(--rag-action);
+}
+.rag-salary-sheet tbody tr:is(:hover,:focus-within) :is(.st-person,.st-total) {
+  background: var(--st-focus);
+}
+.rag-salary-sheet .st-hours {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 3px;
+  border: none;
+  background: transparent;
+  text-align: center;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.rag-salary-sheet .st-hours:read-only { cursor: help; }
+.rag-salary-sheet .st-active .st-hours, .rag-salary-sheet .st-hours:focus {
+  outline: 2px solid var(--rag-action);
+  outline-offset: -2px;
+  background: var(--st-focus);
+}
+.rag-salary-sheet .st-locked.st-empty {
+  background-image: repeating-linear-gradient(135deg, transparent 0 6px, var(--rag-border) 6px 7px);
+}
+.rag-salary-sheet .st-approved::after, .rag-salary-sheet .st-draft::after,
+.rag-salary-sheet .st-submitted::after, .rag-salary-sheet .st-mixed::after {
+  position: absolute;
+  pointer-events: none;
+  top: 1px;
+  right: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  content: '✓';
+  color: var(--st-saved);
+}
+.rag-salary-sheet .st-draft::after { content: '●'; color: var(--rag-warn); }
+.rag-salary-sheet :is(.st-mixed,.st-submitted)::after { content: '◐'; color: var(--rag-muted); }
+.rag-salary-sheet td.st-edited {
+  box-shadow: inset 0 -3px var(--rag-action);
+  background: var(--st-focus);
+  font-weight: 600;
+}
+.rag-salary-sheet td.st-invalid .st-hours {
+  color: var(--rag-danger);
+  outline: 2px solid var(--rag-danger);
+  outline-offset: -2px;
+}
+.rag-salary-sheet .st-footer { justify-content: flex-end; }
+.rag-salary-sheet .st-legend { margin-right: auto; gap: 6px 16px; font-size: 13px; }
+.rag-salary-sheet .st-ok { color: var(--st-saved); }
+.rag-salary-sheet .st-pending { color: var(--rag-warn); }
+.rag-salary-sheet .st-changes { color: var(--rag-action); }
+
+@media (max-width: 760px) {
+  .rag-salary-sheet { --st-name-width: clamp(114px, 32vw, 178px); --st-total-width: 57px; gap: 6px; }
+  .rag-salary-sheet .st-tools { gap: 5px; }
+  .rag-salary-sheet .st-tools :is(input, select) { flex: 1 1 36%; width: 36%; font-size: 13px; }
+  .rag-salary-sheet .st-presets { flex-basis: 100%; }
+  .rag-salary-sheet .st-presets button { flex: 1; }
+  .rag-salary-sheet .st-count, .rag-salary-sheet .st-footer .q-icon { display: none; }
+  .rag-salary-sheet table { font-size: 13px; }
+  .rag-salary-sheet th, .rag-salary-sheet td { min-width: 48px; }
+  .rag-salary-sheet .st-person { padding: 5px; font-size: 12px; }
+  .rag-salary-sheet .st-person button { padding: 0; height: 26px; }
+  .rag-salary-sheet th small { font-size: 11px; }
+  .rag-salary-sheet .st-legend, .rag-salary-sheet .st-feedback { font-size: 12px; }
+  .rag-salary-sheet .st-footer, .rag-salary-sheet .st-legend { gap: 4px 8px; }
+  .rag-salary-sheet .st-legend { width: 100%; }
+  .rag-salary-sheet .st-footer .q-btn { flex: 1 1 40%; font-size: 12px; padding: 4px 6px; min-height: 42px; }
+}
