@@ -45,6 +45,9 @@ _MOBILE_ITEM = """
          :aria-label="'Смена №' + props.row.id">
   <q-checkbox v-model="props.selected" :aria-label="'Выбрать смену №' + props.row.id" />
   <div class="shift-info">
+    <div v-if="props.row.driver_group_count" class="rag-driver-head">
+      {{ props.row.driver_group_name || 'Без группы' }} · {{ props.row.driver_group_count }}
+    </div>
     <div class="shift-person">
       <span>{{ props.row.employee_name || 'Исполнитель не указан' }}</span>
       <q-btn flat round dense class="shift-more" icon="more_horiz" color="primary" data-rag-local
@@ -62,6 +65,9 @@ _MOBILE_ITEM = """
                  @click="props.selected = !props.selected" />
         </q-menu>
       </q-btn>
+    </div>
+    <div v-if="props.row.driver_group_name && !props.row.driver_group_count" class="shift-detail">
+      {{ props.row.driver_group_name }}
     </div>
     <div class="shift-line">
       <span class="shift-place">

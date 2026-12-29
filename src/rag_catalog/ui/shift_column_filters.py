@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from nicegui import ui
 from nicegui.element import Element
 
+from rag_catalog.core.driver_groups import NO_GROUP
 from rag_catalog.core.work_shifts import REVIEW_LABELS, STATUS_LABELS, _minutes
 
 _EMPTY = {"workplace": "Без объекта", "organization": "Без организации",
@@ -17,8 +18,9 @@ _WEIGHT = {"tonnes", "unloaded_tonnes"}
 _NUMERIC = _TIME | _WEIGHT | {"trips"}
 _FIELDS = {"employee_name": "employee", "status_label": "status", "waybill_number": "waybill_query",
            "conflict": "has_conflict"}
-_DEFAULTS = dict.fromkeys(_EMPTY) | dict(employee="", status="", review="", waybill_query="", has_waybill=None,
+_DEFAULTS = dict.fromkeys(_EMPTY) | dict(employee="", driver_group="", status="", review="", waybill_query="", has_waybill=None,
                                        work_hours="", norm_minutes=660, shift_number=None, has_conflict=None)
+_SEARCHABLE = {*_EMPTY, "employee_name", "driver_group"}
 
 
 def _valid_bounds(key, pair):
@@ -39,6 +41,8 @@ def restored_filters(saved, users, admin):
             values[key] = value
     if admin and isinstance(saved.get("employee"), str) and saved["employee"] in users:
         values["employee"] = saved["employee"]
+    if admin and isinstance(saved.get("driver_group"), str) and len(saved["driver_group"]) <= 200:
+        values["driver_group"] = saved["driver_group"]
     if admin and isinstance(saved.get("review"), str) and saved["review"] in REVIEW_LABELS:
         values["review"] = saved["review"]
     if type(saved.get("has_waybill")) is bool and (saved["has_waybill"] or not values["waybill_query"]):
@@ -64,6 +68,10 @@ def journal_choices(result, values, users, admin):
                "conflict": {True: "Есть пересечения", False: "Без пересечений"}}
     if admin:
         choices["employee_name"] = dict(sorted(users.items(), key=lambda p: p[1].casefold().replace("ё", "е")))
+        groups = {NO_GROUP: "Без группы", **result["driver_group_options"]}
+        if values["driver_group"]:
+            groups.setdefault(values["driver_group"], "Недоступная группа")
+        choices["driver_group"] = groups
     for key, empty in _EMPTY.items():
         options = dict(result["equipment_options"]) if key == "equipment" else {v: v for v in result[key + "s"]}
         if values[key] is not None:
@@ -186,7 +194,7 @@ def _choice_list(key, label, options, current, select, *, counts=None, owner=Non
         next_page.set_visibility(len(matches) > limit)
 
     search = None
-    if numbers is not None or key in _EMPTY or key == "employee_name":
+    if numbers is not None or key in _SEARCHABLE:
         search = ui.input(label, placeholder="Поиск", on_change=redraw).props(
             "outlined dense stack-label autofocus clearable").classes("w-full")
     if numbers is None and key in ("status_label", "review"):
@@ -296,15 +304,15 @@ def journal_filter_dialog(values, choices, labels, change, reset, *, admin, coun
             ui.label("Фильтры журнала").classes("text-lg font-semibold mr-auto")
             ui.button(icon="close", on_click=dialog.close).props('flat round dense aria-label="Закрыть фильтры"')
         with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 w-full overflow-auto p-1"):
-            for key in ("workplace", "employee_name", "equipment", "organization", "partner", "status_label",
+            for key in ("workplace", "employee_name", "equipment", "driver_group", "organization", "partner", "status_label",
                         "shift_number", "conflict"):
-                if key == "employee_name" and not admin:
+                if key in ("employee_name", "driver_group") and not admin:
                     continue
                 field = _FIELDS.get(key, key)
                 options = choices[key]
                 initial = values[field] if values[field] in options else None
                 controls[field] = ui.select(options, label=labels[key], value=initial, clearable=True,
-                                            with_input=key in _EMPTY or key == "employee_name").props(
+                                            with_input=key in _SEARCHABLE).props(
                     "dense outlined").classes("min-w-0 w-full")
                 if key != "conflict":
                     with controls[field].add_slot("option"):

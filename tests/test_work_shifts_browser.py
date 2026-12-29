@@ -673,8 +673,9 @@ def test_directory_shortcut_double_click_and_equipment_batch(office, pages):
     card = page.get_by_role("dialog").last
     expect(card.get_by_label("Госномер", exact=True)).to_have_value("К91")
     card.get_by_role("button", name="Отмена", exact=True).click()
-    for idx in (0, 1):
-        rows.nth(idx).get_by_role("checkbox").click()
+    # Double-click already selected the first row. Cancelling leaves it selected.
+    expect(rows.first.get_by_role("checkbox")).to_be_checked()
+    rows.nth(1).get_by_role("checkbox").click()
     desk.get_by_role("button", name="Изменить выбранные (2)").click()
     apply = card.get_by_role("button", name="Применить к выбранным")
     expect(apply).to_be_disabled()
@@ -918,7 +919,8 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     expect(rows).to_have_count(3)
     page.set_viewport_size({"width": 1562, "height": 900})
     headers = page.locator(".rag-shift-journal .rag-shift-heading")
-    expect(headers).to_have_count(17)
+    expect(headers).to_have_count(18)
+    expect(headers.filter(has_text="Группа водителей")).to_have_count(1)
     page.evaluate("document.fonts.ready")
 
     def header_geometry():

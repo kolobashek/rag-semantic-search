@@ -119,6 +119,90 @@ def _period_dates(period):
     return start + " – " + date.fromisoformat(period["dismissed_on"]).strftime("%d.%m.%Y")
 
 
+def _staff_rows(people, organizations, show_archive):
+    """Keep distinct group assignments separately filterable across journals."""
+    for person in people:
+        if not show_archive and person.get("offline") and person["status"] == "blocked":
+            continue
+        memberships = person.get("driver_groups", {})
+        groups = {}
+        for org in person["organization_ids"]:
+            if org not in organizations:
+                continue
+            group = memberships.get(org, {}).get("name") or "Без группы"
+            groups.setdefault(group, []).append(org)
+        for group, scopes in groups.items():
+            dates = []
+            for key in scopes:
+                if value := person["hire_dates"].get(key):
+                    day = date.fromisoformat(value).strftime("%d.%m.%Y")
+                    dates.append(f"{organizations[key]}: {day}" if len(scopes) > 1 else day)
+            periods = [p for p in person["employment_periods"] if p["organization_id"] in scopes]
+            yield dict(person, staff_key=repr((person["username"], *scopes)), group_scopes=scopes, driver_group_name=group,
+                       org_name=", ".join(organizations[k] for k in scopes),
+                       login="" if person.get("offline") else person["username"],
+                       hire_date_label="; ".join(dates) or "—",
+                       employment_label="; ".join(f'{p["employer"]}: {_period_dates(p)}' for p in periods) or "—",
+                       state=("Без входа" if person["status"] == "active" else "Архив") if person.get("offline")
+                       else ("Активен" if person["status"] == "active" else "Отключён"))
+
+
+async def _driver_group_fields(journal, call, org, row, report):
+    previous = row.get("driver_groups", {}).get(org.value, {})
+    old_id = previous.get("id", "")
+    with ui.row().classes("w-full items-start gap-3"):
+        group = ui.select({}, label="Группа водителя", with_input=True).classes("flex-1 min-w-48")
+        since = ui.input("Действует с", value=date.today().isoformat()).props("type=date stack-label").classes("w-40")
+    hint = ui.label().classes("rag-meta")
+
+    def update():
+        changed = (group.value or "") != old_id
+        since.set_visibility(changed)
+        if changed:
+            hint.set_text("С этой даты изменится подбор тарифа ремонта.")
+        elif old_id and previous.get("since"):
+            hint.set_text("В группе с " + date.fromisoformat(previous["since"]).strftime("%d.%m.%Y"))
+        else:
+            hint.set_text("Группа определяет тариф ремонта. Допуски задаются отдельно.")
+
+    async def load():
+        nonlocal previous, old_id
+        scope = org.value
+        previous = row.get("driver_groups", {}).get(scope, {})
+        old_id = previous.get("id", "")
+        group.disable()
+        group.set_options({}, value=None)
+        since.set_value(date.today().isoformat())
+        if not scope:
+            return
+        try:
+            choices = await call(journal.driver_groups, scope)
+            if org.value != scope or group.is_deleted:
+                return
+            options = {"": "Без группы", **{r["id"]: r["name"] for r in choices if not r["archived"]}}
+            if old_id and old_id not in options:
+                options[old_id] = previous["name"] + " (архив)"
+            group.set_options(options, value=old_id)
+            group.enable()
+            update()
+        except Exception as exc:
+            report(exc)
+
+    def read():
+        selected = group.value or ""
+        if not group.enabled or selected == old_id:
+            return {}
+        if not since.value:
+            raise ValueError("Укажите дату изменения группы водителя")
+        return dict(driver_group=selected, driver_group_since=since.value, driver_group_previous=old_id)
+
+    group.on_value_change(update)
+    org.on_value_change(load)
+    update()
+    await load()
+    return read
+
+
 def _possible_namesake(first, second):
     """Compare full names and initials without conflating different full names."""
     def parts(value):
@@ -505,6 +589,7 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
                             ui.label(f"{label} · {_period_dates(period)}").classes("w-full break-words text-sm")
 
                 show_periods(row["employment_periods"])
+            read_group = await _driver_group_fields(journal, call, org, row, report)
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
             if card_days:
@@ -554,7 +639,7 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
                     value = await call(journal.save_employee, offline=not with_login.value, categories=categories.value,
                                        pay_day=pay_day.value if changed else None, previous_day=previous_day,
                                        licences=read_docs(), username=value, display_name=name.value or "",
-                                       employer_id=employer.value,
+                                       employer_id=employer.value, **read_group(),
                                        hire_date=hire_date.value or "", password=password.value or "", create=not row,
                                        archived=archived.value, organization_id=org.value)
                     password.set_value("")
@@ -678,16 +763,30 @@ async def show_shift_administration(state, journal):
         else:
             _edit_equipment_group(journal, call, rows, refresh_references, report)
 
-    async def employee_scope(row):
-        if len(row["organization_ids"]) == 1:
-            return row["organization_ids"][0]
+    async def choose_scope(scopes, title):
+        if len(scopes) == 1:
+            return scopes[0]
         with ui.dialog() as choose, ui.card():
-            ui.label(row["display_name"])
-            for key in row["organization_ids"]:
+            ui.label(title)
+            for key in scopes:
                 ui.button(organizations[key], on_click=lambda key=key: choose.submit(key)).props("flat")
         scope = await choose
         choose.delete()
         return scope
+
+    async def employee_scope(row):
+        return await choose_scope(row["group_scopes"], row["display_name"])
+
+    async def edit_groups():
+        from .driver_groups import manage_driver_groups
+
+        scope = await choose_scope(list(organizations), "Группы водителей · Выберите журнал")
+        if scope:
+            try:
+                await manage_driver_groups(journal, call, scope)
+                await refresh_employees()
+            except Exception as exc:
+                report(exc)
 
     async def directory_comments(employee=False):
         table = staff if employee else refs
@@ -725,7 +824,7 @@ async def show_shift_administration(state, journal):
         if not staff.selected:
             return
         person = staff.selected[0]
-        scopes = {k:organizations[k] for k in person["organization_ids"] if k in organizations}
+        scopes = {k:organizations[k] for k in person["group_scopes"] if k in organizations}
         with ui.dialog() as child, ui.card().classes("w-full max-w-md"):
             ui.label("Допуски: " + person["display_name"]).classes("text-lg")
             org = ui.select(scopes,value=next(iter(scopes)),label="Организация журнала")
@@ -783,24 +882,8 @@ async def show_shift_administration(state, journal):
             report(exc)
 
     async def refresh_employees():
-        def display_dates(person):
-            dates = []
-            for key, value in person["hire_dates"].items():
-                day = date.fromisoformat(value).strftime("%d.%m.%Y")
-                dates.append(f"{organizations[key]}: {day}" if len(person["organization_ids"]) > 1 else day)
-            return "; ".join(dates) or "—"
-
         try:
-            staff.rows = [dict(r, login="" if r.get("offline") else r["username"],
-                               hire_date_label=display_dates(r),
-                               employment_label="; ".join(f'{p["employer"]}: {_period_dates(p)}'
-                                                          for p in r["employment_periods"]) or "—",
-                               state=("Без входа" if r["status"] == "active" else "Архив") if r.get("offline")
-                               else ("Активен" if r["status"] == "active" else "Отключён"))
-                          for r in await call(journal.employees)
-                          if show_archive.value or not (r.get("offline") and r["status"] == "blocked")]
-            staff.selected = []
-            staff.update()
+            staff.rows = list(_staff_rows(await call(journal.employees), organizations, show_archive.value))
         except Exception as exc:
             report(exc)
 
@@ -887,12 +970,15 @@ async def show_shift_administration(state, journal):
                     ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props(
                         "clearable debounce=150").classes("grow min-w-44")
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
+                    ui.button("Группы водителей", icon="groups", on_click=edit_groups).props("outline no-caps")
                     ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
                     show_archive = ui.checkbox("Показать архив", on_change=refresh_employees)
-                staff = ListTable(columns=columns((("login", "Логин"), ("display_name", "ФИО"),
+                staff = ListTable(columns=columns((("display_name", "ФИО"), ("driver_group_name", "Группа водителя"),
+                                                   *scope_fields, ("login", "Логин"),
                                                    ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
                                                    ("state", "Статус"))),
-                                 rows=[], row_key="username", selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
+                                 rows=[], row_key="staff_key", group_by="driver_group_name",
+                                 selection="single", pagination=15).classes("w-full").props("flat wrap-cells")
                 with staff.selection_bar():
                     ui.button(icon="forum", on_click=lambda: directory_comments(True)).props(
                         'flat aria-label="Комментарии к сотруднику"').tooltip("Комментарии к сотруднику")
@@ -914,6 +1000,7 @@ async def show_shift_administration(state, journal):
     dialog.open()
     await refresh_references()
     await refresh_employees()
+    return dialog
 
 
 async def show_month_sheet(journal, call, report):

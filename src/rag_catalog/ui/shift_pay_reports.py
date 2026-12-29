@@ -7,7 +7,8 @@ from html import escape
 from rag_catalog.core.shift_operations import UNITS
 from rag_catalog.core.shift_payroll import CASH_KINDS, GROUPS, PAY_METHODS
 
-PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО"}
+PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО",
+                "driver_group": "По группе водителя, затем ФИО"}
 
 
 def trip_label(row):
@@ -69,7 +70,8 @@ def _statement(group):
     if any(p["returned"] for p in group):
         fields["returned"] = "Возврат"
     fields.update(due="К выдаче", debt="Долг")
-    rows = [[p["name"], _paydate(p), *(rub(p[key]) for key in fields), ""] for p in group]
+    rows = [[" · ".join(filter(None, (p["name"], p.get("driver_title")))), _paydate(p),
+             *(rub(p[key]) for key in fields), ""] for p in group]
     ready = [p for p in group if p["due"] is not None]
     rows.append(["Итого по рассчитанным", len(ready), *(rub(sum(p[k] for p in ready)) for k in fields), ""])
     result = _table(["Сотрудник", "Выплата", *fields.values(), "Подпись"], rows)
@@ -92,6 +94,8 @@ def _slip(sheet, employee):
     if not p:
         raise ValueError("Обновите расчёт и выберите сотрудника")
     parts = [f'<h3>{escape(p["name"])} · выплата: {_paydate(p)}</h3>']
+    if p.get("driver_title"):
+        parts.append(f'<p>Должность: {escape(p["driver_title"])}</p>')
     time = [f'Работа: {p["minutes"]/60:g} ч', f'Рейсы: {p["trips"]}']
     time.extend(f'{v["label"]}: {v["minutes"]/60:g} ч' for v in p["other_time"].values() if v["minutes"])
     if p["salary"] and sheet["norm_id"]:
@@ -145,7 +149,8 @@ def _slip(sheet, employee):
 def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", order="name", preview=False):
     def sort_key(key):
         p = sheet["people"][key]
-        group = {"day": p["pay_day"] or 99, "method": PAY_METHODS[p["method"]], "name": ""}[order]
+        group = {"day": p["pay_day"] or 99, "method": PAY_METHODS[p["method"]], "name": "",
+                 "driver_group": (p.get("driver_group_name") or "Без группы").casefold()}[order]
         return group, p["name"].casefold().replace("ё", "е"), key
 
     keys = [employee] if employee is not None else sorted(

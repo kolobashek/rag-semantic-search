@@ -3,7 +3,7 @@
 import json
 from uuid import uuid4
 
-from . import shift_equipment
+from . import driver_groups, shift_equipment
 from .shift_operations import HOURLY, TRIP_WORK, number
 
 DEFAULTS = {
@@ -35,6 +35,8 @@ def migrate(conn):
         equipment TEXT NOT NULL, workplace TEXT NOT NULL, since TEXT NOT NULL, unit TEXT NOT NULL,
         kopecks INTEGER NOT NULL CHECK(kopecks>0), actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP)""")
     conn.execute("CREATE INDEX IF NOT EXISTS shift_time_scope ON shift_time_rates(org,target,since)")
+    if "driver_group" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_time_rates)")}:
+        conn.execute("ALTER TABLE shift_time_rates ADD COLUMN driver_group TEXT NOT NULL DEFAULT ''")
 
 
 def kinds(conn, org):
@@ -119,34 +121,42 @@ CUSTOMER_MINUTES = """(CASE WHEN time_lines='[]' THEN work_minutes ELSE (
 ) END)"""
 
 
-def save_rate(conn, org, actor, *, code, target, unit, price, since, equipment="", workplace="", previous=None):
+def save_rate(conn, org, actor, *, code, target, unit, price, since, equipment="", workplace="", previous=None,
+              driver_group=""):
     kind = kinds(conn, org).get(code)
     if (not kind or kind["archived"] or target not in ("pay", "bill") or not kind[target]
             or (target == "bill" and not billable(kind))):
         raise ValueError("Назначение тарифа не включено для этого вида времени")
     if unit not in UNITS:
         raise ValueError("Выберите час или минуту")
+    if driver_group != "":
+        if code != "repair" or target != "pay":
+            raise ValueError("Группа водителей применяется только к оплате ремонта сотруднику")
+        driver_groups.check_group(conn, org, driver_group)
     names = shift_equipment.rate_scope(conn, org, equipment, workplace)
     cents = int(100 * number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
     current = conn.execute("""SELECT id,equipment FROM shift_time_rates WHERE org=? AND code=? AND target=?
                              AND equipment IN (SELECT value FROM json_each(?)) AND workplace=? AND since=?
-                             ORDER BY id DESC LIMIT 1""", (org, code, target, names, workplace, since)).fetchone()
+                             AND driver_group=? ORDER BY id DESC LIMIT 1""",
+                           (org, code, target, names, workplace, since, driver_group)).fetchone()
     if (current[0] if current else None) != previous:
         raise ValueError("Тариф на эту дату уже задан или изменён. Откройте его из списка")
     key = (org, code, target, current[1] if current else equipment, workplace, since)
-    return conn.execute("""INSERT INTO shift_time_rates(org,code,target,equipment,workplace,since,unit,kopecks,actor)
-                        VALUES(?,?,?,?,?,?,?,?,?)""", (*key, unit, cents, actor)).lastrowid
+    return conn.execute("""INSERT INTO shift_time_rates(org,code,target,equipment,workplace,since,unit,kopecks,actor,driver_group)
+                        VALUES(?,?,?,?,?,?,?,?,?,?)""", (*key, unit, cents, actor, driver_group)).lastrowid
 
 
 def priority(rate):
     return (int(bool(rate["equipment"])) + int(bool(rate["workplace"])), bool(rate["equipment"]), rate["since"])
 
 
-def rates(conn, org, target, day, equipment, workplace):
+def rates(conn, org, target, day, equipment, workplace, driver_group=""):
     rows = conn.execute("""SELECT * FROM shift_time_rates WHERE org=? AND target=? AND since<=?
                         AND (equipment='' OR equipment IN (SELECT value FROM json_each(?))) AND (workplace='' OR workplace=?)
-                        ORDER BY (equipment<>'')+(workplace<>'') DESC,(equipment<>'') DESC,since DESC,id DESC""",
-                        (org, target, day, shift_equipment.names_json(conn, org, equipment), workplace))
+                        AND (driver_group='' OR driver_group=?)
+                        ORDER BY (driver_group<>'') DESC,(equipment<>'')+(workplace<>'') DESC,
+                        (equipment<>'') DESC,since DESC,id DESC""",
+                        (org, target, day, shift_equipment.names_json(conn, org, equipment), workplace, driver_group))
     result = {}
     for r in rows:
         result.setdefault(r["code"], dict(r))

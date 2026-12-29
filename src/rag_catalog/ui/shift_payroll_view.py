@@ -7,7 +7,7 @@ from uuid import uuid4
 from nicegui import ui
 
 from rag_catalog.core import shift_time
-from rag_catalog.core.shift_operations import TRIP_WORK, UNITS
+from rag_catalog.core.shift_operations import HOURLY, TRIP_WORK, UNITS
 from rag_catalog.core.shift_payroll import (
     ADVANCE_TYPES,
     CASH_KINDS,
@@ -28,10 +28,25 @@ from .list_table import ListTable
 from .shift_pay_import_view import payment_import
 from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, short_month, trip_label
 
+DRIVER_GROUP = ("driver_group_name", "Группа водителей")
+ALL_GROUPS = "Все группы"
+
 
 def columns(labels):
     return [dict(name=key, field=key, label=label, align="right" if label.endswith("₽") else "left")
             for key, label in labels]
+
+
+def driver_group_label(row):
+    return row["driver_group_name"] or "Без группы"
+
+
+def tariff_group_label(row):
+    if "code" in row:
+        return (row["driver_group_name"] or ALL_GROUPS) if row["code"] == "repair" else "—"
+    if row["unit"] == "hour" and row["work"].strip().casefold() == HOURLY["repair"].casefold():
+        return ALL_GROUPS
+    return "—"
 
 
 def rate_source(row):
@@ -41,6 +56,9 @@ def rate_source(row):
         return "Нет тарифа"
     if row["personal"]:
         return "Личная с " + short_month(row["since"])
+    if row.get("component") == "repair":
+        scope = row.get("rate_driver_group_name") or ALL_GROUPS
+        return f"{scope} · с {short_date(row['since'])}"
     return "С " + short_date(row["since"])
 
 
@@ -214,6 +232,7 @@ async def open_payroll(journal, call, report):
         edit_price.disable()
         missing.set_text("")
         print_scope.set_visibility(False)
+        group_dates.set_visibility(False)
         tariffs.rows = []
         tariffs.selected = []
         update_rate.disable()
@@ -233,8 +252,13 @@ async def open_payroll(journal, call, report):
                 return
             data = result
             names_button.set_visibility(data["can_name"])
+            group_dates.set_visibility(any(
+                row["driver_group"] != data["people"][row["employee"]]["driver_group"]
+                for rows in (data["hourly"], data["by_trip"]) for row in rows
+            ))
             payments.rows = [
                 dict(id=r["id"], name=r["name"], day=r["paid_on"], kind=CASH_KINDS[r["kind"]],
+                     driver_group_name=driver_group_label(r),
                      amount=rub(r["cents"]), cents=r["cents"], refund=r["kind"] == "refund",
                      actor=r["actor"], basis=r["basis"],
                      before=rub(r["before_cents"]), voided=bool(r["void_stamp"]),
@@ -246,6 +270,7 @@ async def open_payroll(journal, call, report):
             summarize_cash()
             issued.rows = [
                 dict(id=r["id"], name=r["name"], label=r["label"], issued=r["issued_on"],
+                     driver_group_name=driver_group_label(r),
                      amount=rub(r["cents"]), cents=r["cents"], since=r["since"],
                      salary_month=short_month(r["since"]), payday=payday(r["since"], r["pay_day"]),
                      basis=r["basis"], actor=r["actor"], state="Отменён" if r["stopped"] else "Записан",
@@ -255,12 +280,14 @@ async def open_payroll(journal, call, report):
             summarize_advances()
             rate_rows = [
                 dict(id=-r["id"], work=r["work"], target="Сотрудник",
+                     driver_group_name=tariff_group_label(r),
                      unit=trip_label(r) if r["formula"] != "trip" else UNITS[r["unit"]], price=rub(r["kopecks"]),
                      since=r["since"], equipment=r["equipment"], workplace=r["workplace"])
                 for r in data["rates"]
             ]
             rate_rows.extend([
                 dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
+                     driver_group_name=tariff_group_label(r),
                      target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
                      unit=shift_time.UNITS[r["unit"]], price=rub(r["kopecks"]), since=r["since"],
                      equipment=r["equipment"], workplace=r["workplace"])
@@ -273,6 +300,7 @@ async def open_payroll(journal, call, report):
             tariffs.update()
             details = [
                 dict(id=f"{r['shift_id']}:{r['component']}", day=r["day"], bill=r["bill"],
+                     driver_group_name=driver_group_label(r),
                      name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
                      kind=r["label"], quantity=f"{r['minutes']} мин" if r["per_minute"] else f"{r['minutes'] / 60:g} ч",
                      status=STATUS_LABELS[r["status"]],
@@ -282,6 +310,7 @@ async def open_payroll(journal, call, report):
             ]
             for r in data["by_trip"]:
                 details.append(dict(id=f"{r['shift_id']}:trip", day=r["day"], bill=r["bill"],
+                                    driver_group_name=driver_group_label(r),
                                     name=r["name"], equipment=r["equipment"], workplace=r["workplace"],
                                     kind=trip_label(r), quantity="1 смена" if r.get("formula") == "shift" else
                                     str(r["trips"]) if r["trips"] else "Не указаны",
@@ -303,6 +332,7 @@ async def open_payroll(journal, call, report):
                     employee=k,
                     day=p["pay_day"] or 0,
                     name=p["name"],
+                    driver_group_name=driver_group_label(p),
                     payday=p["pay_date"] if p["pay_date"] else "Проверить даты" if p["day_conflict"] else "Уточнить",
                     approved=f"{p['minutes'] / 60:g}",
                     pending=f"{p['pending'] / 60:g}",
@@ -332,6 +362,7 @@ async def open_payroll(journal, call, report):
                 dict(
                     id=r["id"],
                     name=r["name"],
+                    driver_group_name=driver_group_label(r),
                     label=r["label"],
                     kind=GROUPS[r["kind"]],
                     amount=rub(r["calculated"]),
@@ -537,6 +568,9 @@ async def open_payroll(journal, call, report):
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label(f"{row['label']} · {short_date(row['day'])} · смена {row['shift_number']}").classes("text-lg")
             ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
+            if row["component"] == "repair":
+                ui.label(f"Группа на дату смены · {driver_group_label(row)}")
+                ui.label(f"Источник ставки · {rate_source(row)}").classes("rag-meta")
             ui.label(row["equipment"])
             mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
             value = ui.number("Ставка за час, ₽", value=row["price"]/100 if row["price"] else None,
@@ -587,6 +621,17 @@ async def open_payroll(journal, call, report):
     other_rate_hint = ("Тариф «Другой вид» нельзя редактировать. "
                        "Для изменения ставки добавьте новый тариф с другой датой начала.")
 
+    async def driver_groups():
+        from .driver_groups import manage_driver_groups
+
+        scope = org.value
+        try:
+            await manage_driver_groups(journal, call, scope)
+            if scope == org.value and not desk.is_deleted:
+                await refresh()
+        except Exception as exc:
+            report(exc)
+
     async def rate_editor(previous=None):
         scope, when = org.value, month.value
         initial = previous or {}
@@ -595,8 +640,13 @@ async def open_payroll(journal, call, report):
         if previous and not editing_trip and (previous["code"] not in kinds or not kinds[previous["code"]][previous["target"]]):
             ui.notify("Сначала включите назначение в видах времени", type="warning")
             return
-        refs = await call(service.rate_options, scope)
-        if (scope, when) != (org.value, month.value):
+        try:
+            refs = await call(service.rate_options, scope)
+            groups = await call(journal.driver_groups, scope) if not previous or initial.get("code") == "repair" else []
+        except Exception as exc:
+            report(exc)
+            return
+        if desk.is_deleted or (scope, when) != (org.value, month.value):
             return
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label("Изменить тариф" if previous else "Новый тариф").classes("text-lg")
@@ -611,6 +661,18 @@ async def open_payroll(journal, call, report):
                             if code in options:
                                 ui.button(options[code], on_click=lambda key=code: kind.set_value(key)).props("flat dense no-caps")
                 target = ui.select({}, label="Для кого").classes("w-full")
+                current_group = initial.get("driver_group", "")
+                group_options = {g["id"]: g["name"] + (" (архив)" if g["archived"] else "")
+                                 for g in groups if not g["archived"] or g["id"] == current_group}
+                if current_group and current_group not in group_options:
+                    group_options[current_group] = initial["driver_group_name"]
+                with ui.column().classes("w-full gap-1") as repair_options:
+                    driver_group = ui.select({"": ALL_GROUPS, **group_options}, label="Группа водителей",
+                                             value=current_group, with_input=True).classes("w-full")
+                    ui.label("Для другой группы добавьте новый тариф." if previous else
+                             "Ремонт оплачивается по группе на дату смены. Если для неё нет тарифа, "
+                             "применяется ставка для всех групп.").classes("rag-meta")
+                repair_options.bind_visibility_from(kind, "value", value="repair")
                 basis = ui.toggle({"hour": "За час", "minute": "За минуту"},
                                   value="hour" if editing_trip else initial.get("unit", "hour")).props("no-caps")
 
@@ -661,13 +723,15 @@ async def open_payroll(journal, call, report):
             eq = picker("equipment", "Только для техники")
             wp = picker("workplace", "Только для объекта")
             if previous:
-                for field in (mode, kind, target, eq, wp):
+                for field in (mode, kind, target, driver_group, eq, wp):
                     field.disable()
                 ui.label("Та же дата исправит ставку. Новая дата начнёт следующий период.").classes("text-sm")
 
             async def submit():
                 fields = dict(price=price.value, since=since.value, equipment=eq.value or "", workplace=wp.value or "")
                 if mode.value == "time":
+                    if kind.value == "repair" and target.value == "pay":
+                        fields["driver_group"] = driver_group.value or ""
                     await call(service.save_time_rate, scope, code=kind.value, target=target.value, unit=basis.value,
                                previous=initial.get("id") if since.value == initial.get("since") else None, **fields)
                 else:
@@ -868,6 +932,7 @@ async def open_payroll(journal, call, report):
                 actions.append(settings)
                 with settings, ui.menu().props("auto-close").classes("rag-journal-menu"):
                     action("Оклад и тарифы", "payments", lambda: entry_editor(True))
+                    action("Группы водителей", "groups", driver_groups)
                     names_button = action("ФИО для квитков", "badge", name_editor)
                     names_button.set_visibility(False)
         with ui.row().classes("rag-page-tools w-full items-center gap-2"):
@@ -898,11 +963,11 @@ async def open_payroll(journal, call, report):
             with ui.tab_panel(cash_tab):
                 cash_summary = ui.label().classes("font-medium")
                 payments = ListTable(columns=columns((
-                    ("id", "№"), ("day", "Дата"), ("name", "Сотрудник"), ("kind", "Операция"),
+                    ("id", "№"), ("day", "Дата"), ("name", "Сотрудник"), DRIVER_GROUP, ("kind", "Операция"),
                     ("amount", "Сумма, ₽"), ("status", "Состояние"), ("before", "Остаток до, ₽"),
                     ("basis", "Документ"), ("actor", "Внёс"), ("stamp", "Внесено, UTC"),
                     ("reason", "Причина отмены"), ("void_actor", "Отменил"), ("void_stamp", "Отменено, UTC"))),
-                    rows=[], row_key="id", selection="single", pagination=25,
+                    rows=[], row_key="id", selection="single", pagination=25, group_by=DRIVER_GROUP[0],
                     on_select=lambda: undo_cash.set_enabled(bool(payments.selected and not payments.selected[0]["voided"]))
                 ).props("flat wrap-cells").classes("w-full")
                 payments.on_filter_change(summarize_cash)
@@ -913,10 +978,10 @@ async def open_payroll(journal, call, report):
                     action("Добавить аванс", "account_balance_wallet", advance_editor, primary=True)
                     issued_summary = ui.label().classes("font-medium")
                 issued = ListTable(columns=columns((
-                    ("issued", "Дата выдачи"), ("name", "Сотрудник"), ("amount", "Сумма, ₽"),
+                    ("issued", "Дата выдачи"), ("name", "Сотрудник"), DRIVER_GROUP, ("amount", "Сумма, ₽"),
                     ("label", "Способ"), ("salary_month", "Зарплата за"), ("payday", "Дата выплаты"),
                     ("state", "Статус"), ("basis", "Основание"), ("actor", "Внёс"))),
-                    rows=[], row_key="id", selection="single", pagination=25,
+                    rows=[], row_key="id", selection="single", pagination=25, group_by=DRIVER_GROUP[0],
                     on_select=lambda: cancel_advance.set_enabled(bool(issued.selected and not issued.selected[0]["stopped"]))
                 ).props("flat wrap-cells").classes("w-full")
                 issued.on_filter_change(summarize_advances)
@@ -925,10 +990,11 @@ async def open_payroll(journal, call, report):
                                                on_click=lambda: stop(issued)).props("no-caps")
             with ui.tab_panel(hours_tab):
                 missing = ui.label().classes("text-warning")
-                hourly = ListTable(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"),
+                hourly = ListTable(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"), DRIVER_GROUP,
                     ("kind","Работа"),("quantity","Объём"),("price","Ставка, ₽"),("amount","Сумма, ₽"),("source","Источник"),
                     ("status","Статус"),("equipment","Техника"),("workplace","Объект"))), rows=[], row_key="id",
-                    selection="single", pagination=25, on_select=lambda: edit_price.set_enabled(can_edit_price())
+                    selection="single", pagination=25, group_by=DRIVER_GROUP[0],
+                    on_select=lambda: edit_price.set_enabled(can_edit_price())
                 ).props("flat wrap-cells").classes("w-full")
                 hourly.on_filter_change(summarize_hours)
                 hourly.on_edit(price_editor)
@@ -937,13 +1003,14 @@ async def open_payroll(journal, call, report):
             with ui.tab_panel(rates_tab):
                 with ui.row().classes("rag-page-tools"):
                     action("Новый тариф", "add_card", lambda: rate_editor(), primary=True)
+                    action("Группы водителей", "groups", driver_groups)
                     action("Виды времени", "schedule", time_type_editor)
                 rate_columns = columns((("equipment", "Техника"), ("workplace", "Объект"), ("work", "Вид работы"),
-                                        ("price", "Ставка, ₽"), ("unit", "Расчёт"), ("target", "Для кого"),
+                                        DRIVER_GROUP, ("price", "Ставка, ₽"), ("unit", "Расчёт"), ("target", "Для кого"),
                                         ("since", "Действует с")))
                 tariffs = ListTable(
                     columns=rate_columns, rows=[], row_key="id", selection="single",
-                    on_select=select_rate,
+                    on_select=select_rate, group_by=DRIVER_GROUP[0],
                     pagination={"rowsPerPage": 25, "sortBy": "equipment", "descending": False},
                 ).props("flat wrap-cells").classes("w-full")
                 tariffs.on_edit(edit_selected_rate)
@@ -962,6 +1029,8 @@ async def open_payroll(journal, call, report):
                     action("Все квитки", "receipt", lambda: document(mode="slips"))
                 print_scope = ui.label("Ведомость, комплект и все квитки печатаются за выбранный день выплаты "
                                        "без фильтров таблицы.").classes("text-sm")
+                group_dates = ui.label("В списке указана группа на конец месяца. Ставка ремонта зависит от группы "
+                                       "на дату смены. Смотрите «Часы и рейсы».").classes("rag-meta")
                 changed = ui.column().classes("w-full gap-1")
                 balance_summary = ui.label().classes("font-medium")
                 totals = (
@@ -969,6 +1038,7 @@ async def open_payroll(journal, call, report):
                         columns=columns(
                             (
                                 ("name", "Сотрудник"),
+                                DRIVER_GROUP,
                                 ("settlement", "Состояние"),
                                 ("estimate", "К выдаче, ₽"),
                                 ("paid", "Выдано наличными, ₽"),
@@ -993,6 +1063,7 @@ async def open_payroll(journal, call, report):
                         ),
                         rows=[],
                         row_key="employee",
+                        group_by=DRIVER_GROUP[0],
                         selection="single",
                         on_select=select_person,
                         pagination=25,
@@ -1017,6 +1088,7 @@ async def open_payroll(journal, call, report):
                         columns=columns(
                             (
                                 ("name", "Сотрудник"),
+                                DRIVER_GROUP,
                                 ("label", "Вид"),
                                 ("kind", "Группа"),
                                 ("amount", "Сумма, ₽"),
@@ -1031,6 +1103,7 @@ async def open_payroll(journal, call, report):
                         ),
                         rows=[],
                         row_key="id",
+                        group_by=DRIVER_GROUP[0],
                         selection="single",
                         pagination=25,
                         on_select=lambda: remove.set_enabled(

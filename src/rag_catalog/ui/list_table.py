@@ -59,14 +59,40 @@ _HEADER = """
 </q-th>
 """
 
+# Headings are presentation only. Keeping them out of rows preserves row keys,
+# pagination, select-all, edit callbacks and filtered payroll totals.
+_GROUPED_BODY = """
+<q-tr v-if="props.cols[0].groupHeads?.[props.pageIndex]" :key="'group-' + props.pageIndex"
+      class="rag-list-group">
+  <q-td :colspan="props.cols.length + (props.selected !== undefined ? 1 : 0)" role="rowheader"
+        style="background:color-mix(in srgb,var(--rag-action) 9%,var(--rag-surface-strong));height:34px">
+    <span class="sticky left-0 inline-flex items-center gap-2 font-semibold"
+          style="max-width:calc(100vw - 100px);white-space:normal;overflow-wrap:anywhere">
+      {{ props.cols[0].groupHeads[props.pageIndex].label }}
+      <q-badge outline style="color:var(--rag-action)">{{ props.cols[0].groupHeads[props.pageIndex].count }}</q-badge>
+    </span>
+  </q-td>
+</q-tr>
+<q-tr :props="props" :key="props.key" :class="{selected: props.selected}"
+      @dblclick="$parent.$emit('rowDblclick', $event, props.row)">
+  <q-td v-if="props.selected !== undefined" auto-width>
+    <q-checkbox v-model="props.selected" aria-label="Выбрать строку" />
+  </q-td>
+  <q-td v-for="col in props.cols" :key="col.name" :props="props">{{ col.value }}</q-td>
+</q-tr>
+"""
+
 
 class ListTable(ui.table):
     """Store the source on the server. Quasar receives just the visible, sorted page."""
 
-    def __init__(self, *, rows, columns, pagination=None, row_key=None, on_select=None, **kwargs):
+    def __init__(self, *, rows, columns, pagination=None, row_key=None, on_select=None, group_by=None, **kwargs):
         self._source = []
         self._filters = {}
         self._order = []
+        self._group = None
+        self._group_field = group_by
+        self._group_switch = None
         self._changed = []
         self._bar = None
         self._numbered = row_key is None
@@ -89,6 +115,9 @@ class ListTable(ui.table):
                 with ui.button("Фильтры", icon="tune").props(
                         f"flat dense no-caps id=rag-filters-{self.id}").classes("rag-list-open"):
                     self._filter_fields = ui.menu().props("auto-close").classes("rag-journal-panel")
+                if group_by:
+                    self._group_switch = ui.switch("По группам", on_change=lambda e: self.group_by(
+                        group_by if e.value else None)).props("dense").classes("text-sm")
                 self._chips = ui.row().classes("rag-conditions items-center gap-1")
                 with ui.row().classes("rag-sort-slot items-center gap-1"):
                     self._sort_chips = ui.row().classes("rag-sort-levels items-center gap-1")
@@ -139,6 +168,10 @@ class ListTable(ui.table):
                 ui.menu_item(col["label"], on_click=lambda k=key: self._sort(k))
         self._filters = {k: v for k, v in self._filters.items() if k in self._fields}
         self._order = [(k, d) for k, d in self._order if k in self._fields]
+        if self._group_switch is not None:
+            self._group_switch.set_visibility(self._group_field in self._fields)
+        if self._group and self._group not in self._fields:
+            self.group_by(None)
 
     @ui.table.columns.setter
     def columns(self, value):
@@ -178,6 +211,20 @@ class ListTable(ui.table):
     def _value(self, row, key):
         return row.get(self._fields[key].get("field", key))
 
+    def group_by(self, key):
+        if key == self._group or (key is not None and key not in self._fields):
+            return
+        self._group = key
+        if self._group_switch is not None:
+            self._group_switch.set_value(key == self._group_field)
+        if key:
+            self.add_slot("body", _GROUPED_BODY)
+        else:
+            self.slots.pop("body", None)
+            if self.columns:
+                self.columns[0].pop("groupHeads", None)
+        self._rebuild(keep=True, notify=True)
+
     def _matching(self, exclude=None):
         query = compact_text(self.filter or "")
         for row in self._source:
@@ -192,6 +239,11 @@ class ListTable(ui.table):
         self.filtered_rows = list(self._matching())
         for key, reverse in reversed(self._order):
             self.filtered_rows.sort(key=lambda r: sort_key(self._value(r, key)), reverse=reverse)
+        if self._group:
+            self._group_counts = Counter(display(self._value(r, self._group)) for r in self.filtered_rows)
+            labels = sorted(self._group_counts, key=sort_key, reverse=dict(self._order).get(self._group, False))
+            rank = {label: i for i, label in enumerate(labels)}
+            self.filtered_rows.sort(key=lambda r: rank[display(self._value(r, self._group))])
         self._show_page(keep=keep)
         if notify:
             for handler in self._changed:
@@ -202,6 +254,12 @@ class ListTable(ui.table):
         self._page = max(1, min(self._page, (n + self._size - 1) // self._size))
         start = (self._page - 1) * self._size
         page = self.filtered_rows[start:start + self._size]
+        if self._group:
+            labels = [display(self._value(row, self._group)) for row in page]
+            self.columns[0]["groupHeads"] = {
+                str(i): dict(label=label or "Не указано", count=self._group_counts[label])
+                for i, label in enumerate(labels) if not i or label != labels[i - 1]
+            }
         self.props["rows"] = page
         if self.selected:
             checked = {r[self.row_key]: r.get("revision") for r in self.selected} if keep else {}

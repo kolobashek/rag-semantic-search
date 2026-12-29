@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from . import driver_groups as dg
 from . import shift_crew, shift_equipment, shift_grid, shift_meters, shift_payroll, shift_time, shift_workplaces
 from . import shift_operations as ops
 from .employee_onboarding import normalize_hire_date
-from .roles import can_manage_shifts, can_use_shifts, user_roles
+from .roles import can_manage_shifts, can_use_payroll, can_use_shifts, user_roles
 from .sqlite_runtime import prepare_sqlite_connection
 
 MAX_SHIFT_BATCH = shift_grid.MAX_ROWS
@@ -32,6 +33,7 @@ AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", "crew_
                 "work_minutes", "workplace_parts", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 _SORT_SQL = {
+    "driver_group": "journal_driver_label(organization_id, employee, work_date) COLLATE journal_text",
     "work_date": "work_date", "shift_number": "shift_number",
     "status_label": "CASE status WHEN 'submitted' THEN 1 WHEN 'approved' THEN 2 ELSE 3 END",
     **{field: f"{field} COLLATE journal_text" for field in
@@ -110,6 +112,8 @@ def _journal_order(sort_by):
             raise ValueError("Некорректная сортировка журнала")
         seen.add(key)
         order.append(_SORT_SQL[key] + (" DESC" if spec.startswith("-") else " ASC"))
+        if key == "driver_group":
+            order.append(_journal_column(key))
     return ", ".join([*order, "work_date DESC", "shift_number", "id DESC"]), "conflict" in seen
 
 
@@ -121,10 +125,19 @@ def _journal_text(left, right):
     return (a > b) - (a < b)
 
 
-def _journal_matching(conditions, params, filters, exclude=None):
+def _journal_column(field):
+    if field != "driver_group":
+        return field
+    # SQLite scalar subqueries return their first row. The history index covers the dated lookup.
+    return f"""coalesce(nullif((SELECT a.group_id FROM shift_driver_assignments a
+        WHERE a.org=shifts.organization_id AND a.employee=shifts.employee AND a.since<=shifts.work_date
+        AND journal_manages_group(shifts.organization_id) ORDER BY a.since DESC,a.id DESC),''),'{dg.NO_GROUP}')"""
+
+
+def _journal_matching(conditions, params, filters, exclude=None, *, projected=False):
     """Drop only the selector being opened, never the date range or access conditions."""
     active = {k: v for k, v in filters.items() if k != exclude and v is not None}
-    where = " AND ".join([*conditions, *(f"{field}=?" for field in active)])
+    where = " AND ".join([*conditions, *(f"{field if projected else _journal_column(field)}=?" for field in active)])
     return where, [*params, *active.values()]
 
 
@@ -143,11 +156,12 @@ def _journal_counts(conn, conditions, params, filters, source, sites):
     queries = []
     bindings = list(params)
     for field in fields:
-        where, values = _journal_matching(["1"], [], filters, field)
+        where, values = _journal_matching(["1"], [], filters, field, projected=True)
         queries.append(f"SELECT '{field}', {field}, count(*) FROM eligible WHERE {where} GROUP BY {field}")
         bindings.extend(values)
     materialize = "MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
-    sql = f"WITH eligible AS {materialize} (SELECT {', '.join(fields)} FROM {source} WHERE {' AND '.join(conditions)}) "
+    projection = ", ".join(f"{_journal_column(field)} AS {field}" for field in fields)
+    sql = f"WITH eligible AS {materialize} (SELECT {projection} FROM {source} WHERE {' AND '.join(conditions)}) "
     for field, option, n in conn.execute(sql + " UNION ALL ".join(queries), bindings):
         counts[field][option] = n
     counts["employee_name"] = counts.pop("employee", {})
@@ -436,6 +450,7 @@ class WorkShiftJournal:
             shift_crew.migrate(conn)
             shift_equipment.migrate(conn)
             ops.migrate(conn)
+            dg.migrate(conn)
             shift_workplaces.migrate(conn)
             shift_time.migrate(conn)
             shift_payroll.migrate(conn)
@@ -1519,6 +1534,95 @@ class WorkShiftJournal:
                     equipment[item["equipment_id"]].setdefault("crew_rentals", []).append(dict(item))
             return rows
 
+    def _driver_group_access(self, token, org):
+        user = self.auth.get_user_by_session(token)
+        if (not user or user.get("status") != "active" or user.get("must_change_password")
+                or not (_manager(user, org) or can_use_payroll(user, org))
+                or org not in {r["id"] for r in self._directory(user)}):
+            raise PermissionError("Нет доступа к группам водителей этой организации")
+        return user
+
+    def driver_groups(self, token, org):
+        self._driver_group_access(token, org)
+        with self._connection() as conn:
+            return sorted(dg.groups(conn, org).values(), key=lambda r: (r["archived"], r["name"].casefold()))
+
+    def save_driver_group(self, token, org, name, *, group_id=None, revision=None, archived=False, title=None):
+        user = self._driver_group_access(token, org)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return dg.save_group(conn, org, user["username"], name, group_id=group_id,
+                                 revision=revision, archived=archived, title=title)
+
+    def driver_group_roster(self, token, org, since):
+        """Suggest from existing qualifications. Only an explicit confirmation changes a job."""
+        user = self._driver_group_access(token, org)
+        since = _day(since)
+        people = {u["username"]: u.get("display_name") or u["username"] for u in self.auth.list_users()
+                  if org in _org_roles(u) and u["status"] == "active"}
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            people.update(conn.execute("SELECT id,name FROM shift_staff WHERE organization_id=? AND archived=0", (org,)))
+            if can_use_payroll(user, org):
+                for employee, item in shift_payroll.MonthlyPayroll._names(conn, org).items():
+                    if employee in people and item["name"]:
+                        people[employee] = item["name"]
+            cats = {}
+            for key, category in conn.execute("""SELECT employee,category FROM shift_staff_categories
+                    WHERE organization_id=? ORDER BY category""", (org,)):
+                cats.setdefault(key, []).append(category)
+            roster = dg.Roster(conn, [org], since)
+            directory = dg.groups(conn, org)
+            hints = {r["employee"]: r for r in conn.execute(
+                "SELECT * FROM shift_driver_suggestions WHERE org=?", (org,))}
+            result = []
+            for key, name in sorted(people.items(), key=lambda p: p[1].casefold()):
+                group_id, start = roster.at(org, key, since)
+                categories = cats.get(key, [])
+                matches = [f"{org}:{c}" for c in categories if c in dg.DEFAULTS]
+                suggestion = matches[0] if not group_id and len(matches) == 1 else ""
+                review = len(matches) > 1 or "truck" in categories or bool(matches and hints)
+                source = "Категория сотрудника" if suggestion else "Несколько категорий" if matches else ""
+                if key in hints:
+                    hint = hints[key]
+                    suggestion = hint["group_id"]
+                    source = hint["source"]
+                    review = bool(hint["review"] or (matches and suggestion not in matches))
+                origin = "Документы" if key in hints else "Категории" if matches else ""
+                if group_id:
+                    suggestion, source, review = "", "", False
+                if suggestion and (suggestion not in directory or directory[suggestion]["archived"]):
+                    suggestion = ""
+                    source, review = "Группа в архиве", True
+                result.append(dict(employee=key, name=name, since=start, driver_group=group_id,
+                                   categories=", ".join(ops.CATEGORIES.get(c, c) for c in categories),
+                                   suggestion=suggestion, source=source, review=review, origin=origin if not group_id else ""))
+            return result
+
+    def set_driver_group(self, token, org, employee, driver_group, since, *, previous=""):
+        return self.set_driver_groups(token, org, since, [(employee, driver_group, previous)])
+
+    def set_driver_groups(self, token, org, since, assignments):
+        user = self._driver_group_access(token, org)
+        since = _day(since)
+        if not isinstance(assignments, (list, tuple)) or not assignments:
+            raise ValueError("Отметьте сотрудников")
+        seen = set()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for item in assignments:
+                if (not isinstance(item, (list, tuple)) or len(item) != 3
+                        or not all(isinstance(v, str) for v in item) or item[0] in seen):
+                    raise ValueError("Проверьте список сотрудников и групп")
+                employee, group_id, previous = item
+                seen.add(employee)
+                if _manager(user, org):
+                    self._employee_name(conn, user, org, employee)
+                else:
+                    shift_payroll.MonthlyPayroll(self)._name(conn, org, employee)
+                dg.assign(conn, org, user["username"], employee, group_id, since, previous)
+        return len(seen)
+
     def employees(self, token: str) -> list[dict]:
         user = self._user(token)
         if not can_manage_shifts(user):
@@ -1552,8 +1656,15 @@ class WorkShiftJournal:
                     WHERE r.organization_id IN (SELECT value FROM json_each(?))
                     ORDER BY p.hired_on DESC,p.id DESC""", (json.dumps(orgs),)):
                 periods.setdefault((item["organization_id"], item["employee"]), []).append(dict(item))
+            today = date.today().isoformat()
+            roster = dg.Roster(conn, orgs, today)
             for person in result:
                 org = person["organization_ids"][0]
+                person["driver_groups"] = {}
+                for scope in person["organization_ids"]:
+                    group_id, start = roster.at(scope, person["username"], today)
+                    if group_id:
+                        person["driver_groups"][scope] = dict(id=group_id, name=roster.names[group_id], since=start)
                 person["categories"] = cats.get((org, person["username"]), [])
                 person["hire_date"] = person["hire_dates"].get(org, "")
                 person["employment_periods"] = [p for key in person["organization_ids"]
@@ -1561,7 +1672,8 @@ class WorkShiftJournal:
         return result
 
     def save_employee(self, token: str, *, offline=False, categories=None, licences=None, hire_date=None,
-                      employer_id=None, pay_day=None, previous_day=0, **data) -> str:
+                      employer_id=None, pay_day=None, previous_day=0, driver_group=None,
+                      driver_group_since=None, driver_group_previous="", **data) -> str:
         user = self._user(token)
         org = data.get("organization_id", "default")
         if categories is not None and (not isinstance(categories,list) or any(c not in ops.CATEGORIES for c in categories)):
@@ -1590,6 +1702,11 @@ class WorkShiftJournal:
                 raise _employment_conflict(shift)
 
         def save_details(conn, key):
+            if driver_group is not None:
+                if not _manager(user, org):
+                    raise PermissionError("Нет доступа к группам водителей этой организации")
+                dg.assign(conn, org, user["username"], key, driver_group,
+                          _day(driver_group_since), driver_group_previous)
             if pay_day is not None:
                 shift_payroll.save_day(conn, user, org, key, pay_day, previous_day)
             if employer_id is not None:
@@ -1851,7 +1968,7 @@ class WorkShiftJournal:
                       breakdown: bool = False, offset: int = 0, limit: int = 50, employee: str = "", status: str = "",
                       review: str = "", has_waybill: bool | None = None, workplace: str | None = None,
                       organization: str | None = None, equipment: str | None = None, partner: str | None = None,
-                      waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660,
+                      waybill_query: str = "", work_hours: str = "", norm_minutes: int = 660, driver_group: str = "",
                       shift_number: int | None = None, has_conflict: bool | None = None, ranges: dict | None = None) -> dict:
         user = self._user(token)
         _day(date_from)
@@ -1859,6 +1976,10 @@ class WorkShiftJournal:
         if date_from > date_to or offset < 0 or not 1 <= limit <= 10001 or status not in ("", *STATUS_LABELS):
             raise ValueError("Некорректные параметры журнала")
         filters = dict(workplace=workplace, organization=organization, equipment=equipment, partner=partner)
+        if can_manage_shifts(user):
+            filters["driver_group"] = driver_group or None
+        elif driver_group or any(k in ("driver_group", "-driver_group") for k in sort_by):
+            raise PermissionError("Группы водителей доступны диспетчеру")
         if not isinstance(waybill_query, str) or any(v is not None and not isinstance(v, str) for v in filters.values()):
             raise ValueError("Некорректные параметры фильтров журнала")
         if review not in ("", *REVIEW_LABELS):
@@ -1905,6 +2026,18 @@ class WorkShiftJournal:
         with self._connection() as conn:
             conn.execute("BEGIN")
             conn.create_collation("journal_text", _journal_text)
+            if can_manage_shifts(user):
+                conn.create_function("journal_manages_group", 1, lambda org: _manager(user, org), deterministic=True)
+            if can_manage_shifts(user) and not counts_only:
+                orgs = {row["id"]: row["name"] for row in self._directory(user) if _manager(user, row["id"])}
+                roster = dg.Roster(conn, orgs, date_to)
+                labels = roster.journal_options(orgs)
+
+                def group_at(org, employee, day):
+                    return roster.at(org, employee, day)[0] or dg.NO_GROUP
+
+                conn.create_function("journal_driver_label", 3, lambda *args: labels.get(group_at(*args), ""),
+                                     deterministic=True)
             if review:
                 # Even the negative filter must not reveal notes in a driver's own journal.
                 managed, managed_params = _scope_sql(user, management=True)
@@ -1950,6 +2083,17 @@ class WorkShiftJournal:
             ).fetchone())
             if breakdown:
                 summary.update(options)
+                if can_manage_shifts(user):
+                    summary["driver_group_options"] = labels
+                    totals = conn.execute(f"""SELECT {_journal_column("driver_group")} AS key, count(*) AS count,
+                        sum(work_minutes) AS work_minutes, sum(repair_minutes) AS repair_minutes,
+                        sum(break_minutes) AS break_minutes FROM {source} WHERE {where}
+                        GROUP BY key ORDER BY journal_driver_label(organization_id, employee, work_date)
+                        COLLATE journal_text""", params)
+                    summary["driver_group_totals"] = [
+                        dict(driver_group=key if key != dg.NO_GROUP else "", driver_group_name=labels.get(key, ""),
+                             count=n, work_minutes=work, repair_minutes=repair, break_minutes=breaks)
+                        for key, n, work, repair, breaks in totals]
                 # Apply whole-shift filters before splitting, unless a specific site is requested.
                 group_source = sites if workplace is not None else shift_workplaces.by_site(conn, where)
                 group_filter = where if workplace is not None else "1"
@@ -1964,6 +2108,9 @@ class WorkShiftJournal:
                 (*params, limit, offset),
             )]
             for row in summary["rows"]:
+                if can_manage_shifts(user):
+                    group_id, _ = roster.at(row["organization_id"], row["employee"], row["work_date"])
+                    row.update(driver_group=group_id, driver_group_name=labels.get(group_id, ""))
                 if row["workplace_parts"] != "[]" and workplace is None:
                     row["workplace"] = shift_workplaces.label(row)
             if warnings is None:

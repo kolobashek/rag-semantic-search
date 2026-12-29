@@ -36,7 +36,8 @@ def test_counts_ignore_only_their_own_condition_before_paging(journal, payload):
     page = journal.list("dispatcher", **filters, limit=1, offset=1, breakdown=True)
     assert page["count"] == 2 and len(page["rows"]) == 1
     counts = journal.filter_counts("dispatcher", **filters)
-    assert counts.keys() == fields.keys()
+    assert counts.keys() == fields.keys() | {"driver_group"}
+    assert counts["driver_group"] == {"__none__": 2}
     for key, (name, value, other) in fields.items():
         expected = {value: 2, other: 1}
         if key == "status_label":

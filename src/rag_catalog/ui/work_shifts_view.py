@@ -12,6 +12,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
+from rag_catalog.core.driver_groups import NO_GROUP
 from rag_catalog.core.roles import can_manage_shifts, can_use_payroll
 from rag_catalog.core.shift_attachments import MAX_FILE_BYTES, ShiftAttachments, safe_filename
 from rag_catalog.core.shift_operations import CATEGORIES, CROSS_ROLE_NOTICE, empty_note, printable_shift
@@ -285,8 +286,37 @@ def render_payroll(state: PageState) -> None:
         ui.timer(0, load, once=True)
 
 
+def _summary_table(labels):
+    columns = [dict(name=k, field=k, label=label, align="left") for k, label in labels]
+    columns.extend(dict(name=k, field=k, label=label, align="right") for k, label in (
+        ("count", "Смен"), ("hours", "Работа, ч"), ("repair", "Ремонт, ч"), ("breaks", "Перерывы, ч")))
+    return ListTable(columns=columns, rows=[], row_key="key", pagination=10).props(
+        'flat dense wrap-cells rows-per-page-label="Строк на странице" no-data-label="Нет смен"').classes("w-full")
+
+
+def _summary_rows(totals, driver_groups=None):
+    rows = []
+    for i, total in enumerate(totals):
+        row = dict(total, hours=round(total["work_minutes"] / 60, 2),
+                   repair=round(total["repair_minutes"] / 60, 2), breaks=round(total["break_minutes"] / 60, 2))
+        if driver_groups is None:
+            row.update(key=i, workplace=total["workplace"] or "Без объекта")
+        else:
+            key = total["driver_group"] or NO_GROUP
+            row.update(key=key, driver_group_name=driver_groups.get(key, total["driver_group_name"]))
+        rows.append(row)
+    return rows
+
+
 def render_work_shifts(state: PageState) -> None:
     ui.add_css(GRID_CSS)
+    ui.add_css("""
+        .rag-shift-journal .q-table tbody tr:has(.rag-driver-head) td,
+        .rag-shift-journal .rag-shift-card:has(.rag-driver-head) {
+            border-top: 2px solid var(--rag-border-strong);
+        }
+        .rag-shift-journal .rag-driver-head { color: var(--rag-action); font-weight: 600; }
+    """)
     journal = None
     users = {}
     username = _username(state)
@@ -444,7 +474,7 @@ def render_work_shifts(state: PageState) -> None:
         with conditions:
             for key, value in active.items():
                 label = column_labels[key]
-                text = f"{label} · {value}" if key in ("workplace", "employee_name", "equipment",
+                text = f"{label} · {value}" if key in ("workplace", "employee_name", "driver_group", "equipment",
                                                        "organization", "partner") else value
                 with ui.row().classes("rag-condition gap-0 items-center"):
                     ui.button(text, on_click=lambda k=key: open_filter(k, f"#shift-active-{k}")).props(
@@ -472,6 +502,21 @@ def render_work_shifts(state: PageState) -> None:
         except Exception:
             logger.exception("Could not save shift filters")
             ui.notify("Фильтры применены, но не сохранены. Повторите обновление.", type="warning")
+
+    def grouped():
+        return admin and bool(sort_by) and sort_by[0].removeprefix("-") == "driver_group"
+
+    async def group_journal(event):
+        if grouped() == event.value:
+            return
+        # A leading group order works across pages and survives a reload with the other sort levels.
+        field = "-driver_group" if "-driver_group" in sort_by else "driver_group"
+        if field in sort_by:
+            sort_by.remove(field)
+        if event.value:
+            sort_by.insert(0, field)
+        sort_controls.refresh()
+        await refresh(True, keep_selected=True)
 
     async def sort_column(key, *, remove=False):
         if key is None:
@@ -504,6 +549,8 @@ def render_work_shifts(state: PageState) -> None:
 
     @ui.refreshable
     def sort_controls():
+        if admin:
+            group_switch.set_value(grouped())
         sort_toggle.set_text(f"Сортировка · {len(sort_by)}" if sort_by else "Сортировка")
         add_sort.set_text("" if sort_by else "Сортировка")
         if not sort_by:
@@ -577,21 +624,25 @@ def render_work_shifts(state: PageState) -> None:
             if period != "month_to_date":
                 active["work_date"] = f'{requested["date_from"]} — {requested["date_to"]}'
             displayed = requested
-            groups.rows = [dict(r, key=i, workplace=r["workplace"] or "Без объекта",
-                                hours=round(r["work_minutes"] / 60, 2), repair=round(r["repair_minutes"] / 60, 2),
-                                breaks=round(r["break_minutes"] / 60, 2)) for i, r in enumerate(result["groups"])]
-            groups.pagination = {**groups.pagination, "page": 1}
-            groups.update()
+            groups.update_rows(_summary_rows(result["groups"]))
+            if admin:
+                driver_totals.update_rows(_summary_rows(result["driver_group_totals"], choices["driver_group"]))
             levels = {spec.removeprefix("-"): (i, spec.startswith("-")) for i, spec in enumerate(sort_by, 1)}
             for column in table.columns:
                 column["level"], column["reverse"] = levels.get(column["name"], (0, False))
                 column["can_filter"] = admin or column["name"] != "employee_name"
                 column["filter_label"] = active.get(column["name"], "")
             checked = {r["id"]: r["revision"] for r in table.selected} if preserve_selection else {}
-            table.rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
-                               repair=round(row["repair_minutes"] / 60, 2) or "",
-                               breaks=round(row["break_minutes"] / 60, 2),
-                               status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
+            rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
+                         repair=round(row["repair_minutes"] / 60, 2) or "",
+                         breaks=round(row["break_minutes"] / 60, 2),
+                         status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
+            if grouped():
+                totals = {r["driver_group"]: r["count"] for r in result["driver_group_totals"]}
+                for i, row in enumerate(rows):
+                    if not i or rows[i - 1]["driver_group"] != row["driver_group"]:
+                        row["driver_group_count"] = totals[row["driver_group"]]
+            table.rows = rows
             table.selected = [r for r in table.rows if checked.get(r["id"]) == r["revision"]]
             if len(checked) > len(table.selected):
                 ui.notify(f"Снято отметок: {len(checked) - len(table.selected)}. "
@@ -608,6 +659,8 @@ def render_work_shifts(state: PageState) -> None:
             displayed = None
             table.props["no-data-label"] = "Не удалось загрузить смены. Обновите журнал."
             groups.update_rows([])
+            if admin:
+                driver_totals.update_rows([])
             table.rows = []
             table.selected = []
             table.update()
@@ -1590,6 +1643,20 @@ def render_work_shifts(state: PageState) -> None:
             journal_filter_dialog(displayed, choices, column_labels, change_filter, reset_filters, admin=admin,
                                   counts=counts)
 
+    async def open_administration():
+        async def reload_directory():
+            nonlocal users
+            if not table.is_deleted and username == _username(state):
+                try:
+                    users = await call(journal.users)
+                    await refresh(keep_selected=True)
+                except Exception as exc:
+                    error(exc)
+
+        dialog = await show_shift_administration(state, journal)
+        if dialog:
+            dialog.on("hide", reload_directory)
+
     with ui.column().classes("rag-shift-view w-full min-w-0 gap-3") as shift_view:
         with ui.row().classes("rag-shift-title rag-page-heading"):
             ui.label("Смены и путевые листы").classes("rag-page-title mr-auto")
@@ -1622,7 +1689,7 @@ def render_work_shifts(state: PageState) -> None:
                         ui.button("Обновить журнал", icon="refresh", on_click=lambda: refresh()).props("flat no-caps")
                         if admin:
                             manage_button = ui.button("Справочники", icon="menu_book",
-                                on_click=lambda: show_shift_administration(state, journal)).props("flat no-caps")
+                                on_click=open_administration).props("flat no-caps")
                             manage_button.disable()
                             trash_button = ui.button("Корзина", icon="delete_outline",
                                 on_click=lambda: show_shift_trash(journal, call, managed_orgs, refresh, error)).props("flat no-caps")
@@ -1643,14 +1710,32 @@ def render_work_shifts(state: PageState) -> None:
             recovery = grid_recovery(username, resume_grid)
         with ui.dialog() as report, ui.card().classes("rag-journal-panel w-full max-w-4xl"):
             with ui.row().classes("items-center w-full"):
-                ui.label("Часы по объектам и сотрудникам").classes("text-lg font-semibold mr-auto")
+                ui.label("Сводка часов по фильтрам журнала" if admin else "Часы по объектам и сотрудникам").classes(
+                    "text-lg font-semibold mr-auto")
                 ui.button(icon="close", on_click=report.close).props('flat round dense aria-label="Закрыть сводку"')
-            groups = ListTable(columns=[dict(name=k, field=k, label=label, align=align) for k, label, align in (
-                ("workplace", "Объект", "left"), ("employee_name", "Сотрудник", "left"),
-                ("count", "Смен", "right"), ("hours", "Работа, ч", "right"),
-                ("repair", "Ремонт, ч", "right"), ("breaks", "Перерывы, ч", "right"))],
-                rows=[], row_key="key", pagination=10).props(
-                    'flat dense wrap-cells rows-per-page-label="Строк на странице" no-data-label="Нет смен"').classes("w-full")
+            if admin:
+                report_mode = ui.toggle({"sites": "Объекты и сотрудники", "drivers": "Группы водителей"},
+                                        value="sites").props("no-caps dense")
+            groups = _summary_table([("workplace", "Объект"), ("employee_name", "Сотрудник")])
+            if admin:
+                groups.bind_visibility_from(report_mode, "value", value="sites")
+                driver_totals = _summary_table([("driver_group_name", "Группа водителей")])
+                driver_totals.bind_visibility_from(report_mode, "value", value="drivers")
+
+                async def show_group(event):
+                    if event.args in choices["driver_group"]:
+                        report.close()
+                        await change_filter({"driver_group": event.args})
+
+                driver_totals.add_slot("body-cell-driver_group_name", """
+                    <q-td :props="props">
+                      <q-btn flat dense no-caps color="primary" data-rag-local :label="props.value"
+                             :aria-label="'Показать смены группы ' + props.value"
+                             @click.stop="$parent.$emit('showgroup', props.row.key)">
+                        <q-tooltip>Показать смены этой группы</q-tooltip>
+                      </q-btn>
+                    </q-td>""")
+                driver_totals.on("showgroup", show_group)
         with ui.column().classes("rag-journal-toolbar w-full gap-0").props("data-rag-local") as controls:
             with ui.row().classes("rag-period-row items-center w-full gap-2"):
                 with ui.button("Период", icon="date_range").props("flat no-caps icon-right=expand_more data-rag-local"):
@@ -1671,7 +1756,8 @@ def render_work_shifts(state: PageState) -> None:
                 with ui.row().classes("rag-journal-metrics items-center ml-auto gap-2"):
                     summary = ui.label("Загрузка журнала...").classes("text-sm").props('role=status')
                     report_button = ui.button("Сводка", icon="bar_chart", on_click=report.open).props("flat no-caps")
-                    report_button.tooltip("Часы по объектам и сотрудникам").disable()
+                    report_button.tooltip("Часы по объектам, сотрудникам и группам водителей" if admin
+                                          else "Часы по объектам и сотрудникам").disable()
             with ui.row().classes("rag-journal-notice w-full gap-2 items-center") as pending_bar:
                 date_notice = ui.label().props("role=status")
                 ui.button("Вернуть даты", on_click=restore_dates).props("flat no-caps dense")
@@ -1679,6 +1765,9 @@ def render_work_shifts(state: PageState) -> None:
             with ui.row().classes("rag-journal-tools w-full items-center gap-2") as tools:
                 quick = ui.button("Фильтры", icon="tune", on_click=quick_filters).props("flat no-caps")
                 quick.disable()
+                if admin:
+                    group_switch = ui.switch("По группам", on_change=group_journal).props(
+                        "dense size=sm").classes("text-sm").tooltip("Группировать по группе водителя на дату смены")
                 conditions = ui.row().classes("rag-conditions items-center gap-1")
                 sort_toggle = ui.button("Сортировка", icon="sort", on_click=toggle_order).props(
                     'flat no-caps aria-expanded="false"').classes("rag-mobile-order")
@@ -1691,6 +1780,9 @@ def render_work_shifts(state: PageState) -> None:
             ("organization", "Организация", 145), ("partner", "Контрагент", 139),
             ("extra_time", "Другие виды, ч:мин", 150), ("trips", "Рейсы", 99), ("tonnes", "Груз, т", 102),
             ("unloaded_tonnes", "Выгрузка, т", 130), ("breaks", "Перерывы", 128), ("conflict", "Пересечения", 143))]
+        if admin:
+            columns.insert(3, dict(name="driver_group", field="driver_group_name", label="Группа водителей",
+                                   align="left", width=158))
         column_labels = {c["name"]: c["label"] for c in columns}
         if isinstance(saved.get("sort_by"), list):
             for spec in saved["sort_by"]:
@@ -1735,6 +1827,15 @@ def render_work_shifts(state: PageState) -> None:
             </q-th>""")
         table.on("filtercolumn", lambda event: open_filter(event.args))
         table.on("ordercolumn", lambda event: sort_column(event.args))
+        if admin:
+            table.add_slot("body-cell-driver_group", """
+                <q-td :props="props">
+                  <span v-if="props.row.driver_group_count" class="rag-driver-head">
+                    {{ props.value || 'Без группы' }} · {{ props.row.driver_group_count }}
+                  </span>
+                  <span v-else :class="{'rag-meta': !props.value}">{{ props.value || 'Без группы' }}</span>
+                </q-td>
+            """)
         table.add_slot("body-cell-work_date", """
             <q-td :props="props">
               <button type="button" class="rag-shift-link" data-rag-local

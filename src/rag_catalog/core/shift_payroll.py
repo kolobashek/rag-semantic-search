@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
-from . import shift_pay_import, shift_time
+from . import driver_groups, shift_pay_import, shift_time
 from .roles import can_use_payroll
 from .shift_operations import (
     HOURLY,
@@ -223,7 +223,8 @@ def _print_snapshot(people, items, hourly, trips, piecework):
             parts[row["employee"]].append([row["id"], row["calculated"]])
     for row in hourly + trips + piecework:
         if row.get("status", "approved") == "approved":
-            parts[row["employee"]].append(row)
+            parts[row["employee"]].append({k: v for k, v in row.items()
+                                           if k not in ("rate_driver_group", "rate_driver_group_name")})
     result = {}
     for key, p in people.items():
         payload = json.dumps([p, parts[key]], sort_keys=True, ensure_ascii=False).encode()
@@ -702,6 +703,7 @@ class MonthlyPayroll:
     def _calculate(self, org, month, *, transaction=None):
         first = period(month)
         days_count = calendar.monthrange(first.year, first.month)[1]
+        month_end = str(first.replace(day=days_count))
         people = {}
         hourly = []
         by_trip = []
@@ -724,6 +726,7 @@ class MonthlyPayroll:
             if transaction is None:
                 conn.execute("BEGIN")
             names = self._names(conn, org)
+            roster = driver_groups.Roster(conn, [org], month_end)
             schedule = payment_days(conn, org)
             cash = [dict(r) for r in conn.execute("""
                 SELECT id,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,stamp,
@@ -734,7 +737,7 @@ class MonthlyPayroll:
                           SELECT max(id) FROM shift_pay_prints WHERE org=? AND month=? GROUP BY pay_day)""",
                           (org, month))}
             advances = [dict(r) for r in conn.execute("""
-                SELECT i.id,i.name,i.issued_on,i.pay_day,i.cents,i.label,i.since,i.actor,i.basis,
+                SELECT i.id,i.employee,i.name,i.issued_on,i.pay_day,i.cents,i.label,i.since,i.actor,i.basis,
                        EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since) AS stopped
                 FROM shift_pay_items i WHERE org=? AND issued_on BETWEEN ? AND ? ORDER BY issued_on DESC,id DESC
                 """, (org, str(first), str(first.replace(day=days_count))))]
@@ -778,14 +781,16 @@ class MonthlyPayroll:
                     p["piece"] += sum(line["amount"] for line in lines)
                     piecework.extend(dict(employee=r["employee"], day=r["work_date"], bill=r["waybill_number"],
                                           workplace=r["workplace"], line=line) for line in lines)
-                key = (r["work_date"], r["equipment"], r["workplace"])
+                group_id, _ = roster.at(org, r["employee"], r["work_date"])
+                key = (r["work_date"], r["equipment"], r["workplace"], group_id)
                 if key not in rate_cache:
-                    legacy = {(v["work_key"], v["unit"]): v for v in applicable_rates(conn, org, *key)
+                    legacy = {(v["work_key"], v["unit"]): v for v in applicable_rates(conn, org, *key[:3])
                               if automatic_hourly(v) or v["unit"] == "trip"}
                     timed = shift_time.rates(conn, org, "pay", *key)
                     for code, label in HOURLY.items():
                         old = legacy.get((label.casefold(), "hour"))
-                        if old and (code not in timed or shift_time.priority(old) > shift_time.priority(timed[code])):
+                        if old and (code not in timed or (not timed[code]["driver_group"] and
+                                                        shift_time.priority(old) > shift_time.priority(timed[code]))):
                             timed[code] = old
                     rate_cache[key] = legacy.get((TRIP_WORK.casefold(), "trip")), timed
                 trip_rate, timed = rate_cache[key]
@@ -840,7 +845,9 @@ class MonthlyPayroll:
                             p["unpriced"] += minutes
                         else:
                             p["piece"] += amount
+                    applied = rate.get("driver_group", "") if isinstance(rate, dict) and not manual and not personal else ""
                     hourly.append(dict(shift_id=r["id"], employee=r["employee"], revision=r["revision"], component=component,
+                                       rate_driver_group=applied, rate_driver_group_name=roster.names.get(applied, ""),
                                        label=payable[component]["label"],
                                        per_minute=bool(rate and rate["unit"] == "minute" and not manual and not personal),
                                        name=p["name"], day=r["work_date"], shift_number=r["shift_number"],
@@ -868,8 +875,10 @@ class MonthlyPayroll:
             time_types = shift_time.kinds(conn, org)
             time_rates = [dict(r) for r in conn.execute("""SELECT * FROM shift_time_rates WHERE id IN (
                 SELECT max(id) FROM shift_time_rates WHERE org=? AND since<=?
-                GROUP BY code,target,equipment,workplace,since) ORDER BY since DESC,id DESC""",
+                GROUP BY code,target,equipment,workplace,driver_group,since) ORDER BY since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
+            for rate in time_rates:
+                rate["driver_group_name"] = roster.names.get(rate["driver_group"], "")
             rates = [dict(r) for r in conn.execute("""SELECT id,revision,formula,quota,bonus,work,unit,equipment,workplace,since,kopecks FROM shift_rates
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
@@ -924,6 +933,12 @@ class MonthlyPayroll:
             p["debt"] = None if balance is None else max(0, -balance)
         # Keep the fingerprint of an existing statement unchanged until the first cash movement.
         snapshot = _print_snapshot(people, items, hourly, by_trip, piecework)
+        # Display labels and group changes with the same pay must not invalidate previously printed slips.
+        for employee, person_row in people.items():
+            person_row.update(roster.fields(org, employee, month_end))
+            person_row["driver_title"] = roster.titles.get(person_row["driver_group"], "")
+        for row in (*hourly, *by_trip, *items, *cash, *advances):
+            row.update(roster.fields(org, row["employee"], row.get("day", month_end)))
         for p in people.values():
             lines = p.get("cash_lines", ())
             p["paid"] = sum(amount for _, _, kind, amount in lines if kind != "refund")
