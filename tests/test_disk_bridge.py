@@ -469,3 +469,96 @@ def test_delete_immediately_after_export_is_not_undone(setup, tmp_path):
     service.upload_file(parent_path='Shared', filename='new.txt', source_path=str(upload))
     bridge.run(apply=True)
     assert not (file.parent / 'new.txt').exists()
+
+
+def test_content_match_does_not_replace_deletion_history(setup):
+    service, bridge, _, file = setup
+    bridge.run(apply=True)
+    moved = file.rename(file.with_name('renamed.txt'))
+    result = bridge.run(apply=True)
+    assert result['counts']['source_deleted_elsewhere'] == 1
+    assert result['counts']['imported'] == 1
+    assert result['content_check']['files'] == 1
+    with bridge.connect() as db:
+        assert db.execute("SELECT outcome FROM entries WHERE relative='report.txt'").fetchone()[0] == 'source_deleted'
+    assert bridge.run(apply=True)['content_check']['cached'] == 1
+    moved.unlink()
+    again = bridge.run(apply=True)
+    assert again['counts']['source_deleted'] == 2
+    assert 'source_deleted_elsewhere' not in again['counts']
+    assert not file.exists() and not moved.exists()
+    assert contents(service) == b'initial'
+
+
+def test_initial_absence_recognized_across_bindings_and_rechecked(setup, monkeypatch):
+    service, _, source, file = setup
+    other = source / 'Other'
+    other.mkdir()
+    service.registry.ensure_import_folder(path='Other', source_path=str(other))
+    new = file.rename(other / 'new.txt')
+    mappings = [{'source': name, 'folder_id': service.registry.get_folder_by_path(name).id}
+                for name in ['Other', 'Shared']]
+    bridge = DiskBridge(service, source_root=str(source), mappings=mappings,
+                        state_path=str(source.parent / 'cross.db'), settle_seconds=0)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_elsewhere'] == 1
+    assert not result['counts']['source_missing_review']
+    assert result['complete'] and not file.exists()
+    # The registry alone is insufficient even when both size and mtime agree.
+    before = new.stat()
+    new.write_bytes(b'changed')
+    os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+    monkeypatch.setattr('rag_catalog.core.cloud_drive.disk_matches.CACHE_SECONDS', 0)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_missing_review'] == 1
+    assert not result['complete']
+    assert 'source_elsewhere' not in result['counts']
+    assert new.read_bytes() == b'changed' and not file.exists()
+
+
+def test_content_evidence_bounded_unstable_and_unreadable(setup, monkeypatch):
+    from rag_catalog.core.cloud_drive import disk_matches
+
+    _, bridge, _, file = setup
+    moved = file.rename(file.with_name('renamed.txt'))
+    monkeypatch.setattr(disk_matches, 'MAX_READ_BYTES', 2)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_missing_review'] == 1
+    assert result['content_check']['deferred'] == 1
+    monkeypatch.setattr(disk_matches, 'MAX_READ_BYTES', 100)
+    real = disk_matches.compute_file_checksum
+
+    def unreadable(path):
+        raise PermissionError('private')
+
+    monkeypatch.setattr(disk_matches, 'compute_file_checksum', unreadable)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_missing_review'] == 1
+    assert result['content_check']['unreadable'] == 1
+    assert not result['complete'] and 'private' not in str(result)
+
+    def unstable(path):
+        value = real(path)
+        os.utime(path, (1700000100, 1700000100))
+        return value
+
+    monkeypatch.setattr(disk_matches, 'compute_file_checksum', unstable)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_missing_review'] == 1
+    assert result['content_check']['unreadable'] == 1
+    assert moved.read_bytes() == b'initial' and not file.exists()
+
+
+def test_detect_only_active_nonempty_files_in_approved_roots(setup):
+    service, bridge, source, file = setup
+    empty = file.with_name('empty.txt')
+    empty.touch()
+    service.import_missing_file_from_source(path='Shared/empty.txt', source_path=str(empty), apply=True)
+    empty.rename(file.with_name('empty2.txt'))
+    hidden = source / 'NotMapped'
+    hidden.mkdir()
+    file.rename(hidden / file.name)
+    result = bridge.run(apply=True)
+    assert result['counts']['source_missing_review'] == 2
+    assert 'source_elsewhere' not in result['counts']
+    assert not file.exists() and not empty.exists()

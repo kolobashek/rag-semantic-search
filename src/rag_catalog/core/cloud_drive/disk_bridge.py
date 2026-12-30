@@ -22,6 +22,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from .disk_matches import DiskMatches
 from .shared_folders import clean_path
 from .storage import compute_file_checksum
 
@@ -111,6 +112,9 @@ class DiskBridge:
                     id TEXT PRIMARY KEY, binding TEXT NOT NULL, relative TEXT NOT NULL,
                     stage TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS disk_hashes (
+                    binding TEXT NOT NULL, relative TEXT NOT NULL, identity TEXT NOT NULL,
+                    digest TEXT NOT NULL, checked_at REAL NOT NULL, PRIMARY KEY(binding,relative));
             ''')
             settings = json.dumps({'source_root': str(self.root.absolute()),
                                    'mappings': mappings}, sort_keys=True)
@@ -448,9 +452,12 @@ class DiskBridge:
         self.root.stat()
         safe_child(self.root, '')
         actions = 0
+        matches = DiskMatches()
+        sources = {}
         for item in self.mappings:
             try:
                 root_path, source = self.binding(item)
+                sources[item['folder_id']] = source
                 disk, folders = self.inventory(source, recursive=bool(root_path))
                 cloud, cloud_folders = self.cloud_rows(root_path, folders)
                 deleted_folders = {row['path'].casefold() for row in cloud_folders.values() if row['deleted_at']}
@@ -527,6 +534,7 @@ class DiskBridge:
                             outcome = 'error'
                             report['errors'].append({'path': path, 'error': str(exc)[:1000]})
                     report['counts'][outcome] += 1
+                    matches.observe(item['folder_id'], relative, source_sig, row, outcome)
                     stored = 'verified' if outcome in {'imported', 'exported'} else outcome
                     attempted = prior['attempted'] if prior else 0
                     if outcome in {'imported', 'exported', 'error'}:
@@ -542,6 +550,7 @@ class DiskBridge:
                         db.executemany('INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?)', updates)
             except Exception as exc:
                 report['errors'].append({'source': item['source'], 'error': str(exc)[:1000]})
+        matches.classify(self, report, sources, safe_child)
         report['finished_at'] = time.time()
         report['complete'] = not report['errors'] and not any(
             report['counts'][key] for key in ('pending', 'settling', 'planned', 'conflict',
