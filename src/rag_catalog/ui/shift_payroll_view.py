@@ -24,6 +24,7 @@ from rag_catalog.core.shift_payroll import (
 )
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
+from .advance_editor import edit_issued_advance, show_advance_history
 from .list_table import ListTable
 from .payroll_issues import ESTIMATE_CELL, document_label, duration, estimate_cell, explain, payroll_issues
 from .salary_employment import SalaryEmploymentFields, edit_salary_employment
@@ -150,6 +151,39 @@ async def open_payroll(journal, call, report):
     def summarize_advances():
         amount = sum(row["cents"] for row in issued.filtered_rows if not row["stopped"])
         issued_summary.set_text(f"Выдано за {short_month(month.value)}: {rub(amount)} ₽")
+
+    def select_advance():
+        active = bool(issued.selected and not issued.selected[0]["stopped"])
+        change_advance.set_enabled(active)
+        cancel_advance.set_enabled(active)
+
+    async def advance_history():
+        if not issued.selected:
+            return
+        item, request = issued.selected[0]["id"], version
+        try:
+            versions = await call(service.advance_history, org.value, item)
+            if request == version and not desk.is_deleted and issued.selected and issued.selected[0]["id"] == item:
+                show_advance_history(versions)
+        except Exception as exc:
+            report(exc)
+
+    async def edit_advance():
+        if not issued.selected or not data:
+            return
+        scope, item = org.value, issued.selected[0]["id"]
+        row = next(r for r in data["advances"] if r["id"] == item)
+        if row["stopped"]:
+            await advance_history()
+            return
+
+        async def save(**fields):
+            await call(service.edit_advance, scope, item, **fields)
+            ui.notify(f"Аванс исправлен · зарплата за {short_month(fields['month'])}", type="positive")
+            month.set_value(fields["issued_on"][:7])
+            tabs.set_value(advances_tab)
+
+        edit_issued_advance(row, save, save_buttons)
 
     def summarize_people():
         if not data:
@@ -357,7 +391,7 @@ async def open_payroll(journal, call, report):
         issued.rows = []
         issued.selected = []
         issued.update()
-        cancel_advance.disable()
+        select_advance()
         issued_summary.set_text("")
         ledger.rows = []
         hourly.rows = []
@@ -407,8 +441,9 @@ async def open_payroll(journal, call, report):
                 dict(id=r["id"], name=r["name"], label=r["label"], issued=r["issued_on"],
                      driver_group_name=driver_group_label(r),
                      amount=rub(r["cents"]), cents=r["cents"], since=r["since"],
-                     salary_month=short_month(r["since"]), payday=payday(r["since"], r["pay_day"]),
-                     basis=r["basis"], actor=r["actor"], state="Отменён" if r["stopped"] else "Записан",
+                     salary_month=short_month(r["since"]), payday=r["pay_date"],
+                     basis=r["basis"], actor=r["actor"],
+                     state="Отменён" if r["stopped"] else "Исправлен" if r["previous_id"] else "Записан",
                      stopped=r["stopped"]) for r in data["advances"]
             ]
             issued.update()
@@ -534,10 +569,13 @@ async def open_payroll(journal, call, report):
     def save_buttons(modal, action, label="Сохранить"):
         async def submit():
             save.disable()
+            period = month.value
             try:
                 await action()
                 modal.close()
-                await refresh()
+                # Moving to the issue month already triggers the month change handler.
+                if month.value == period:
+                    await refresh()
             except Exception as exc:
                 report(exc)
             finally:
@@ -1260,12 +1298,15 @@ async def open_payroll(journal, call, report):
                     ("label", "Способ"), ("salary_month", "Зарплата за"), ("payday", "Дата выплаты"),
                     ("state", "Статус"), ("basis", "Основание"), ("actor", "Внёс"))),
                     rows=[], row_key="id", selection="single", pagination=25, group_by=DRIVER_GROUP[0],
-                    on_select=lambda: cancel_advance.set_enabled(bool(issued.selected and not issued.selected[0]["stopped"]))
+                    on_select=select_advance
                 ).props("flat wrap-cells").classes("w-full")
                 issued.on_filter_change(summarize_advances)
+                issued.on_edit(edit_advance)
                 with issued.selection_bar():
+                    change_advance = ui.button("Изменить аванс", icon="edit", on_click=edit_advance).props("no-caps")
+                    ui.button("История", icon="history", on_click=advance_history).props("outline no-caps")
                     cancel_advance = ui.button("Отменить аванс", icon="event_busy",
-                                               on_click=lambda: stop(issued)).props("no-caps")
+                                               on_click=lambda: stop(issued)).props("outline no-caps")
             with ui.tab_panel(hours_tab):
                 missing = ui.label().classes("text-warning")
                 hourly = ListTable(columns=columns((("day","Дата"),("bill","Путевой лист"),("name","Сотрудник"), DRIVER_GROUP,

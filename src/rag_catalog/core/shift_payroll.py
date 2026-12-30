@@ -92,6 +92,10 @@ def migrate(conn):
         """CREATE INDEX IF NOT EXISTS shift_cash_period ON shift_pay_cash(org,month,employee,id)""",
         """CREATE TABLE IF NOT EXISTS shift_pay_stops (item INTEGER NOT NULL REFERENCES shift_pay_items(id),
            since TEXT NOT NULL, actor TEXT NOT NULL, stamp TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(item,since))""",
+        """CREATE TABLE IF NOT EXISTS shift_advance_edits (
+           item INTEGER PRIMARY KEY REFERENCES shift_pay_items(id),
+           previous_id INTEGER NOT NULL UNIQUE REFERENCES shift_pay_items(id),
+           pay_date TEXT NOT NULL, reason TEXT NOT NULL, CHECK(previous_id < item))""",
         """CREATE TABLE IF NOT EXISTS shift_hour_prices (
            id INTEGER PRIMARY KEY, shift_id INTEGER NOT NULL REFERENCES shifts(id),
            component TEXT NOT NULL, kopecks INTEGER CHECK(kopecks>0),
@@ -140,16 +144,21 @@ def suggested_day(categories):
     return None if driving == office else 25 if driving else 15
 
 
+def _advance_date(value, message):
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() != value or not 1 < parsed.year < 9999:
+            raise ValueError
+        return parsed
+    except (ValueError, TypeError):
+        raise ValueError(message) from None
+
+
 def advance_period(issued_on, day):
     """The first payday strictly after issue pays the preceding calendar month."""
     if type(day) is not int or day not in PAY_DAYS:
         raise ValueError("Укажите день зарплаты: 15-е или 25-е")
-    try:
-        issued = date.fromisoformat(issued_on)
-        if issued.isoformat() != issued_on or not 1 < issued.year < 9999:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise ValueError("Укажите дату выдачи аванса") from None
+    issued = _advance_date(issued_on, "Укажите дату выдачи аванса")
     earned = issued if issued.day >= day else issued.replace(day=1) - timedelta(days=1)
     return earned.isoformat()[:7]
 
@@ -349,6 +358,49 @@ class DuplicateCash(ValueError):
     """Another cash movement has the same employee, date, direction and amount."""
 
 
+_ADVANCE_SELECT = """
+    SELECT i.id,i.employee,i.name,i.issued_on,i.pay_day,i.cents,i.type_id,i.label,i.since,i.actor,i.stamp,i.basis,
+           e.previous_id,e.pay_date,COALESCE(e.reason,'') AS reason,
+           s.item IS NOT NULL AS stopped,s.actor AS stopped_by,s.stamp AS stopped_at
+    FROM shift_pay_items i
+    LEFT JOIN shift_advance_edits e ON e.item=i.id
+    LEFT JOIN shift_pay_stops s ON s.item=i.id AND s.since=i.since
+    WHERE i.org=? AND i.issued_on IS NOT NULL AND i.type_id IN ('advance','card_advance')
+      AND i.import_row IS NULL AND i.until_month=i.since AND i.pay_day IN (15,25)"""
+
+
+def _advance(row):
+    return dict(row, pay_date=row["pay_date"] or payday(row["since"], row["pay_day"]))
+
+
+def _insert_advance(conn, org, employee, name, actor, *, issued_on, month, day, cents, channel, basis,
+                    allow_duplicate, receipt_key=None, replacing=None):
+    if issued_on > date.today().isoformat():
+        raise ValueError("Дата выдачи аванса ещё не наступила")
+    if not isinstance(channel, str) or channel not in ADVANCE_TYPES:
+        raise ValueError("Выберите способ выдачи")
+    if len(basis) > 300:
+        raise ValueError("Укажите основание до 300 символов")
+    imported = conn.execute("""
+            SELECT cents FROM shift_pay_items i WHERE org=? AND employee=? AND since=? AND type_id='card_advance'
+            AND import_row IS NOT NULL AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
+            """, (org, employee, month)).fetchone()
+    if imported and channel == "card_advance":
+        raise ValueError("Аванс на карту уже учтён за месяц из 1С. Сверьте его перед изменением.")
+    if imported and imported["cents"] == cents and allow_duplicate is not True:
+        raise DuplicateAdvance("В этом месяце из 1С уже учтён аванс на карту на ту же сумму. Проверьте выдачу наличными.")
+    if allow_duplicate is not True and conn.execute("""
+            SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND issued_on=? AND cents=?
+            AND type_id=? AND i.id IS NOT ?
+            AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
+            """, (org, employee, issued_on, cents, channel, replacing)).fetchone():
+        raise DuplicateAdvance("Аванс на ту же дату и сумму уже записан. Проверьте повторную выдачу.")
+    return conn.execute("""INSERT INTO shift_pay_items (org,employee,name,type_id,label,kind,cents,since,until_month,
+                 basis,consent,actor,issued_on,pay_day,receipt_key) VALUES (?,?,?,?,?,'debit',?,?,?,?,0,?,?,?,?)""",
+                 (org, employee, name, channel, "Аванс наличными" if channel == "advance" else "Аванс на карту",
+                  cents, month, month, basis, actor, issued_on, day, receipt_key)).lastrowid
+
+
 class MonthlyPayroll:
     def __init__(self, journal):
         self.journal = journal
@@ -504,16 +556,12 @@ class MonthlyPayroll:
                        basis="", allow_duplicate=False):
         actor = self._manager(token, org)["username"]
         month = advance_period(issued_on, day)
-        if issued_on > date.today().isoformat():
-            raise ValueError("Дата выдачи аванса ещё не наступила")
-        if not employee or channel not in ADVANCE_TYPES:
-            raise ValueError("Выберите сотрудника и способ выдачи")
+        if not employee:
+            raise ValueError("Выберите сотрудника")
         if not isinstance(receipt_key, str) or not 1 <= len(receipt_key) <= 64:
             raise ValueError("Откройте форму аванса заново")
         cents = _cents(amount)
         basis = str(basis or "").strip()
-        if len(basis) > 300:
-            raise ValueError("Укажите основание до 300 символов")
         with self.journal._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute("""SELECT employee,issued_on,cents,pay_day,type_id,basis FROM shift_pay_items
@@ -526,21 +574,62 @@ class MonthlyPayroll:
             expected = payment_days(conn, org, on=issued_on).get(employee)
             if expected and day != expected:
                 raise ValueError("День выплаты не совпадает с карточкой. Откройте форму заново.")
-            if channel == "card_advance" and conn.execute("""
-                    SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND since=? AND type_id=?
-                    AND import_row IS NOT NULL AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
-                    """, (org, employee, month, channel)).fetchone():
-                raise ValueError("Аванс на карту уже учтён за месяц из 1С. Сверьте его перед изменением.")
-            if allow_duplicate is not True and conn.execute("""
-                    SELECT 1 FROM shift_pay_items i WHERE org=? AND employee=? AND issued_on=? AND cents=?
-                    AND type_id=? AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
-                    """, (org, employee, issued_on, cents, channel)).fetchone():
-                raise DuplicateAdvance("Аванс на ту же дату и сумму уже записан. Проверьте повторную выдачу.")
-            conn.execute("""INSERT INTO shift_pay_items (org,employee,name,type_id,label,kind,cents,since,until_month,
-                         basis,consent,actor,issued_on,pay_day,receipt_key) VALUES (?,?,?,?,?,'debit',?,?,?,?,0,?,?,?,?)""",
-                         (org, employee, name, channel, "Аванс наличными" if channel == "advance" else "Аванс на карту",
-                          cents, month, month, basis, actor, issued_on, day, receipt_key))
+            _insert_advance(conn, org, employee, name, actor, issued_on=issued_on, month=month, day=day,
+                            cents=cents, channel=channel, basis=basis, allow_duplicate=allow_duplicate,
+                            receipt_key=receipt_key)
         return month
+
+    def edit_advance(self, token, org, item_id, *, issued_on, month, pay_date, amount, channel,
+                     basis="", reason="", allow_duplicate=False):
+        """Replace one dated receipt atomically. Its id also acts as the form's version."""
+        actor = self._manager(token, org)["username"]
+        if type(item_id) is not int:
+            raise ValueError("Выберите аванс")
+        if not 1 < period(month).year < 9999:
+            raise ValueError("Выберите расчётный месяц")
+        issued = _advance_date(issued_on, "Укажите дату выдачи аванса")
+        if _advance_date(pay_date, "Укажите дату выплаты зарплаты") < issued:
+            raise ValueError("Дата выплаты зарплаты не может быть раньше выдачи аванса")
+        cents = _cents(amount)
+        basis, reason = str(basis or "").strip(), str(reason or "").strip()
+        if len(reason) > 300:
+            raise ValueError("Укажите причину исправления до 300 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(_ADVANCE_SELECT + " AND i.id=?", (org, item_id)).fetchone()
+            if not row:
+                raise ValueError("Выберите аванс, записанный вручную")
+            if row["stopped"]:
+                raise ValueError("Аванс уже изменён или отменён. Обновите журнал.")
+            old = _advance(row)
+            if (issued_on, month, pay_date, cents, channel, basis) == (
+                    old["issued_on"], old["since"], old["pay_date"], old["cents"], old["type_id"], old["basis"]):
+                raise ValueError("В авансе нет изменений")
+            new_id = _insert_advance(conn, org, old["employee"], old["name"], actor, issued_on=issued_on,
+                                     month=month, day=old["pay_day"], cents=cents, channel=channel, basis=basis,
+                                     allow_duplicate=allow_duplicate, replacing=item_id)
+            conn.execute("INSERT INTO shift_pay_stops(item,since,actor) VALUES(?,?,?)",
+                         (item_id, old["since"], actor))
+            conn.execute("INSERT INTO shift_advance_edits(item,previous_id,pay_date,reason) VALUES(?,?,?,?)",
+                         (new_id, item_id, pay_date, reason))
+            return new_id
+
+    def advance_history(self, token, org, item_id):
+        self._manager(token, org)
+        if type(item_id) is not int:
+            raise ValueError("Выберите аванс")
+        # A stale selection still opens the entire chain, including corrections made by another operator.
+        with self.journal._connection() as conn:
+            history = [_advance(row) for row in conn.execute("""
+                WITH RECURSIVE versions(id) AS (
+                    SELECT id FROM shift_pay_items WHERE id=? AND org=?
+                    UNION SELECT e.previous_id FROM shift_advance_edits e JOIN versions v ON e.item=v.id
+                    UNION SELECT e.item FROM shift_advance_edits e JOIN versions v ON e.previous_id=v.id
+                )
+                """ + _ADVANCE_SELECT + " AND i.id IN (SELECT id FROM versions) ORDER BY i.id", (item_id, org, org))]
+        if not history:
+            raise ValueError("Выберите аванс, записанный вручную")
+        return history
 
     def import_payments(self, token, org, month, content, *, include_writs=False, expected=None, selected=None):
         user = self._manager(token, org)
@@ -766,9 +855,11 @@ class MonthlyPayroll:
         actor = self._manager(token, org)["username"]
         period(month)
         with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if not conn.execute(
-                """SELECT 1 FROM shift_pay_items WHERE id=? AND org=? AND since<=?
-                AND (until_month='' OR until_month>=?)""",
+                """SELECT 1 FROM shift_pay_items i WHERE id=? AND org=? AND since<=?
+                AND (until_month='' OR until_month>=?)
+                AND NOT EXISTS(SELECT 1 FROM shift_advance_edits WHERE previous_id=i.id)""",
                 (item, org, month, month),
             ).fetchone():
                 raise ValueError("Операция не действует в выбранном месяце")
@@ -964,11 +1055,10 @@ class MonthlyPayroll:
                       for r in conn.execute("""SELECT * FROM shift_pay_prints WHERE id IN (
                           SELECT max(id) FROM shift_pay_prints WHERE org=? AND month=? GROUP BY pay_day)""",
                           (org, month))}
-            advances = [] if only_employee else [dict(r) for r in conn.execute("""
-                SELECT i.id,i.employee,i.name,i.issued_on,i.pay_day,i.cents,i.label,i.since,i.actor,i.basis,
-                       EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since) AS stopped
-                FROM shift_pay_items i WHERE org=? AND issued_on BETWEEN ? AND ? AND type_id IN ('advance','card_advance')
-                ORDER BY issued_on DESC,id DESC
+            advances = [] if only_employee else [_advance(r) for r in conn.execute(_ADVANCE_SELECT + """
+                AND i.issued_on BETWEEN ? AND ?
+                AND NOT EXISTS(SELECT 1 FROM shift_advance_edits WHERE previous_id=i.id)
+                ORDER BY i.issued_on DESC,i.id DESC
                 """, (org, str(first), str(first.replace(day=days_count))))]
             norm = conn.execute(
                 "SELECT id,days FROM shift_pay_norms WHERE org=? AND month=? ORDER BY id DESC LIMIT 1",
@@ -1102,6 +1192,7 @@ class MonthlyPayroll:
                     """SELECT i.*,EXISTS(SELECT 1 FROM shift_pay_stops s
                 WHERE s.item=i.id AND s.since<=?) AS stopped FROM shift_pay_items i
                 WHERE org=? AND since<=? AND (until_month='' OR until_month>=?)
+                    AND NOT EXISTS(SELECT 1 FROM shift_advance_edits WHERE previous_id=i.id)
                     AND (? IS NULL OR employee=?) ORDER BY id""",
                     (month, org, month, month, only_employee, only_employee),
                 )
