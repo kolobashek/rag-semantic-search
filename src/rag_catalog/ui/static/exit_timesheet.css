@@ -1,0 +1,38 @@
+.rag-exit-sheet :is(th,td):not(.st-person,.st-total) { min-width: 33px; }
+@media (min-width: 761px) {
+  .rag-exit-sheet { --st-name-width: clamp(196px, 17vw, 276px); --st-total-width: 69px; }
+}
+.rag-exit-shifts .q-btn { padding-inline: 12px; }
+.rag-exit-sheet tbody tr { height: 54px; }
+.rag-exit-sheet .ex-mark {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: var(--rag-muted);
+  cursor: pointer;
+}
+.rag-exit-sheet .ex-mark[aria-checked=true] { color: var(--rag-action); }
+.rag-exit-sheet .st-approved .ex-mark[aria-checked=true] { color: var(--st-saved); }
+.rag-exit-sheet .ex-mark[aria-disabled=true] { cursor: help; }
+.rag-exit-sheet .ex-mark:hover { background: var(--st-focus); }
+.rag-exit-sheet .ex-mark:focus {
+  outline: 2px solid var(--rag-action);
+  outline-offset: -2px;
+}
+.rag-exit-sheet .ex-mark small {
+  position: absolute;
+  left: 4px;
+  top: 0;
+  font-size: 11px;
+  font-weight: 700;
+}
+.rag-exit-sheet .ex-mark small.ex-other { top: auto; bottom: 1px; color: var(--rag-muted); }
+@media (max-width: 760px) {
+  .rag-exit-sheet :is(th,td):not(.st-person,.st-total) { min-width: 46px; }
+}

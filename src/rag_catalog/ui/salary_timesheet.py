@@ -18,10 +18,10 @@ class SalaryGrid(Element, component="static/salary_timesheet.js"):
     """Keep edits, keyboard navigation and totals local until explicit submission."""
 
 
-async def _discard_changes():
+async def _discard_changes(message="Введённые часы будут потеряны. Продолжить?"):
     with ui.dialog() as prompt, ui.card():
         ui.label("Несохранённые изменения").classes("text-lg")
-        ui.label("Введённые часы будут потеряны. Продолжить?")
+        ui.label(message)
         with ui.row().classes("w-full justify-end"):
             ui.button("Вернуться к табелю", on_click=lambda: prompt.submit(False)).props("flat no-caps")
             ui.button("Отменить изменения", on_click=lambda: prompt.submit(True)).props("no-caps color=negative")
@@ -157,7 +157,7 @@ async def show_salary_timesheet(journal, call, report, scope, when):
             ui.label("Табель окладников").classes("rag-page-title grow")
             close = ui.button("Закрыть", icon="close", on_click=lambda: navigate(leave=True)).props("flat no-caps")
         ui.label("Здесь только сотрудники на окладе. Все способы оплаты видны в «Предварительном расчёте». "
-                 "Выходы по сменам смотрите в диспетчерской → Документы → Табель.").classes("rag-meta shrink-0")
+                 "Для оплаты за смену нажмите «Отметить выходы» рядом с кнопкой «Табель».").classes("rag-meta shrink-0")
         with ui.row().classes("w-full items-center gap-2 shrink-0"):
             toggle = ui.toggle({"month": "Месяц", "week": "Неделя"}, value=mode).props("dense no-caps")
             with ui.row().classes("items-center flex-nowrap gap-1"):

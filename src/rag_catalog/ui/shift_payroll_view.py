@@ -987,12 +987,14 @@ async def open_payroll(journal, call, report):
             save_buttons(modal, submit, "Сохранить ФИО")
         modal.open()
 
-    async def timesheet():
+    async def timesheet(*, exits=False):
+        from .exit_timesheet import show_exit_timesheet
         from .salary_timesheet import show_salary_timesheet
 
         scope, when = org.value, month.value
         try:
-            await show_salary_timesheet(journal, call, report, scope, when)
+            show = show_exit_timesheet if exits else show_salary_timesheet
+            await show(journal, call, report, scope, when)
             if not desk.is_deleted and (org.value, month.value) == (scope, when):
                 await refresh()
         except Exception as exc:
@@ -1255,6 +1257,7 @@ async def open_payroll(journal, call, report):
                     sort_order = ui.select(PRINT_ORDERS, label="Порядок печати", value="name").props(
                         "outlined dense").classes("w-64 max-w-full")
                     action("Табель", "calendar_month", timesheet)
+                    action("Отметить выходы", "event_available", lambda: timesheet(exits=True))
                     print_buttons = (
                         action("Комплект на утверждение", "print", lambda: document(mode="bundle"), primary=True),
                         action("Ведомость", "table_view", lambda: document()),
