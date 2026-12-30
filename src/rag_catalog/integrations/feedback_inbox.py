@@ -1,8 +1,9 @@
-"""Private, opt-in inbox for the owner's MAX and Telegram media."""
+"""Private, opt-in inbox for the owner's MAX and Telegram media and forwarded messages."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import tempfile
 import time
@@ -79,6 +80,38 @@ def _clean(value: str, limit: int) -> str:
     return str(value or "").replace("\x00", "").strip()[:limit]
 
 
+def _store(cfg, key, *, timestamp, forwarded, author, caption, kind, media=None, text=None):
+    now = int(time.time())
+    sent = timestamp if type(timestamp) is int else now
+    if sent > 10**12:
+        sent //= 1000
+    if not 0 < sent <= now + 86400:
+        sent = now
+    # Forwarded text is ready to read locally. Never queue it for recognition or model processing.
+    state, finished = ("done", now) if kind == "text" else ("queued", None)
+    with connect(cfg) as db:
+        db.execute("""INSERT INTO feedback(provider,sender,event,item,received,sent,forwarded,author,caption,kind,
+                                            media,recognized,state,finished)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,sender,event,item) DO NOTHING""",
+                   (*key, now, sent, int(forwarded), _clean(author, 200), _clean(caption, 4096), kind,
+                    media, text, state, finished))
+        return db.execute("SELECT id FROM feedback WHERE provider=? AND sender=? AND event=? AND item=?", key).fetchone()[0]
+
+
+def save_forwarded_text(cfg: dict, *, user: dict, provider: str, sender_id, event_id: str,
+                        author: str, text: str, timestamp, caption: str = "") -> int:
+    if not is_owner(cfg, user, provider, sender_id):
+        raise PermissionError("Недоступно")
+    text = _clean(text, 100_000)
+    if not text or not event_id:
+        raise ValueError("Нет текста или идентификатора пересылки")
+    if re.search(r"[?#&](?:token|start|verifier)=|/start\s+(?:login|link|invite|verify)_|"
+                 r"/(?:verify|recover|confirm_login)\s+|tglogin:", caption + "\n" + text, re.IGNORECASE):
+        raise ValueError("Отправьте сообщение без личной ссылки или кода входа.")
+    return _store(cfg, (provider, str(sender_id), event_id, 0), timestamp=timestamp, forwarded=True,
+                  author=author, caption=caption, kind="text", text=text)
+
+
 def enqueue(cfg: dict, *, user: dict, provider: str, sender_id, event_id: str, item: int, kind: str,
             filename: str, size: int | None, forwarded: bool, author: str, caption: str, timestamp, download) -> int:
     """Commit bytes before acknowledging. Never persist URLs, bot credentials or remote filenames."""
@@ -103,15 +136,5 @@ def enqueue(cfg: dict, *, user: dict, provider: str, sender_id, event_id: str, i
         raw = path.read_bytes()
     if not is_owner(cfg, user, provider, sender_id):
         raise PermissionError("Недоступно")
-    now = int(time.time())
-    sent = timestamp if type(timestamp) is int else now
-    if sent > 10**12:
-        sent //= 1000
-    if not 0 < sent <= now + 86400:
-        sent = now
     name = author if forwarded else user.get("display_name") or user["username"]
-    with connect(cfg) as db:
-        db.execute("""INSERT INTO feedback(provider,sender,event,item,received,sent,forwarded,author,caption,kind,media)
-                      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,sender,event,item) DO NOTHING""",
-                   (*key, now, sent, int(forwarded), _clean(name, 200), _clean(caption, 4096), kind, raw))
-        return db.execute(lookup, key).fetchone()[0]
+    return _store(cfg, key, timestamp=timestamp, forwarded=forwarded, author=name, caption=caption, kind=kind, media=raw)

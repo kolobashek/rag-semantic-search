@@ -529,6 +529,31 @@ def _feedback_media(msg: dict) -> tuple[str, str, dict] | None:
     return None
 
 
+def _feedback_event_id(chat_id: str, msg: dict, update_id: str) -> str:
+    if msg.get("message_id"):
+        return f"message:{chat_id}:{msg['message_id']}"
+    if update_id:
+        return f"update:{update_id}"
+    raise ValueError("Missing message identifier")
+
+
+def _receive_forwarded_text(token: str, cfg: dict, user: dict | None, chat_id: str, msg: dict, update_id: str) -> None:
+    if not feedback_inbox.is_owner(cfg, user, "telegram", chat_id):
+        return
+    try:
+        _, author = _feedback_author(msg)
+        number = feedback_inbox.save_forwarded_text(
+            cfg, user=user, provider="telegram", sender_id=chat_id,
+            event_id=_feedback_event_id(chat_id, msg, update_id), author=author, text=msg["text"],
+            timestamp=msg.get("date"),
+        )
+        answer = f"Принято для Codex №{number}."
+    except Exception as exc:
+        logger.warning("telegram_feedback_failed error=%s", type(exc).__name__)
+        answer = "Не удалось принять пересылку для Codex. Проверьте, нет ли личной ссылки или кода входа."
+    send_message(token, chat_id, answer)
+
+
 def _receive_feedback(token: str, cfg: dict, user: dict, chat_id: str, msg: dict, update_id: str) -> bool:
     caption = str(msg.get("caption") or "").strip()
     if caption.startswith(("/", "ob:")):
@@ -544,10 +569,9 @@ def _receive_feedback(token: str, cfg: dict, user: dict, chat_id: str, msg: dict
         kind, filename, media = info
         forwarded, author = _feedback_author(msg)
         size = media.get("file_size")
-        message_id = msg.get("message_id")
-        if not (message_id or update_id) or not media.get("file_id"):
+        if not media.get("file_id"):
             raise ValueError("Missing media identifier")
-        event_id = f"message:{chat_id}:{message_id}" if message_id else f"update:{update_id}"
+        event_id = _feedback_event_id(chat_id, msg, update_id)
 
         def download(path: Path, limit: int) -> int:
             # Only ask for a temporary file URL after the inbox has checked for duplicates.
@@ -1827,6 +1851,11 @@ def handle_update(token: str, auth_db: UserAuthDB, cfg: dict, update: dict) -> N
     user = get_authorized_telegram_user(auth_db, chat_id)
     _log_tg_auth_event(auth_db, chat_id=chat_id, event_type="telegram_message_received", ok=True)
     text = str(msg.get("text") or "").strip()
+    # Telegram puts the original author's words in text. Never interpret them as
+    # the private sender's login, command, onboarding reply or search request.
+    if text and any(k.startswith("forward_") for k in msg):
+        _receive_forwarded_text(token, cfg, user, chat_id, msg, event_id)
+        return
     if text.casefold() == "/start menu":
         text = "/menu"
     cmd = text.lower()

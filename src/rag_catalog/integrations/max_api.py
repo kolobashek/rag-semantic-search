@@ -156,15 +156,15 @@ def normalize_update(update: dict) -> MaxEvent | None:
                 forwarded = _object(link.get("message"))
                 contact = _message_contact(forwarded)
                 forwarded_files = _message_files(forwarded)
-                if forwarded_files:
+                forwarded_text = _string(forwarded.get("text")) if contact is None else ""
+                if forwarded_files or forwarded_text.strip():
                     author = _object(link.get("sender"))
                     forwarded_author = _string(author.get("name")).strip() or " ".join(
                         filter(None, (_string(author.get("first_name")), _string(author.get("last_name")))))
-                    forwarded_text = _string(forwarded.get("text"))
                 # MAX can omit the wrapper body when the message is only a forward.
                 # Keep the actor from message.sender; the forwarded sender is unrelated.
                 original_id = _string(forwarded.get("mid"))
-                if not identifier and (contact or forwarded_files) and original_id and timestamp is not None:
+                if not identifier and (contact or forwarded_files or forwarded_text.strip()) and original_id and timestamp is not None:
                     identifier = f"forward:{timestamp}:{original_id}"
     uid = user.get("user_id")
     if not identifier or type(uid) is not int or not 0 < uid < 2**63 or user.get("is_bot"):

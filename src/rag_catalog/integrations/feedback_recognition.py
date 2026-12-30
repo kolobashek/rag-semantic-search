@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -20,6 +21,8 @@ _MAX_SAMPLES = 600 * _RATE
 _MAX_PIXELS = 24_000_000
 _MAX_PNG = 32 * _MIB
 _FORMATS = "ogg,wav,flac,mp3,aac,amr,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
+_MSI_PACKAGE = re.compile(r"9426MICRO-STARINTERNATION\.MSICenter_[0-9]+(?:\.[0-9]+){3}_(x64|arm64|x86)__kzh8wxbdkxb8p", re.I)
+_MSI_DECODER = Path("DCv2/Coreliquid/ffmpeg.exe")
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -33,8 +36,41 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
+def _updated_ffmpeg(path: Path) -> Path | None:
+    """Rebind only the version of the configured Store decoder. Never search PATH."""
+    root = Path(os.environ.get("SystemRoot", ""))
+    if (os.name != "nt" or not root.is_absolute() or not path.is_absolute()
+            or not path.as_posix().lower().endswith("/" + _MSI_DECODER.as_posix().lower())):
+        return None
+    package = path.parents[2]
+    old = _MSI_PACKAGE.fullmatch(package.name)
+    if not old or package.parent.name.lower() != "windowsapps":
+        return None
+    shell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    query = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-AppxPackage -Name 9426MICRO-STARINTERNATION.MSICenter -ErrorAction Stop | "
+        "Where-Object { $_.PackageFamilyName -eq '9426MICRO-STARINTERNATION.MSICenter_kzh8wxbdkxb8p' "
+        "-and $_.Status -eq 'Ok' } | Select-Object -ExpandProperty InstallLocation"
+    )
+    try:
+        result = _run([str(shell), "-NoProfile", "-NonInteractive", "-Command", query], b"", 10)
+        locations = result.stdout.decode("utf-8-sig").strip().splitlines()
+    except (RuntimeError, UnicodeError):
+        return None
+    if result.returncode or len(locations) != 1:
+        return None
+    current = Path(locations[0])
+    match = _MSI_PACKAGE.fullmatch(current.name)
+    if not match or match[1].lower() != old[1].lower() or current.parent != package.parent:
+        return None
+    return current / _MSI_DECODER
+
+
 def _tool(settings: dict, key: str) -> str:
     path = Path(settings.get(key) or "")
+    if key == "ffmpeg" and path.is_absolute() and not path.is_file():
+        path = _updated_ffmpeg(path) or path
     if not path.is_absolute() or not path.is_file():
         raise RuntimeError("Missing local recognition dependency")
     return str(path)

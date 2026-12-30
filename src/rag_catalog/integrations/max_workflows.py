@@ -127,18 +127,24 @@ class MaxWorkflows:
             self._reply(event.user_id, str(exc))
 
     def _feedback_owner(self, event: MaxEvent, user: dict | None) -> bool:
+        linked_text = event.forwarded_text.strip() and not (event.files or event.audio or event.forwarded_files)
         return bool(
-            user and (event.audio or any(feedback_inbox.media_kind(f.kind, f.name)
-                                         for f in event.files + event.forwarded_files))
+            user and (linked_text or event.audio or any(feedback_inbox.media_kind(f.kind, f.name)
+                                                        for f in event.files + event.forwarded_files))
             and not event.callback_id and not event.contact
             and not event.text.lstrip().startswith(("/", "ob:"))
             and feedback_inbox.is_owner(self.cfg, user, "max", event.user_id)
         )
 
     def enqueue_feedback(self, event: MaxEvent, user: dict) -> list[int]:
-        """Queue private media without sending a bot response or running a caption."""
+        """Store private feedback without sending a bot response or running a caption."""
         if not self._feedback_owner(event, user):
             return []
+        if not (event.files or event.audio or event.forwarded_files):
+            return [feedback_inbox.save_forwarded_text(
+                self.cfg, user=user, provider="max", sender_id=event.user_id, event_id=event.event_id,
+                author=event.forwarded_author, text=event.forwarded_text, timestamp=event.timestamp, caption=event.text,
+            )]
         if re.search(r"[?#&](?:token|start|verifier)=|/start\s+(?:login|link|invite)_",
                      event.text + "\n" + event.forwarded_text, re.IGNORECASE):
             raise ValueError("Отправьте вложение без личной ссылки для входа.")
