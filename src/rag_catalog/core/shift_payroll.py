@@ -931,6 +931,8 @@ class MonthlyPayroll:
         by_trip = []
         exits = {}
         ordinary = set()
+        trip_shifts = {}
+        shift_documents = {}
         piecework = []
         rate_cache = {}
 
@@ -1023,6 +1025,10 @@ class MonthlyPayroll:
                 per_shift = _shift_price(p, terms, timed.get("work"))
                 if r["exit_only"] or "work" in payable or trips or lines:
                     _collect_exit(exits, ordinary, r, p, per_shift)
+                    if approved and not through:
+                        shift_key = r["employee"], r["work_date"], r["shift_number"]
+                        shift_documents.setdefault(shift_key, []).append(dict(
+                            shift_id=r["id"], bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"]))
                 # The personal method replaces ordinary work, not additional time types.
                 if p["method"] == "tariff" and approved and not per_shift:
                     p["piece"] += sum(line["amount"] for line in lines)
@@ -1061,6 +1067,7 @@ class MonthlyPayroll:
                             p["missing_trips"] += 1
                         else:
                             p["piece"] += amount
+                    trip_shifts[r["id"]] = r["shift_number"]
                     by_trip.append(dict(shift_id=r["id"], employee=r["employee"], name=p["name"], day=r["work_date"],
                                         bill=r["waybill_number"], equipment=r["equipment"], workplace=r["workplace"],
                                         trips=trips, status=r["status"], price=trip_price, amount=amount,
@@ -1185,6 +1192,13 @@ class MonthlyPayroll:
         # Keep the fingerprint of an existing statement unchanged until the first cash movement.
         exit_rows = list(exits.values())
         snapshot = _print_snapshot(people, items, hourly, by_trip, piecework + exit_rows)
+        # Extra context for the monthly UI must not change printed or early settlement snapshots.
+        if not through:
+            for row in by_trip:
+                row["shift_number"] = trip_shifts[row["shift_id"]]
+            for row in exit_rows:
+                if row["status"] == "approved" and row["amount"] is None:
+                    row["documents"] = shift_documents[row["employee"], row["day"], row["shift_number"]]
         # Display labels and group changes with the same pay must not invalidate previously printed slips.
         for employee, person_row in people.items():
             person_row.update(roster.fields(org, employee, month_end))

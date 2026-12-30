@@ -25,6 +25,7 @@ from rag_catalog.core.shift_payroll import (
 from rag_catalog.core.work_shifts import STATUS_LABELS
 
 from .list_table import ListTable
+from .payroll_issues import ESTIMATE_CELL, document_label, duration, estimate_cell, explain, payroll_issues
 from .salary_employment import SalaryEmploymentFields, edit_salary_employment
 from .shift_pay_import_view import payment_import
 from .shift_pay_reports import (
@@ -121,10 +122,12 @@ async def open_payroll(journal, call, report):
     data = {}
     version = 0
     all_rows = []
+    issues = {}
 
     def select_person():
         key = totals.selected[0]["employee"] if totals.selected else None
         person = data.get("people", {}).get(key)
+        reason_button.set_visibility(key in issues)
         slip.set_enabled(bool(person))
         early.set_enabled(bool(person))
         hiring.set_visibility(bool(person and person["salary"]))
@@ -335,11 +338,12 @@ async def open_payroll(journal, call, report):
         missing.set_visibility(bool(warnings))
 
     async def refresh():
-        nonlocal data, version, all_rows
+        nonlocal data, version, all_rows, issues
         version += 1
         request = version
         data = {}
         all_rows = []
+        issues = {}
         changed.clear()
         totals.rows = []
         totals.selected = []
@@ -381,6 +385,7 @@ async def open_payroll(journal, call, report):
             if request != version:
                 return
             data = result
+            issues = payroll_issues(data)
             names_button.set_visibility(data["can_name"])
             group_dates.set_visibility(any(
                 row["driver_group"] != data["people"][row["employee"]]["driver_group"]
@@ -487,10 +492,7 @@ async def open_payroll(journal, call, report):
                     credit=rub(p["credit"]),
                     debit=rub(p["debit"]),
                     voluntary=rub(p["voluntary"]),
-                    estimate="Разные ставки за смену" if p.get("shift_rate_conflict") else
-                    "Нет ставки за выход" if p["unpriced_exits"] else
-                    "Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
-                    else "Нет тарифа" if p["unpriced"] else rub(p["due"]),
+                    **estimate_cell(p, issues.get(k), version),
                     debt=rub(p["debt"]) if p["debt"] else "—",
                     early_paid=rub(p["early_paid"]) if p["early_paid"] else "—",
                     paid=rub(p["paid"]) if p["paid"] else "—",
@@ -739,14 +741,18 @@ async def open_payroll(journal, call, report):
             return
         key = hourly.selected[0]["id"]
         row = next(r for r in data["hourly"] if f"{r['shift_id']}:{r['component']}" == key)
+        edit_hourly_row(row)
+
+    def edit_hourly_row(row):
         scope = org.value
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label(f"{row['label']} · {short_date(row['day'])} · смена {row['shift_number']}").classes("text-lg")
-            ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
+            ui.label(f"{row['name']} · {duration(row['minutes'])}")
             if row["component"] == "repair":
                 ui.label(f"Должность на дату смены · {driver_group_label(row)}")
                 ui.label(f"Источник ставки · {rate_source(row)}").classes("rag-meta")
-            ui.label(row["equipment"])
+            ui.label(document_label(row)).classes("text-sm")
+            ui.label("Ручная ставка действует только для этой строки смены.").classes("rag-meta")
             mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
             value = ui.number("Ставка за час, ₽", value=row["price"]/100 if row["price"] else None,
                               min=0.01, step=0.01)
@@ -807,12 +813,50 @@ async def open_payroll(journal, call, report):
         except Exception as exc:
             report(exc)
 
-    async def rate_editor(previous=None):
+    async def show_issues(key, request):
+        if not isinstance(key, str) or request != version or key not in issues:
+            return
+        if not any(r["employee"] == key for r in totals.props["rows"]):
+            return
+        reasons = issues[key]
         scope, when = org.value, month.value
-        initial = previous or {}
+        choice = await explain(data, key, reasons)
+        if not choice or desk.is_deleted:
+            return
+        if request != version or (scope, when) != (org.value, month.value):
+            ui.notify("Расчёт обновился. Откройте причины ещё раз.", type="warning")
+            return
+        code, index = choice
+        row = reasons[index]["row"]
+        if code == "price":
+            edit_hourly_row(row)
+        elif code == "rate":
+            preset = dict(since=row["day"], equipment=row["equipment"], workplace=row["workplace"])
+            if "component" in row:
+                preset.update(code=row["component"], target="pay")
+                if row["component"] == "repair":
+                    preset["driver_group"] = row["driver_group"]
+                    preset["driver_group_name"] = row["driver_group_name"]
+            else:
+                preset["formula"] = "trip"
+            await rate_editor(preset=preset)
+        elif code == "positions":
+            await driver_groups()
+        elif code == "rates":
+            tabs.set_value(rates_tab)
+        elif code == "norm":
+            calendar_editor()
+
+    async def selected_issues():
+        if totals.selected:
+            await show_issues(totals.selected[0]["employee"], version)
+
+    async def rate_editor(previous=None, *, preset=None):
+        scope, when = org.value, month.value
+        initial = previous or preset or {}
         kinds = {k: v for k, v in data["time_types"].items() if not v["archived"] and (v["pay"] or v["bill"])}
         editing_trip = "formula" in initial
-        if previous and not editing_trip and (previous["code"] not in kinds or not kinds[previous["code"]][previous["target"]]):
+        if initial and not editing_trip and (initial["code"] not in kinds or not kinds[initial["code"]][initial["target"]]):
             ui.notify("Сначала включите назначение в видах времени", type="warning")
             return
         try:
@@ -825,6 +869,8 @@ async def open_payroll(journal, call, report):
             return
         with ui.dialog() as modal, ui.card().classes("w-full max-w-md"):
             ui.label("Изменить тариф" if previous else "Новый тариф").classes("text-lg")
+            if preset:
+                ui.label("Тариф действует с выбранной даты для всех подходящих смен. Проверьте условия перед сохранением.").classes("rag-meta")
             mode = ui.toggle({"time": "Время", "trip": TRIP_WORK, "other": "Другой вид"},
                              value="time" if kinds and not editing_trip else "trip").props("no-caps").classes("w-full")
             with ui.column().classes("w-full gap-2") as time_options:
@@ -927,7 +973,7 @@ async def open_payroll(journal, call, report):
                     trip = mode.value == "trip"
                     if trip:
                         fields.update(formula=formula.value, quota=quota.value, bonus=bonus.value)
-                        if editing_trip and since.value == initial["since"]:
+                        if previous and editing_trip and since.value == initial["since"]:
                             fields.update(previous=initial["id"], revision=initial["revision"])
                     await call(journal.add_rate, organization_id=scope, work=TRIP_WORK if trip else work.value,
                                unit="trip" if trip else unit.value, **fields)
@@ -1304,6 +1350,7 @@ async def open_payroll(journal, call, report):
                         ),
                         rows=[],
                         row_key="employee",
+                        cell_templates={"estimate": ESTIMATE_CELL},
                         group_by=DRIVER_GROUP[0],
                         selection="single",
                         on_select=select_person,
@@ -1313,7 +1360,12 @@ async def open_payroll(journal, call, report):
                     .classes("w-full")
                 )
                 totals.on_filter_change(summarize_people)
+                totals.on("payissue", lambda e: show_issues(*e.args)
+                          if isinstance(e.args, list) and len(e.args) == 2 else None)
+                totals.on_edit(selected_issues)
                 with totals.selection_bar():
+                    reason_button = ui.button("Почему не рассчитано", icon="info_outline",
+                                              on_click=selected_issues).props("no-caps outline")
                     record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
                     early = ui.button("Рассчитать на дату", icon="event_available", on_click=early_editor).props(
                         "outline no-caps").tooltip("Расчёт при увольнении и досрочные выплаты")

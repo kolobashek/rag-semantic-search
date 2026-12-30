@@ -78,7 +78,7 @@ _GROUPED_BODY = """
   <q-td v-if="props.selected !== undefined" auto-width>
     <q-checkbox v-model="props.selected" aria-label="Выбрать строку" />
   </q-td>
-  <q-td v-for="col in props.cols" :key="col.name" :props="props">{{ col.value }}</q-td>
+  <q-td v-for="col in props.cols" :key="col.name" :props="props"><!-- cells --></q-td>
 </q-tr>
 """
 
@@ -86,7 +86,8 @@ _GROUPED_BODY = """
 class ListTable(ui.table):
     """Store the source on the server. Quasar receives just the visible, sorted page."""
 
-    def __init__(self, *, rows, columns, pagination=None, row_key=None, on_select=None, group_by=None, **kwargs):
+    def __init__(self, *, rows, columns, pagination=None, row_key=None, on_select=None, group_by=None,
+                 cell_templates=None, **kwargs):
         self._source = []
         self._filters = {}
         self._order = []
@@ -108,6 +109,15 @@ class ListTable(ui.table):
         if on_select:
             self.on_select(on_select)
         self.add_slot("header-cell", _HEADER)
+        # A grouped body replaces Quasar's body-cell slots. Use the same row template in both modes.
+        cells = "{{ col.value }}"
+        for field, content in (cell_templates or {}).items():
+            if not re.fullmatch(r"[a-zA-Z0-9_]+", field):
+                raise ValueError("Invalid column key")
+            self.add_slot("body-cell-" + field, f'<q-td :props="props">{content}</q-td>')
+            cells = (f"""<template v-if="col.name === '{field}'">{content}</template>"""
+                     f"<template v-else>{cells}</template>")
+        self._grouped_body = _GROUPED_BODY.replace("<!-- cells -->", cells)
         self.on("filtercolumn", lambda e: self._filter_menu(e.args))
         self.on("ordercolumn", lambda e: self._sort(e.args))
         with self.add_slot("top"):
@@ -221,7 +231,7 @@ class ListTable(ui.table):
         if self._group_switch is not None:
             self._group_switch.set_value(key == self._group_field)
         if key:
-            self.add_slot("body", _GROUPED_BODY)
+            self.add_slot("body", self._grouped_body)
         else:
             self.slots.pop("body", None)
             if self.columns:
