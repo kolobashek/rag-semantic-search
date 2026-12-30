@@ -42,6 +42,7 @@ from .shift_pay_reports import (
     short_month,
     trip_label,
 )
+from .shift_settlement import open_settlement
 
 DRIVER_GROUP = ("driver_group_name", "Должность")
 ALL_GROUPS = "Все должности"
@@ -125,10 +126,12 @@ async def open_payroll(journal, call, report):
         key = totals.selected[0]["employee"] if totals.selected else None
         person = data.get("people", {}).get(key)
         slip.set_enabled(bool(person))
+        early.set_enabled(bool(person))
         hiring.set_visibility(bool(person and person["salary"]))
         record.set_enabled(bool(person and person["balance"]))
         record.set_text("Записать возврат" if person and person["debt"] else
-                        "Записать доплату" if person and person["paid"] and person["due"] else "Записать выдачу")
+                        "Записать доплату" if person and (person["paid"] or person["early_paid"]) and person["due"]
+                        else "Записать выдачу")
 
     def summarize_cash():
         paid = returned = 0
@@ -156,10 +159,12 @@ async def open_payroll(journal, call, report):
         print_scope.set_text(f"В печать войдут сотрудники со всех страниц по фильтрам · {len(group)} из {len(totals.rows)}"
                              if group else "Нет сотрудников для печати. Проверьте день выплаты и фильтры.")
         due = sum(p["due"] or 0 for p in group)
+        early_total = sum(p["early_paid"] for p in group)
         debt = sum(p["debt"] or 0 for p in group)
         count = sum(p["due"] is None for p in group)
         exits = exit_counts(group)
         balance_summary.set_text(f"Осталось выдать: {rub(due)} ₽ · Долг сотрудников: {rub(debt)} ₽"
+                                 + (f" · Уже учтено досрочно {rub(early_total)} ₽" if early_total else "")
                                  + (f" · Не рассчитано: {count}" if count else "")
                                  + (f" · {exits}" if exits else ""))
 
@@ -464,7 +469,8 @@ async def open_payroll(journal, call, report):
                     day=p["pay_day"] or 0,
                     name=p["name"],
                     driver_group_name=driver_group_label(p),
-                    payday=p["pay_date"] if p["pay_date"] else "Проверить даты" if p["day_conflict"] else "Уточнить",
+                    payday="Выплачено" if p["early_paid"] and p["balance"] == 0 else
+                    p["pay_date"] if p["pay_date"] else "Проверить даты" if p["day_conflict"] else "Уточнить",
                     approved=f"{p['minutes'] / 60:g}",
                     pending=f"{p['pending'] / 60:g}",
                     repairs=f"{(p['repair_minutes'] + p['pending_repair']) / 60:g}",
@@ -486,6 +492,7 @@ async def open_payroll(journal, call, report):
                     "Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
                     else "Нет тарифа" if p["unpriced"] else rub(p["due"]),
                     debt=rub(p["debt"]) if p["debt"] else "—",
+                    early_paid=rub(p["early_paid"]) if p["early_paid"] else "—",
                     paid=rub(p["paid"]) if p["paid"] else "—",
                     returned=rub(p["returned"]) if p["returned"] else "—",
                     settlement=settlement_status(p),
@@ -538,6 +545,12 @@ async def open_payroll(journal, call, report):
             ui.button("Отмена", on_click=modal.close).props("flat")
             save = ui.button(label, icon="save", on_click=submit)
         modal.on("hide", modal.delete)
+
+    async def early_editor():
+        if totals.selected and data:
+            key = totals.selected[0]["employee"]
+            await open_settlement(service, call, report, org.value, month.value, key, data["people"][key],
+                                  organizations[org.value], refresh)
 
     def cash_editor():
         if not totals.selected or not data:
@@ -1054,6 +1067,9 @@ async def open_payroll(journal, call, report):
                     label="Вид операции",
                     with_input=True,
                 ).classes("w-full")
+                ui.label("Эта операция увеличит начисления. Для записи уже выплаченной суммы выберите сотрудника "
+                         "в «Предварительном расчёте» и нажмите «Рассчитать на дату».").classes(
+                    "text-warning text-sm").bind_visibility_from(kind, "value", backward=lambda k: k == "termination")
                 amount = ui.input("Сумма, ₽").props("inputmode=decimal").classes("w-full")
                 basis = ui.input("Основание / документ").props("maxlength=300").classes("w-full")
                 monthly = ui.checkbox("Повторять ежемесячно")
@@ -1257,6 +1273,7 @@ async def open_payroll(journal, call, report):
                                 DRIVER_GROUP,
                                 ("settlement", "Состояние"),
                                 ("estimate", "К выдаче, ₽"),
+                                ("early_paid", "Досрочно всего, ₽"),
                                 ("paid", "Выдано наличными, ₽"),
                                 ("debt", "Долг, ₽"),
                                 ("returned", "Возвращено, ₽"),
@@ -1295,6 +1312,8 @@ async def open_payroll(journal, call, report):
                 totals.on_filter_change(summarize_people)
                 with totals.selection_bar():
                     record = ui.button("Записать выдачу", icon="payments", on_click=cash_editor).props("no-caps")
+                    early = ui.button("Рассчитать на дату", icon="event_available", on_click=early_editor).props(
+                        "outline no-caps").tooltip("Расчёт при увольнении и досрочные выплаты")
                     hiring = ui.button("Трудоустройство", icon="work", on_click=edit_employment).props("flat no-caps")
                     slip = ui.button("Квиток", icon="receipt_long",
                                      on_click=lambda: document(totals.selected[0]["employee"]) if totals.selected else None

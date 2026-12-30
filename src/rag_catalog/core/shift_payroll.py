@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import uuid4
 
-from . import driver_groups, shift_pay_import, shift_time
+from . import driver_groups, shift_pay_import, shift_settlements, shift_time
 from .roles import can_use_payroll
 from .shift_operations import (
     HOURLY,
@@ -109,6 +109,7 @@ def migrate(conn):
             conn.execute(f"ALTER TABLE shift_pay_items ADD COLUMN {column} {definition}")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS shift_receipt_key ON shift_pay_items(org,receipt_key)")
     conn.execute("CREATE INDEX IF NOT EXISTS shift_advance_date ON shift_pay_items(org,issued_on)")
+    shift_settlements.migrate(conn)
     if "method" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_salaries)")}:
         conn.execute("""ALTER TABLE shift_salaries ADD COLUMN method TEXT NOT NULL DEFAULT 'salary'
                         CHECK(method IN ('salary','hour','trip','tariff'))""")
@@ -721,6 +722,11 @@ class MonthlyPayroll:
                     AND import_row IS NOT NULL AND NOT EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since)
                     """, (org, employee, month, type_id)).fetchone():
                 raise ValueError("Сумма уже учтена из 1С. Сверьте запись в начислениях и удержаниях.")
+            if type_id == "card_salary" and any(
+                not r["voided"] and r["channel"] == "card" and r["cents"] == cents
+                for r in shift_settlements.history(conn, org, month, employee)
+            ):
+                raise ValueError("Эта сумма уже учтена на карту при досрочном расчёте")
             label, kind = options[type_id]
             if bps and kind not in ("debit", "voluntary"):
                 raise ValueError("Процент от начисленного заработка применяется только к удержанию или взносу")
@@ -834,7 +840,7 @@ class MonthlyPayroll:
                 and row["cents"] == cents and (row["kind"] == "refund") == refund for row in sheet["cash"]
             ):
                 raise DuplicateCash("Такая сумма уже записана на эту дату. Проверьте повторную операцию.")
-            kind = "refund" if refund else "supplement" if p["paid"] else "payment"
+            kind = "refund" if refund else "supplement" if p["paid"] or p["early_paid"] else "payment"
             return conn.execute("""INSERT INTO shift_pay_cash
                     (org,month,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,receipt_key)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -858,10 +864,68 @@ class MonthlyPayroll:
         user = self._manager(token, org)
         return dict(self._calculate(org, month), can_name=self._can_name(user))
 
-    def _calculate(self, org, month, *, transaction=None):
+    def settlement_preview(self, token, org, month, employee, cutoff):
+        """Preview earned work through cutoff, crediting all payments already posted to the month."""
+        self._manager(token, org)
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN")
+            return self._settlement(conn, org, month, employee, cutoff)
+
+    def _settlement(self, conn, org, month, employee, cutoff):
+        period(month)
+        shift_settlements.validate_scope(month, employee, cutoff)
+        sheet = self._calculate(org, month, transaction=conn, only_employee=employee, through=cutoff)
+        if employee not in sheet["people"]:
+            raise ValueError("Сотрудника нет в расчёте за этот месяц")
+        # A concurrent shift, correction, deduction or payment must invalidate the preview.
+        payload = json.dumps([org, month, employee, sheet], sort_keys=True, ensure_ascii=False)
+        sheet["expected"] = hashlib.sha256(payload.encode()).hexdigest()
+        return sheet
+
+    def record_settlement(self, token, org, month, employee, cutoff, paid_on, amount, *,
+                          channel, expected, receipt_key, basis=""):
+        actor = self._manager(token, org)["username"]
+        period(month)
+        shift_settlements.validate_scope(month, employee, cutoff)
+        try:
+            paid = date.fromisoformat(paid_on)
+            if paid.isoformat() != paid_on or paid_on < cutoff or paid > date.today():
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError("Укажите фактическую дату выплаты со дня увольнения по сегодня") from None
+        if channel not in ("cash", "card"):
+            raise ValueError("Выберите способ выплаты")
+        if not isinstance(receipt_key, str) or not receipt_key.strip() or len(receipt_key) > 64:
+            raise ValueError("Откройте расчёт на дату заново")
+        cents = _cents(amount)
+        basis = str(basis or "").strip()
+        if len(basis) > 300:
+            raise ValueError("Укажите основание до 300 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = shift_settlements.existing(conn, org, month, employee, cutoff, actor, receipt_key,
+                                                  channel, paid_on, cents, basis)
+            if previous is not None:
+                return previous
+            sheet = self._settlement(conn, org, month, employee, cutoff)
+            if not expected or sheet["expected"] != expected:
+                raise ValueError("Расчёт или выплаты изменились. Обновите расчёт на дату и проверьте остаток")
+            return shift_settlements.book(conn, org, month, employee, sheet, actor, receipt_key, channel,
+                                          paid_on, cents, basis)
+
+    def saved_settlement(self, token, org, month, settlement_id):
+        self._manager(token, org)
+        period(month)
+        if type(settlement_id) is not int:
+            raise ValueError("Выберите сохранённый расчёт")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN")
+            return shift_settlements.saved(conn, org, month, settlement_id)
+
+    def _calculate(self, org, month, *, transaction=None, only_employee=None, through=None):
         first = period(month)
         days_count = calendar.monthrange(first.year, first.month)[1]
-        month_end = str(first.replace(day=days_count))
+        month_end = through or str(first.replace(day=days_count))
         people = {}
         hourly = []
         by_trip = []
@@ -888,18 +952,21 @@ class MonthlyPayroll:
             names = self._names(conn, org)
             roster = driver_groups.Roster(conn, [org], month_end)
             schedule = payment_days(conn, org, on=month_end, roster=roster)
+            settlements = shift_settlements.history(conn, org, month, only_employee)
             cash = [dict(r) for r in conn.execute("""
                 SELECT id,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,stamp,
                        void_reason,void_actor,void_stamp FROM shift_pay_cash
-                WHERE org=? AND month=? ORDER BY paid_on DESC,id DESC""", (org, month))]
-            prints = {r["pay_day"]: dict(id=r["id"], snapshot=json.loads(r["snapshot"]))
+                WHERE org=? AND month=? AND (? IS NULL OR employee=?) ORDER BY paid_on DESC,id DESC""",
+                (org, month, only_employee, only_employee))]
+            prints = {} if only_employee else {r["pay_day"]: dict(id=r["id"], snapshot=json.loads(r["snapshot"]))
                       for r in conn.execute("""SELECT * FROM shift_pay_prints WHERE id IN (
                           SELECT max(id) FROM shift_pay_prints WHERE org=? AND month=? GROUP BY pay_day)""",
                           (org, month))}
-            advances = [dict(r) for r in conn.execute("""
+            advances = [] if only_employee else [dict(r) for r in conn.execute("""
                 SELECT i.id,i.employee,i.name,i.issued_on,i.pay_day,i.cents,i.label,i.since,i.actor,i.basis,
                        EXISTS(SELECT 1 FROM shift_pay_stops WHERE item=i.id AND since<=i.since) AS stopped
-                FROM shift_pay_items i WHERE org=? AND issued_on BETWEEN ? AND ? ORDER BY issued_on DESC,id DESC
+                FROM shift_pay_items i WHERE org=? AND issued_on BETWEEN ? AND ? AND type_id IN ('advance','card_advance')
+                ORDER BY issued_on DESC,id DESC
                 """, (org, str(first), str(first.replace(day=days_count))))]
             norm = conn.execute(
                 "SELECT id,days FROM shift_pay_norms WHERE org=? AND month=? ORDER BY id DESC LIMIT 1",
@@ -911,21 +978,32 @@ class MonthlyPayroll:
                 else [480 if first.replace(day=d).weekday() < 5 else 0 for d in range(1, days_count + 1)]
             )
             for r in conn.execute(
-                """SELECT * FROM shift_salaries WHERE org=? AND since<=? ORDER BY since,id""", (org, month)
+                """SELECT * FROM shift_salaries WHERE org=? AND since<=? AND (? IS NULL OR employee=?)
+                   ORDER BY since,id""", (org, month, only_employee, only_employee)
             ):
                 method = _method(r)
                 person(r["employee"], r["name"]).update(
                     method=method, rate=r["cents"] or None, since=r["since"], pay_revision=r["id"],
                     salary=r["cents"] if method == "salary" else 0)
+            approved_count = pending_count = later_count = 0
+            attendance = []
             for r in conn.execute(
                 """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,exit_only,
                           entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count,time_lines,cargo_lines FROM shifts
                 WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ? AND employee NOT LIKE 'unresolved:%'
-                ORDER BY work_date,shift_number,id""",
-                (org, str(first), str(first.replace(day=days_count))),
+                AND (? IS NULL OR employee=?) ORDER BY work_date,shift_number,id""",
+                (org, str(first), str(first.replace(day=days_count)), only_employee, only_employee),
             ):
                 p = person(r["employee"], r["employee_name"])
                 approved = r["status"] == "approved"
+                if through:
+                    if r["work_date"] > through:
+                        later_count += 1
+                        continue
+                    approved_count += int(approved)
+                    pending_count += int(not approved)
+                    attendance.append(dict(id=r["id"], revision=r["revision"], day=r["work_date"],
+                                           shift_number=r["shift_number"], status=r["status"]))
                 payable = {v["code"]: v for v in shift_time.lines(r) if v["pay"]}
                 for code, line in payable.items():
                     target = p if code == "work" else p["other_time"].setdefault(
@@ -1016,8 +1094,9 @@ class MonthlyPayroll:
                 for r in conn.execute(
                     """SELECT i.*,EXISTS(SELECT 1 FROM shift_pay_stops s
                 WHERE s.item=i.id AND s.since<=?) AS stopped FROM shift_pay_items i
-                WHERE org=? AND since<=? AND (until_month='' OR until_month>=?) ORDER BY id""",
-                    (month, org, month, month),
+                WHERE org=? AND since<=? AND (until_month='' OR until_month>=?)
+                    AND (? IS NULL OR employee=?) ORDER BY id""",
+                    (month, org, month, month, only_employee, only_employee),
                 )
             ]
             for r in items:
@@ -1027,17 +1106,16 @@ class MonthlyPayroll:
                     p[r["kind"]] += r["cents"]
                     if r["pay_day"]:
                         p["receipt_days"].add(r["pay_day"])
-            types = self.types(conn, org)
-            time_types = shift_time.kinds(conn, org)
-            employment = (_employment_periods(conn, org, first=str(first), last=month_end)
-                          if any(p["salary"] for p in people.values()) else {})
-            time_rates = [dict(r) for r in conn.execute("""SELECT * FROM shift_time_rates WHERE id IN (
+            types = {} if only_employee else self.types(conn, org)
+            time_types = {} if only_employee else shift_time.kinds(conn, org)
+            employment = _employment_periods(conn, org, first=str(first), last=month_end)
+            time_rates = [] if only_employee else [dict(r) for r in conn.execute("""SELECT * FROM shift_time_rates WHERE id IN (
                 SELECT max(id) FROM shift_time_rates WHERE org=? AND since<=?
                 GROUP BY code,target,equipment,workplace,driver_group,since) ORDER BY since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
             for rate in time_rates:
                 rate["driver_group_name"] = roster.names.get(rate["driver_group"], "")
-            rates = [dict(r) for r in conn.execute("""SELECT id,revision,formula,quota,bonus,work,unit,equipment,workplace,since,kopecks FROM shift_rates
+            rates = [] if only_employee else [dict(r) for r in conn.execute("""SELECT id,revision,formula,quota,bonus,work,unit,equipment,workplace,since,kopecks FROM shift_rates
                 WHERE organization_id=? AND since<=? ORDER BY work,since DESC,id DESC""",
                 (org, str(first.replace(day=days_count))))]
         # A paid employee must remain visible even if the last earning was subsequently cancelled.
@@ -1117,7 +1195,14 @@ class MonthlyPayroll:
             person_row["per_shift"] = bool(person_row["method"] == "shift" or person_row["exits"] or person_row["pending_exits"] or
                 (person_row["method"] == "tariff" and roster.terms(person_row["driver_group"], month_end)["per_shift"]))
             person_row["driver_title"] = roster.titles.get(person_row["driver_group"], "")
-            person_row["employment_periods"] = employment.get(employee, []) if person_row["salary"] else []
+            person_row["employment_periods"] = employment.get(employee, [])
+            person_row.update(early_paid=0, early_cutoff="")
+        # The amounts are already in cash_lines or card_salary. This is display metadata only.
+        for r in settlements:
+            if not r["voided"]:
+                p = people[r["employee"]]
+                p["early_paid"] += r["cents"]
+                p["early_cutoff"] = max(p["early_cutoff"], r["cutoff"])
         for row in (*hourly, *by_trip, *exit_rows, *items, *cash, *advances):
             row.update(roster.fields(org, row["employee"], row.get("day", month_end)))
         for p in people.values():
@@ -1125,11 +1210,18 @@ class MonthlyPayroll:
             p["paid"] = sum(amount for _, _, kind, amount in lines if kind != "refund")
             p["returned"] = sum(amount for _, _, kind, amount in lines if kind == "refund")
             p["balance"] = None if p["due"] is None else p["due"] - p["debt"]
-        return dict(people=people, items=items, advances=advances, cash=cash, piecework=piecework, prints=prints,
+        sheet = dict(people=people, items=items, advances=advances, cash=cash, piecework=piecework, prints=prints,
                     snapshot=snapshot,
                     days=days, norm_id=norm["id"] if norm else None,
                     types=types, rates=rates, hourly=hourly, by_trip=by_trip, exits=exit_rows,
-                    time_types=time_types, time_rates=time_rates)
+                    time_types=time_types, time_rates=time_rates, settlements=settlements)
+        if through:
+            later_paid = sum(r["cents"] for r in cash if r["paid_on"] > through and not r["void_stamp"]
+                             and r["kind"] != "refund")
+            later_paid += sum(r["cents"] for r in items if not r["stopped"] and (r["issued_on"] or "") > through)
+            sheet.update(cutoff=through, attendance=attendance, approved_count=approved_count,
+                         pending_count=pending_count, later_count=later_count, later_paid=later_paid)
+        return sheet
 
     def prepare_statement(self, token, org, month, day, *, expected, previous):
         """Record a print revision, not an approval or a payment."""

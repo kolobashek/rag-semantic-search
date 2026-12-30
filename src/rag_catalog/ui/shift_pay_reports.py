@@ -9,6 +9,7 @@ from rag_catalog.core.shift_payroll import CASH_KINDS, GROUPS, PAY_METHODS
 
 PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО",
                 "driver_group": "По должности, затем ФИО"}
+PAYMENT_CHANNELS = {"cash": "наличными", "card": "на карту"}
 
 
 def trip_label(row):
@@ -43,7 +44,13 @@ def _table(headers, rows):
             + "".join(row(line) for line in rows) + "</tbody></table>")
 
 
+def _settled_early(p):
+    return bool(p.get("early_paid") and p["due"] == 0 and not p["debt"])
+
+
 def _paydate(p):
+    if _settled_early(p):
+        return "Выплачено"
     if p["pay_date"]:
         return short_date(p["pay_date"])
     return "Проверить даты" if p["day_conflict"] else "Уточнить"
@@ -55,7 +62,9 @@ def settlement_status(p):
     if p["debt"]:
         return "Долг сотрудника"
     if p["due"]:
-        return "К доплате" if p["paid"] else "К выдаче"
+        return "К доплате" if p["paid"] or p.get("early_paid") else "К выдаче"
+    if p.get("early_paid"):
+        return "Рассчитан досрочно"
     return "Рассчитан" if p["paid"] or p["returned"] else "Нет остатка"
 
 
@@ -100,7 +109,19 @@ def exit_counts(group):
     return " · ".join(counts)
 
 
-def _statement(group):
+def _early_notes(sheet):
+    """Payments are already included in the cash or card columns."""
+    notes = {}
+    for r in sheet.get("settlements", ()):
+        if r["voided"]:
+            continue
+        line = f'{short_date(r["paid_on"])} — {rub(r["cents"])} ₽ {PAYMENT_CHANNELS[r["channel"]]}'
+        notes.setdefault(r["employee"], []).append(line)
+    return {key: "Досрочно выплачено " + ", ".join(lines) for key, lines in notes.items()}
+
+
+def _statement(sheet, keys, notes):
+    group = [sheet["people"][key] for key in keys]
     fields = {
         "gross": "Начислено", "advance": "Аванс наличными¹", "card_advance": "Аванс на карту",
         "card_salary": "Зарплата на карту", "alimony": "Алименты", "other_debit": "Прочие удержания",
@@ -111,8 +132,8 @@ def _statement(group):
     if any(p["returned"] for p in group):
         fields["returned"] = "Возврат"
     fields.update(due="К выдаче", debt="Долг")
-    rows = [[" · ".join(filter(None, (p["name"], p.get("driver_title"), exit_counts([p])))), _paydate(p),
-             *(rub(p[key]) for key in fields), ""] for p in group]
+    rows = [[" · ".join(filter(None, (p["name"], p.get("driver_title"), exit_counts([p]), notes.get(key)))), _paydate(p),
+             *(rub(p[field]) for field in fields), ""] for key, p in zip(keys, group)]
     ready = [p for p in group if p["due"] is not None]
     rows.append(["Итого по рассчитанным", len(ready), *(rub(sum(p[k] for p in ready)) for k in fields), ""])
     result = _table(["Сотрудник", "Выплата", *fields.values(), "Подпись"], rows)
@@ -131,11 +152,40 @@ def _statement(group):
             "<p class='sign'>Составил _____________________ &nbsp; Утверждаю _____________________ &nbsp; Дата ____________</p>")
 
 
-def _slip(sheet, employee):
+def _settlement_scope(sheet):
+    lines = ["Учтены все внесённые за месяц начисления, удержания и выплаты."]
+    if sheet.get("pending_count"):
+        lines.append(f'Неподтверждённые смены за период исключены ({sheet["pending_count"]}).')
+    if sheet.get("later_count"):
+        lines.append(f'Смены после даты увольнения исключены ({sheet["later_count"]}).')
+    if sheet.get("later_paid"):
+        lines.append(f'В том числе уже учтено {rub(sheet["later_paid"])} ₽ выплат после даты увольнения.')
+    return "<p>" + escape(" ".join(lines)) + "</p>"
+
+
+def _archived_payment(payment):
+    detail = f'{short_date(payment["paid_on"])} · {PAYMENT_CHANNELS[payment["channel"]]}'
+    if payment["basis"]:
+        detail += f' · {payment["basis"]}'
+    rows = [["Остаток до выплаты", "", rub(payment["before_cents"])]]
+    if payment["voided"]:
+        rows.append(["Запись выплаты отменена", detail, rub(payment["cents"])])
+    else:
+        rows.append(["Выплачено при увольнении", detail, rub(payment["cents"])])
+        rows.append(["Остаток после выплаты", "", rub(payment["before_cents"] - payment["cents"])])
+    return rows
+
+
+def _slip(sheet, employee, note):
     p = sheet["people"].get(employee)
     if not p:
         raise ValueError("Обновите расчёт и выберите сотрудника")
-    parts = [f'<h3>{escape(p["name"])} · выплата: {_paydate(p)}</h3>']
+    payday = ""
+    if not sheet.get("cutoff"):
+        payday = " · Рассчитан досрочно" if _settled_early(p) else f" · выплата: {_paydate(p)}"
+    parts = [f'<h3>{escape(p["name"])}{payday}</h3>']
+    if sheet.get("cutoff"):
+        parts.append(_settlement_scope(sheet))
     if p.get("driver_title"):
         parts.append(f'<p>Должность: {escape(p["driver_title"])}</p>')
     counts = exit_counts([p])
@@ -165,12 +215,19 @@ def _slip(sheet, employee):
         rows.append(["До расчёта наличными", "", rub(p["estimate"])])
         for _, when, kind, amount in p["cash_lines"]:
             rows.append([CASH_KINDS[kind], short_date(when), rub(amount)])
-    rows += [["К доплате" if p["paid"] and p["due"] else "К выдаче", "", rub(p["due"])],
-             ["Долг сотрудника", "", rub(p["debt"])]]
+    if payment := sheet.get("payment"):
+        if payment["employee"] != employee:
+            raise ValueError("Выберите расчёт этого сотрудника")
+        rows.extend(_archived_payment(payment))
+    else:
+        label = "К доплате" if p["due"] and (p["paid"] or p.get("early_paid")) else "К выдаче"
+        rows += [[label, "", rub(p["due"])], ["Долг сотрудника", "", rub(p["debt"])]]
     parts.append(_table(["Расчёт", "Вид", "Сумма, ₽"], rows))
+    if note:
+        parts.append(f"<p>{escape(note)}</p>")
     if p["due"] is None:
         parts.append("<p>Расчёт неполный. Проверьте норму, тарифы и рейсы.</p>")
-    if has_pending(p):
+    if has_pending(p) and not sheet.get("pending_count"):
         parts.append("<p>Есть неподтверждённые смены. Они не вошли в расчёт.</p>")
     exits = [r for r in sheet["exits"] if r["employee"] == employee and r["status"] == "approved"]
     if exits:
@@ -229,16 +286,24 @@ def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", o
     }[mode]
     version = f' · Ведомость №{sheet["print_id"]}' if sheet.get("print_id") else ""
     caption = f'{escape(org_name)} · {escape(short_month(month))} · Предварительный расчёт · рубли{version}'
+    slip_title = "Расчётный квиток"
+    if employee is not None and sheet.get("cutoff"):
+        slip_title = title = "Расчёт при увольнении"
+        status = "Архив расчёта" if sheet.get("payment") else "Предварительный расчёт"
+        caption = (f'{escape(org_name)} · С {short_date(month + "-01")} по {short_date(sheet["cutoff"])} '
+                   f'включительно · {status} · рубли')
+    notes = _early_notes(sheet)
     pages = []
     if employee is None and mode != "slips":
         scope = {-1: "Все сотрудники", 0: "День выплаты не определён"}.get(day, f"Выплата {day}-го")
         if employees is not None:
             scope = (scope + " · " if day != -1 else "") + f"По фильтрам · сотрудников {len(keys)}"
-        summary = _statement([sheet["people"][k] for k in keys])
+        summary = _statement(sheet, keys, notes)
         pages.append(f'<section class="summary"><h2>Сводная ведомость · {scope}</h2><p>{caption}</p>{summary}</section>')
     if employee is not None or mode in ("slips", "bundle"):
         for key in keys:
-            pages.append(f'<section class="slip"><h2>Расчётный квиток</h2><p>{caption}</p>{_slip(sheet, key)}</section>')
+            pages.append(f'<section class="slip"><h2>{slip_title}</h2><p>{caption}</p>'
+                         f'{_slip(sheet, key, notes.get(key))}</section>')
     body = "".join(pages)
     button = "" if preview else '<button onclick="window.print()">Печать</button>'
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title} · {escape(short_month(month))}</title>
