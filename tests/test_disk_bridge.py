@@ -562,3 +562,137 @@ def test_detect_only_active_nonempty_files_in_approved_roots(setup):
     assert result['counts']['source_missing_review'] == 2
     assert 'source_elsewhere' not in result['counts']
     assert not file.exists() and not empty.exists()
+
+
+@pytest.mark.parametrize('previous', ['matched_metadata', 'verified'])
+def test_matching_size_fallback_finds_bytes_despite_stale_registry_digest(setup, previous):
+    service, bridge, _, file = setup
+    second = file.with_name('other.xls')
+    second.write_bytes(b'changed')
+    os.utime(second, (1700000000, 1700000000))
+    service.import_missing_file_from_source(path='Shared/other.xls', source_path=str(second), apply=True)
+    bridge.run(apply=False)
+    with bridge.connect() as db:
+        db.execute("UPDATE entries SET outcome=? WHERE relative='other.xls'", (previous,))
+    second.write_bytes(file.read_bytes())
+    os.utime(second, (1700000000, 1700000000))
+    file.rename(file.parent.parent / 'outside')
+    result = bridge.run(apply=False)
+    assert result['counts'][previous] == 1
+    assert result['counts']['source_deleted_elsewhere'] == 1
+    assert result['content_check']['different_hint'] == 1
+    assert result['changes'] == [] and not file.exists()
+    assert contents(service, 'Shared/other.xls') == b'changed'
+    assert second.read_bytes() == b'initial'
+    with bridge.connect() as db:
+        assert db.execute("SELECT outcome FROM entries WHERE relative='report.txt'").fetchone()[0] == 'source_deleted'
+
+
+def test_full_tree_match_respects_empty_subfolders_and_never_restores(setup):
+    service, bridge, _, file = setup
+    old = file.parent / 'old'
+    (old / 'inner').mkdir(parents=True)
+    (old / 'empty').mkdir()
+    (old / 'inner' / 'a').write_bytes(b'first')
+    (old / 'b').write_bytes(b'second')
+    bridge.run(apply=True)
+    moved = old.rename(file.parent / 'new')
+    report = bridge.run(apply=True)
+    assert not report['errors']
+    assert report['counts']['folder_elsewhere'] == 2  # old + inner, never empty
+    assert report['counts']['folder_missing_review'] == 1
+    assert report['counts']['source_deleted_elsewhere'] == 2
+    assert not old.exists()
+    assert contents(service, 'Shared/old/inner/a') == b'first'
+    with bridge.connect() as db:
+        assert db.execute("SELECT count(*) FROM folders WHERE relative LIKE 'old%'").fetchone()[0] == 3
+    (moved / 'empty').rename(moved / 'different')
+    check = bridge.run(apply=False)
+    assert check['counts']['folder_elsewhere'] == 1
+    assert check['counts']['folder_missing_review'] == 3  # old, old/empty, new/empty
+    assert not old.exists() and not check['changes']
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+def test_stale_candidate_with_regular_duplicate_not_counted_as_rescue(setup, reverse):
+    from collections import Counter
+
+    from rag_catalog.core.cloud_drive.disk_bridge import safe_child
+    from rag_catalog.core.cloud_drive.disk_matches import DiskMatches
+    from rag_catalog.core.cloud_drive.storage import compute_file_checksum
+
+    _, bridge, _, file = setup
+    copies = [file, file.with_name('other'), file.with_name('third')]
+    copies[1].write_bytes(b'changed')
+    copies[2].write_bytes(file.read_bytes())
+    first, second = [dict(size_bytes=7, checksum=compute_file_checksum(p)) for p in copies[:2]]
+    matches = DiskMatches()
+    matches.observe('root', 'absent-a', '', first, 'source_deleted')
+    matches.observe('root', 'absent-b', '', second, 'source_deleted')
+    candidates = list(zip(copies, [second, second, first]))
+    for path, hint in reversed(candidates) if reverse else candidates:
+        matches.observe('root', path.name, signature(path), hint, 'verified')
+    report = {'counts': Counter(source_deleted=2), 'errors': []}
+    matches.classify(bridge, report, {'root': file.parent}, safe_child)
+    assert report['counts']['source_deleted_elsewhere'] == 2
+    assert not report['content_check'].get('different_hint')
+
+
+@pytest.mark.parametrize('difference', ['extra', 'extra_folder', 'renamed', 'different_bytes', 'split', 'zero'])
+def test_similar_trees_do_not_count_as_exact(setup, difference):
+    _, bridge, _, file = setup
+    old = file.parent / 'old'
+    old.mkdir()
+    (old / 'a').write_bytes(b'aaa')
+    (old / 'b').write_bytes(b'' if difference == 'zero' else b'bbb')
+    bridge.run(apply=True)
+    new = old.rename(file.parent / 'new')
+    if difference == 'extra':
+        (new / 'c').write_bytes(b'aaa')
+    elif difference == 'extra_folder':
+        (new / 'sub').mkdir()
+    elif difference == 'renamed':
+        (new / 'a').rename(new / 'c')
+    elif difference == 'different_bytes':
+        (new / 'a').write_bytes(b'bbb')
+    elif difference == 'split':
+        (new / 'b').rename(file.parent / 'b')
+    result = bridge.run(apply=True)
+    assert not result['errors']
+    assert not result['counts']['folder_elsewhere']
+    assert not result['counts']['folder_multiple_elsewhere']
+    assert result['counts']['folder_missing_review'] == 1
+    assert not result['complete'] and not old.exists()
+
+
+def test_folder_candidates_require_individual_checks_across_mappings(setup, monkeypatch):
+    service, _, source, file = setup
+    other = source / 'Other'
+    other.mkdir()
+    service.registry.ensure_import_folder(path='Other', source_path=str(other))
+    mappings = [{'source': name, 'folder_id': service.registry.get_folder_by_path(name).id}
+                for name in ['Other', 'Shared']]
+    bridge = DiskBridge(service, source_root=str(source), mappings=mappings,
+                        state_path=str(source.parent / 'trees.db'), settle_seconds=0)
+    old = file.parent / 'original'
+    old.mkdir()
+    for folder in (old, other):
+        (folder / 'same.txt').write_bytes(b'content')
+    bridge.run(apply=True)
+    new = old.rename(file.parent / 'another')
+    monkeypatch.setattr('rag_catalog.core.cloud_drive.disk_matches.MAX_READ_FILES', 1)
+    first = bridge.run(apply=True)
+    assert first['counts']['source_deleted_elsewhere'] == 1
+    assert first['content_check']['deferred'] == 1
+    assert first['counts']['folder_missing_review'] == 1
+    assert not first['counts']['folder_elsewhere']
+    again = bridge.run(apply=False)
+    assert again['counts']['folder_multiple_elsewhere'] == 1
+    assert not again['counts']['folder_missing_review']
+    assert not again['complete']
+    (new / 'extra').mkdir()
+    final = bridge.run(apply=False)
+    assert final['counts']['folder_elsewhere'] == 1
+    assert not final['counts']['folder_multiple_elsewhere']
+    assert final['counts']['folder_pending'] == 1 and not final['complete']
+    assert bridge.run(apply=True)['complete'] and not old.exists()

@@ -6,6 +6,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .disk_folders import FolderMatches
 from .storage import compute_file_checksum
 
 # A scheduled poll must not hydrate an entire virtual drive. Unchecked paths
@@ -31,32 +32,51 @@ class DiskMatches:
 
     def __init__(self):
         self.missing = defaultdict(Counter)
+        self.names = set()
+        self.folders = FolderMatches()
         self.available = []
         self.stats = Counter()
 
     def observe(self, binding, relative, signature, row, outcome):
+        key = binding, relative.casefold()
+        if signature:
+            self.folders.files[key] = int(signature.partition(':')[0])
+        elif outcome != 'cloud_deleted':
+            # Unknown or empty files must block a whole-tree match.
+            self.folders.absent[key] = None
         if outcome in LABELS:
             if row and row['size_bytes'] > 0 and row['checksum']:
-                self.missing[row['size_bytes'], row['checksum']][outcome] += 1
+                identity = row['size_bytes'], row['checksum']
+                self.missing[identity][outcome] += 1
+                self.folders.absent[key] = identity
+                self.names.add((row['size_bytes'], key[1].rsplit('/', 1)[-1]))
         elif signature and outcome in {'verified', 'matched_metadata', 'exported', 'imported'}:
             # Imports may have replaced the version from the pre-exchange snapshot.
             digest = row['checksum'] if row and outcome != 'imported' else None
-            self.available.append((binding, relative, signature, digest))
+            self.available.append((key, relative, signature, digest))
 
     def classify(self, bridge, report, sources, safe_child):
         if not self.missing or report['errors']:
             return
         started = time.monotonic()
         now = time.time()
-        sizes = {size for size, _ in self.missing}
-        options = defaultdict(list)
-        fresh = []
-        for binding, relative, signature, digest in self.available:
-            size = int(signature.partition(':')[0])
-            if digest is None and size in sizes:
-                fresh.append((binding, relative, signature))
-            elif (size, digest) in self.missing:
-                options[size, digest].append((binding, relative, signature))
+        trees = self.folders.candidates() if self.folders.missing else {}
+        required = {key for options in trees.values() for expected in options for key in expected}
+        remaining = Counter(size for size, _ in self.missing)
+        preferred, structural, named, fallback = [], [], [], []
+        for candidate in self.available:
+            key, _, _, digest = candidate
+            size = self.folders.files[key]
+            if size not in remaining:
+                continue
+            if (size, digest) in self.missing:
+                preferred.append(candidate)
+            elif key in required:
+                structural.append(candidate)
+            elif (size, key[1].rsplit('/', 1)[-1]) in self.names:
+                named.append(candidate)
+            else:
+                fallback.append(candidate)
 
         with bridge.connect() as db:
             cache = {(r['binding'], r['relative']): r for r in db.execute(
@@ -64,9 +84,7 @@ class DiskMatches:
         updates = []
         confirmed = set()
 
-        def verify(candidate):
-            binding, relative, signature = candidate
-            size = int(signature.partition(':')[0])
+        def verify(binding, relative, signature, size):
             try:
                 path = safe_child(sources[binding], relative)
                 identity = _identity(path, signature)
@@ -89,13 +107,32 @@ class DiskMatches:
                 self.stats['unreadable'] += 1
                 return None
 
-        for candidate in fresh:
-            digest = verify(candidate)
-            if digest:
-                confirmed.add((int(candidate[2].partition(':')[0]), digest))
-        for key, candidates in options.items():
-            if key not in confirmed and any(verify(candidate) == key[1] for candidate in candidates):
-                confirmed.add(key)
+        # A registry digest is a hint, not a filter: even stable size and mtime
+        # can conceal different bytes. Check all remaining same-size candidates.
+        digests = {}
+        different_hint = set()
+        matched_hint = set()
+        for batch in (preferred, structural, named, fallback):
+            for key, relative, signature, hint in batch:
+                size = self.folders.files[key]
+                if key not in required and not remaining[size] and (size, hint) not in different_hint:
+                    continue
+                digest = verify(key[0], relative, signature, size)
+                if not digest:
+                    continue
+                if key in required:
+                    digests[key] = digest
+                identity = size, digest
+                if identity not in self.missing:
+                    continue
+                if not hint or hint == digest:
+                    matched_hint.add(identity)
+                    different_hint.discard(identity)
+                elif identity not in matched_hint:
+                    different_hint.add(identity)
+                if identity not in confirmed:
+                    confirmed.add(identity)
+                    remaining[size] -= 1
         if updates:
             with bridge.connect() as db:
                 db.executemany('''INSERT INTO disk_hashes VALUES (?,?,?,?,?)
@@ -108,4 +145,7 @@ class DiskMatches:
             for outcome, count in self.missing.get(key, {}).items():
                 report['counts'][outcome] -= count
                 report['counts'][LABELS[outcome]] += count
+        if different_hint:
+            self.stats['different_hint'] = sum(sum(self.missing[k].values()) for k in different_hint)
+        self.folders.classify(trees, digests, report['counts'])
         report['content_check'] = dict(self.stats)

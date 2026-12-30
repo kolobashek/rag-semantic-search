@@ -322,10 +322,12 @@ class DiskBridge:
         return published_signature
 
     def sync_folders(self, item, root_path, source, folders, cloud_folders, known, *,
-                     apply, budget, report):
+                     apply, budget, report, matches):
         """Only create directories. Remember disappearances without undoing them."""
         used = 0
         source_folders = {name.casefold(): name for name in folders}
+        binding = item['folder_id']
+        matches.folders.inventory(binding, source_folders, len(folders))
         deleted = {key for key, row in cloud_folders.items() if row['deleted_at']}
         missing = {key for key, row in cloud_folders.items() if key not in source_folders and (
             key in known or datetime.fromisoformat(row['created_at']).timestamp() < self.started)}
@@ -338,6 +340,7 @@ class DiskBridge:
                 continue
             if any(key == name or key.startswith(name + '/') for name in missing):
                 report['counts']['folder_missing_review'] += 1
+                matches.folders.missing.add((binding, key))
                 continue
             if key not in source_folders:
                 if key in known or any(key.startswith(name + '/') and name not in source_folders for name in known):
@@ -361,6 +364,7 @@ class DiskBridge:
                 if current is None or current.id != row['id']:
                     continue
                 safe_child(source, relative).mkdir(parents=True, exist_ok=True)
+                matches.folders.present.add((binding, key))
                 with self.connect() as db:
                     db.execute('INSERT OR IGNORE INTO folders VALUES (?,?)', (item['folder_id'], key))
             report['counts']['folders_created'] += 1
@@ -475,7 +479,7 @@ class DiskBridge:
                 if root_path:
                     actions += self.sync_folders(item, root_path, source, folders, cloud_folders,
                                                  known_folders, apply=apply, budget=max_files-actions,
-                                                 report=report)
+                                                 report=report, matches=matches)
                 present_folders = {name.casefold() for name in folders}
                 missing_folders = {
                     key for key, row in cloud_folders.items()
@@ -534,7 +538,8 @@ class DiskBridge:
                             outcome = 'error'
                             report['errors'].append({'path': path, 'error': str(exc)[:1000]})
                     report['counts'][outcome] += 1
-                    matches.observe(item['folder_id'], relative, source_sig, row, outcome)
+                    observed = self.completed_signature if outcome == 'exported' else source_sig
+                    matches.observe(item['folder_id'], relative, observed, row, outcome)
                     stored = 'verified' if outcome in {'imported', 'exported'} else outcome
                     attempted = prior['attempted'] if prior else 0
                     if outcome in {'imported', 'exported', 'error'}:
@@ -555,5 +560,5 @@ class DiskBridge:
         report['complete'] = not report['errors'] and not any(
             report['counts'][key] for key in ('pending', 'settling', 'planned', 'conflict',
                                              'recovery_required', 'source_missing_review', 'source_busy',
-                                             'folder_missing_review', 'folder_pending'))
+                                             'folder_missing_review', 'folder_multiple_elsewhere', 'folder_pending'))
         return report
