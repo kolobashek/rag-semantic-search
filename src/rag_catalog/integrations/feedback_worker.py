@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -37,12 +38,58 @@ _INSTRUCTIONS = """Разбери сообщение как обратную с�
 """
 
 
-def _codex(settings: dict, kind: str, recognized: str, caption: str, image: Path | None) -> dict:
-    exe = settings.get("codex") or ""
-    if not exe or not Path(exe).is_file():
-        exe = shutil.which("codex")
+_STORE_PACKAGE = re.compile(r"OpenAI\.Codex_\d+(?:\.\d+){3}_(?:x64|arm64)__2p2nqsd0c76g0", re.I)
+
+
+def _store_cli() -> str | None:
+    # Store updates replace the versioned directory, not the running web server's PATH.
+    root = os.environ.get("SystemRoot")
+    if not root or not Path(root).is_absolute():
+        return None
+    shell = Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    query = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | "
+        "Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' -and $_.Status -eq 'Ok' } | "
+        "Select-Object -ExpandProperty InstallLocation"
+    )
+    try:
+        result = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-Command", query],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        locations = result.stdout.decode("utf-8-sig").strip().splitlines()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if len(locations) != 1:
+        return None
+    location = Path(locations[0])
+    if not location.is_absolute() or not _STORE_PACKAGE.fullmatch(location.name):
+        return None
+    exe = location / "app/resources/codex.exe"
+    return str(exe) if exe.is_file() else None
+
+
+def _codex_executable(settings: dict) -> str:
+    configured = settings.get("codex") or ""
+    path = Path(configured)
+    if configured and path.is_file():
+        return configured
+    if (os.name == "nt" and path.is_absolute()
+            and path.as_posix().lower().endswith("/app/resources/codex.exe")
+            and _STORE_PACKAGE.fullmatch(path.parents[2].name)):
+        current = _store_cli()
+        if current:
+            return current
+    exe = shutil.which("codex")
     if not exe:
-        raise RuntimeError("codex unavailable")
+        raise FileNotFoundError("codex unavailable")
+    return exe
+
+
+def _codex(settings: dict, kind: str, recognized: str, caption: str, image: Path | None) -> dict:
+    exe = _codex_executable(settings)
     # Avoid inheriting service credentials, project instructions, MCP servers,
     # shell access or the caller's chat. Never interpolate media into argv.
     keep = {"APPDATA", "LOCALAPPDATA", "USERPROFILE", "PROGRAMFILES", "PROGRAMFILES(X86)", "HOMEDRIVE",

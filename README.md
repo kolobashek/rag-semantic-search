@@ -164,7 +164,10 @@ python -m rag_catalog.integrations.max_settings status
 задайте `enabled` равным `true`, логин владельца `owner`, привязанные идентификаторы `max`
 и `telegram`, абсолютные пути `speech_python` (Python с Whisper), `whisper_model` (локальный
 файл модели), `ffmpeg`, `tesseract` и `codex`. Нужен вход в Codex CLI под пользователем
-службы. Перезапустите веб-службу и Telegram через launcher. Для отключения установите
+службы. Если обновление Windows удалило каталог пакета OpenAI.Codex, обработчик ищет CLI
+в текущем пакете этого пользователя. При ошибке `codex.FileNotFoundError` проверьте путь
+к CLI и повторите задание. Исправление пути в `settings.json` не требует перезапуска.
+При первом включении перезапустите веб-службу и Telegram через launcher. Для отключения установите
 `enabled` равным `false`. Лимит записи — 10 минут, до 20 МиБ в Telegram и до 50 МиБ в MAX.
 Для изображений предел составляет 20 МиБ и 24 мегапикселя.
 

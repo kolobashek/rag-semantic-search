@@ -85,6 +85,55 @@ def test_revoked_binding_blocks_codex_even_after_recognition(ready, monkeypatch)
     model.assert_not_called()
 
 
+def test_store_update_uses_installed_package_without_service_path(tmp_path, monkeypatch):
+    old = tmp_path / "OpenAI.Codex_26.1.1.0_x64__2p2nqsd0c76g0/app/resources/codex.EXE"
+    package = tmp_path / "OpenAI.Codex_26.1.2.0_x64__2p2nqsd0c76g0"
+    binary = package / "app/resources/codex.exe"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setattr(worker, "os", SimpleNamespace(name="nt", environ={"SystemRoot": str(tmp_path)}))
+    monkeypatch.setattr(worker.shutil, "which", Mock(return_value=None))
+    run = Mock(return_value=SimpleNamespace(stdout=f"{package}\r\n".encode("utf-8-sig")))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert worker._codex_executable({"codex": str(old)}) == str(binary)
+    args = run.call_args.args[0]
+    assert Path(args[0]).is_absolute() and "-NoProfile" in args and "-NonInteractive" in args
+    assert "OpenAI.Codex_2p2nqsd0c76g0" in args[-1] and str(old) not in args[-1]
+    assert worker._codex_executable({"codex": str(binary)}) == str(binary)
+    run.assert_called_once()
+    worker.shutil.which.assert_not_called()
+
+
+def test_store_lookup_rejects_wrong_publisher_and_ambiguous_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "os", SimpleNamespace(name="nt", environ={"SystemRoot": str(tmp_path)}))
+    other = tmp_path / "OpenAI.Codex_26.1.2.0_x64__unknown"
+    binary = other / "app/resources/codex.exe"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    run = Mock(side_effect=[
+        SimpleNamespace(stdout=str(other).encode()),
+        SimpleNamespace(stdout=f"{other}\n{other}".encode()),
+        subprocess.TimeoutExpired("powershell", 10),
+    ])
+    monkeypatch.setattr(subprocess, "run", run)
+    for _ in range(3):
+        assert worker._store_cli() is None
+
+
+def test_cli_unavailable_is_distinguishable_and_recoverable(ready, monkeypatch):
+    cfg, auth, params = ready
+    number = inbox.enqueue(cfg, **params)
+    monkeypatch.setattr(worker.recognition, "transcribe", lambda *args: "test")
+    monkeypatch.setattr(worker.shutil, "which", lambda _: None)
+    assert worker.process_one(cfg, lambda _: auth)
+    failed = read(cfg, number)[0]
+    assert failed["error"] == "codex.FileNotFoundError" and failed["state"] == "queued"
+    with inbox.connect(cfg) as db:
+        assert db.execute("SELECT media FROM feedback WHERE id=?", (number,)).fetchone()[0] == b"fixture"
+    monkeypatch.setattr(worker.shutil, "which", lambda _: "codex")
+    assert worker._codex_executable({}) == "codex"
+
+
 def test_codex_only_receives_content_as_data(tmp_path, monkeypatch):
     response = dict.fromkeys(worker._FIELDS, "")
     response["summary"] = "received"
