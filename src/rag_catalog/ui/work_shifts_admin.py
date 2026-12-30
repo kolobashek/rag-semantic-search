@@ -1003,6 +1003,22 @@ async def show_shift_administration(state, journal):
     return dialog
 
 
+def _month_sheet_rows(people, split):
+    rows = []
+    for key, person in sorted(people.items(), key=lambda pair: pair[1]["name"].casefold()):
+        parts = sorted(person["shifts"].items()) if split else [(0, person)]
+        for number, part in parts:
+            for code, item in [("work", part), *part["other"].items()]:
+                if not item["minutes"]:
+                    continue
+                entries = [f'{d:02} · {m//60}:{m%60:02}' for d, m in item["days"].items()]
+                rows.append(dict(key=f"{key}:{number}:{code}", employee=key, name=person["name"],
+                                 shift=f"{number}-я" if number else "", kind=item.get("label", "Работа"),
+                                 days=", ".join(entries), minutes=item["minutes"], approved=item["approved"],
+                                 hours=f'{item["minutes"]/60:g}', confirmed=f'{item["approved"]/60:g}'))
+    return rows
+
+
 async def show_month_sheet(journal, call, report, *, refresh_payroll_journal=None):
     if journal is None:
         return
@@ -1038,36 +1054,68 @@ async def show_month_sheet(journal, call, report, *, refresh_payroll_journal=Non
         except Exception as exc:
             report(exc)
 
-    with ui.dialog() as dialog, ui.card().classes("w-full max-w-5xl"):
+    people = {}
+    with ui.dialog() as dialog, ui.card().style("width: min(96vw, 1380px); max-width: 96vw"):
         with ui.row().classes("rag-page-heading"):
             ui.label("Табель фактической работы").classes("rag-page-title")
             with ui.row().classes("rag-page-actions"):
                 ui.button("Закрыть", on_click=dialog.close).props("flat no-caps")
         with ui.row().classes("rag-page-tools"):
             month = ui.input("Месяц",value=date.today().strftime("%Y-%m")).props("type=month")
+            split = ui.switch("По сменам", value=True)
             attendance = ui.checkbox("Только явки без техники")
             if refresh_payroll_journal:
                 ui.button("Табель окладников", icon="calendar_month", on_click=open_salary_sheet).props("no-caps")
-        cols = [(k,k) for k in ("Сотрудник","Вид времени","Дни и часы","Часы","Подтверждено, ч")]
-        table = ListTable(columns=[dict(name=str(i),label=label,field=str(i),align="left") for i,(_,label) in enumerate(cols)],
-                         rows=[],row_key="employee",pagination=20).props("flat wrap-cells").classes("w-full")
+        summary = ui.label().classes("rag-meta")
+
+        def columns():
+            fields = (("name", "Сотрудник"), ("shift", "Смена"), ("kind", "Вид времени"),
+                      ("days", "Дни и часы"), ("hours", "Часы"), ("confirmed", "Подтверждено, ч"))
+            return [dict(name=k, label=label, field=k, align="left",
+                         style="min-width: 240px; width: 44%" if k == "days" else "")
+                    for k, label in fields if k != "shift" or split.value]
+
+        table = ListTable(columns=columns(), rows=[], row_key="key", pagination=25).props("flat wrap-cells")
+        table.add_slot("body-cell-days", """
+            <q-td :props="props">
+              <span v-for="entry in props.value.split(', ')" :key="entry"
+                    class="inline-flex items-center gap-1 mr-2 my-0.5 whitespace-nowrap tabular-nums">
+                <span style="color:var(--rag-muted)">{{entry.slice(0, 2)}} ·</span>
+                <span>{{entry.slice(5)}}</span>
+              </span>
+            </q-td>""")
+
+        def summarize():
+            rows = table.filtered_rows
+            minutes = sum(r["minutes"] for r in rows)
+            approved = sum(r["approved"] for r in rows)
+            summary.set_text(f'Сотрудников {len({r["employee"] for r in rows})} · Всего {minutes//60}:{minutes%60:02}'
+                             f' · Подтверждено {approved//60}:{approved%60:02}')
+
+        def render():
+            table.rows = _month_sheet_rows(people, split.value)
+            summarize()
+
+        def change_view():
+            table.columns = columns()
+            render()
+
         async def refresh():
+            nonlocal people
             request = month.value, attendance.value
             try:
-                people = await call(journal.month_sheet,request[0],attendance_only=request[1])
-                if request != (month.value,attendance.value):
-                    return
-                table.rows = [
-                    {"employee":f"{key}:{code}", "0":person["name"], "1":p.get("label", "Работа"),
-                     "2":", ".join(f'{d}: {m//60}:{m%60:02}' for d,m in p["days"].items()),
-                     "3":f'{p["minutes"]/60:g}', "4":f'{p["approved"]/60:g}'}
-                    for key, person in people.items()
-                    for code, p in [("work", person), *person["other"].items()] if p["minutes"]]
-                table.update()
+                loaded = await call(journal.month_sheet, request[0], attendance_only=request[1])
             except Exception as exc:
-                table.rows = []
-                table.update()
+                if request != (month.value, attendance.value):
+                    return
+                loaded = {}
                 report(exc)
+            if request == (month.value, attendance.value):
+                people = loaded
+                render()
+
+        table.on_filter_change(summarize)
+        split.on_value_change(change_view)
         month.on_value_change(refresh)
         attendance.on_value_change(refresh)
     dialog.open()

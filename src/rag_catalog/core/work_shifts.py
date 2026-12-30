@@ -2149,7 +2149,7 @@ class WorkShiftJournal:
         end = first.replace(day=calendar.monthrange(first.year, first.month)[1])
         scope, params = _scope_sql(user, management=True)
         with self._connection() as conn:
-            rows = conn.execute(f"""SELECT employee,employee_name,work_date,status,work_minutes,repair_minutes,time_lines
+            rows = conn.execute(f"""SELECT employee,employee_name,work_date,shift_number,status,work_minutes,repair_minutes,time_lines
                 FROM shifts WHERE deleted=0 AND work_date BETWEEN ? AND ? AND {scope}
                 AND employee NOT LIKE 'unresolved:%'
                 AND (NOT ? OR entry_type='attendance') ORDER BY work_date,employee_name,id""",
@@ -2160,15 +2160,18 @@ class WorkShiftJournal:
                 for item in shift_time.lines(r):
                     if not item["sheet"]:
                         continue
-                    p = people.setdefault(r["employee"], dict(name=r["employee_name"], days={}, minutes=0,
-                                                               approved=0, other={}))
-                    if item["code"] != "work":
-                        p = p["other"].setdefault(item["code"], dict(label=item["label"], days={}, minutes=0, approved=0))
-                    minutes = item["minutes"]
-                    p["days"][day] = p["days"].get(day, 0) + minutes
-                    p["minutes"] += minutes
-                    if r["status"] == "approved":
-                        p["approved"] += minutes
+                    person = people.setdefault(r["employee"], dict(name=r["employee_name"], days={}, minutes=0,
+                                                                   approved=0, other={}, shifts={}))
+                    shift = person["shifts"].setdefault(r["shift_number"], dict(days={}, minutes=0, approved=0, other={}))
+                    for part in (person, shift):
+                        if item["code"] != "work":
+                            part = part["other"].setdefault(item["code"], dict(label=item["label"], days={},
+                                                                               minutes=0, approved=0))
+                        minutes = item["minutes"]
+                        part["days"][day] = part["days"].get(day, 0) + minutes
+                        part["minutes"] += minutes
+                        if r["status"] == "approved":
+                            part["approved"] += minutes
             return people
 
     def conflict_preview(self, token, *, organization_id, work_date, shift_number, shift_id=None,
