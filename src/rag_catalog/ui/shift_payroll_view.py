@@ -27,10 +27,26 @@ from rag_catalog.core.work_shifts import STATUS_LABELS
 from .list_table import ListTable
 from .salary_employment import SalaryEmploymentFields, edit_salary_employment
 from .shift_pay_import_view import payment_import
-from .shift_pay_reports import PRINT_ORDERS, render, rub, settlement_status, short_date, short_month, trip_label
+from .shift_pay_reports import (
+    PRINT_ORDERS,
+    exit_counts,
+    exit_source,
+    find_payslips,
+    has_pending,
+    method_label,
+    print_keys,
+    render,
+    rub,
+    settlement_status,
+    short_date,
+    short_month,
+    trip_label,
+)
 
-DRIVER_GROUP = ("driver_group_name", "Группа водителей")
-ALL_GROUPS = "Все группы"
+DRIVER_GROUP = ("driver_group_name", "Должность")
+ALL_GROUPS = "Все должности"
+SHIFT_HINT = ("Одна смена оплачивается один раз независимо от часов и числа путевых листов. "
+              "Сначала применяется личная ставка, затем ставка по должности, затем общий тариф.")
 
 
 def columns(labels):
@@ -39,7 +55,7 @@ def columns(labels):
 
 
 def driver_group_label(row):
-    return row["driver_group_name"] or "Без группы"
+    return row["driver_group_name"] or "Без должности"
 
 
 def employment_columns(person):
@@ -71,6 +87,29 @@ def rate_source(row):
         scope = row.get("rate_driver_group_name") or ALL_GROUPS
         return f"{scope} · с {short_date(row['since'])}"
     return "С " + short_date(row["since"])
+
+
+def exit_detail(row):
+    conflict = row.get("conflict", False) or row.get("source") == "conflict"
+    by_job = row.get("source", "group") == "group"
+    return dict(id=f'{row["shift_id"]}:exit', day=row["day"], bill="", name=row["name"],
+                driver_group_name=driver_group_label(row), equipment="", workplace="",
+                kind=("Выход · " if by_job else "") + f'{row["shift_number"]}-я смена',
+                quantity="1 выход" if by_job else "1 смена",
+                price=rub(row["price"]), amount=rub(row["amount"]), status=STATUS_LABELS[row["status"]],
+                source=exit_source(row), shift_rate_conflict=conflict,
+                unpaid_exit=row["price"] is None and not conflict)
+
+
+def rate_label(person, rates):
+    if person.get("shift_rate_conflict"):
+        return "Разные ставки"
+    if not rates:
+        return rub(person["rate"])
+    if len(rates) > 1:
+        return "Разные ставки"
+    price = next(iter(rates))
+    return rub(price) if price is not None else "Не задана"
 
 
 async def open_payroll(journal, call, report):
@@ -111,12 +150,18 @@ async def open_payroll(journal, call, report):
             balance_summary.set_text("")
             return
         group = [data["people"][r["employee"]] for r in totals.filtered_rows]
-        print_scope.set_visibility(len(group) != len(totals.rows))
+        for button in print_buttons:
+            button.set_enabled(bool(group))
+        print_scope.set_visibility(not group or len(group) != len(totals.rows))
+        print_scope.set_text(f"В печать войдут сотрудники со всех страниц по фильтрам · {len(group)} из {len(totals.rows)}"
+                             if group else "Нет сотрудников для печати. Проверьте день выплаты и фильтры.")
         due = sum(p["due"] or 0 for p in group)
         debt = sum(p["debt"] or 0 for p in group)
         count = sum(p["due"] is None for p in group)
+        exits = exit_counts(group)
         balance_summary.set_text(f"Осталось выдать: {rub(due)} ₽ · Долг сотрудников: {rub(debt)} ₽"
-                                 + (f" · Не рассчитано: {count}" if count else ""))
+                                 + (f" · Не рассчитано: {count}" if count else "")
+                                 + (f" · {exits}" if exits else ""))
 
     def filter_day():
         totals.selected = []
@@ -148,15 +193,27 @@ async def open_payroll(journal, call, report):
             return
         scope, when, day, request = org.value, month.value, report_day.value, version
         order = sort_order.value
+        visible = {r["employee"] for r in totals.filtered_rows}
+        if not visible or employee is not None and employee not in visible:
+            ui.notify("Нет сотрудников для печати", type="warning")
+            return
+        expected = print_group(data, day, employee)
+        subset = visible if employee is None and visible != expected.keys() else None
         try:
-            if employee is not None or mode == "slips":
+            # Only a complete pay-day statement can become the comparison baseline.
+            if employee is not None or mode == "slips" or subset is not None:
                 snapshot = await call(service.sheet, scope, when)
             else:
                 snapshot = await call(service.prepare_statement, scope, when, day,
-                                      expected=print_group(data, day), previous=data["prints"].get(day, {}).get("id"))
+                                      expected=expected, previous=data["prints"].get(day, {}).get("id"))
             if request != version or desk.is_deleted:
                 return
-            options = dict(employee=employee, day=day, mode=mode, order=order)
+            if print_group(snapshot, day, employee) != expected:
+                await refresh()
+                raise ValueError("Расчёт изменился. Проверьте суммы и откройте печать заново.")
+            if day != report_day.value or visible != {r["employee"] for r in totals.filtered_rows}:
+                raise ValueError("Отбор изменился. Откройте печать заново.")
+            options = dict(employee=employee, day=day, mode=mode, order=order, employees=subset)
             content = render(snapshot, organizations[scope], when, preview=True, **options)
             if "print_id" in snapshot:
                 data["prints"][day] = dict(id=snapshot["print_id"], snapshot=print_group(snapshot, day))
@@ -167,32 +224,81 @@ async def open_payroll(journal, call, report):
                 "statement": "Ведомость", "slips": "Все квитки", "bundle": "Комплект на утверждение",
             }[mode]
             name = f"{title} · {short_month(when)}"
+            if subset is not None:
+                name += f" · По фильтрам ({len(subset)})"
+            searchable = employee is None and mode in ("slips", "bundle")
+            keys = print_keys(snapshot, day, order, subset) if searchable else []
+            matches = None
+
+            def show_pages(*, printing=False):
+                # The sandboxed preview has no scripts. Send only page positions, never user text.
+                ui.run_javascript(f"""(() => {{
+                    const win = document.getElementById('c{frame.id}')?.contentWindow;
+                    if (!win) return;
+                    const hits = {'null' if matches is None else f'new Set({matches})'};
+                    win.document.querySelectorAll('section.summary').forEach(el => el.hidden = !!hits);
+                    win.document.querySelectorAll('section.slip').forEach((el, i) => el.hidden = !!hits && !hits.has(i));
+                    {'win.print()' if printing else 'win.scrollTo(0, 0)'};
+                }})()""")
+
+            def search():
+                nonlocal matches
+                query = (field.value or "").strip()
+                matches = find_payslips(snapshot, keys, query) if query else None
+                found = len(keys) if matches is None else len(matches)
+                count.set_text(f"Квитков {found} из {len(keys)}")
+                reset.set_enabled(bool(query))
+                notice.set_visibility(bool(query))
+                notice.set_text("Печать и скачивание только найденных квитков" if found else "Никого не найдено")
+                print_button.set_enabled(bool(found))
+                download_button.set_enabled(bool(found))
+                show_pages()
 
             async def deliver(download=False):
+                selected = matches
+                if selected == []:
+                    return
                 try:
                     current = await call(service.sheet, scope, when)
-                    if preview.is_deleted:
+                    if preview.is_deleted or selected != matches:
                         return
                     if print_group(current, day, employee) != print_group(snapshot, day, employee):
                         preview.close()
                         await refresh()
                         raise ValueError("Расчёт изменился. Проверьте суммы и откройте печать заново.")
                     if download:
-                        html = render(snapshot, organizations[scope], when, **options)
-                        ui.download.content(html.encode("utf-8"), filename=name + ".html", media_type="text/html")
+                        output = options
+                        filename = name
+                        if selected is not None:
+                            output = dict(options, mode="slips", employees={keys[i] for i in selected})
+                            filename = f"Квитки · {short_month(when)} · {len(selected)}"
+                        html = render(snapshot, organizations[scope], when, **output)
+                        ui.download.content(html.encode("utf-8"), filename=filename + ".html", media_type="text/html")
                     else:
-                        ui.run_javascript(f"document.getElementById('c{frame.id}').contentWindow.print()")
+                        show_pages(printing=True)
                 except Exception as exc:
                     report(exc)
 
             with ui.dialog() as preview, ui.card().classes("w-full max-w-6xl"):
                 with ui.row().classes("w-full items-center gap-2"):
                     ui.label(name).classes("text-lg mr-auto")
-                    ui.button("Печать", icon="print", on_click=lambda: deliver())
-                    ui.button("Скачать", icon="download", on_click=lambda: deliver(True)).props("flat")
+                    print_button = ui.button("Печать", icon="print", on_click=lambda: deliver())
+                    download_button = ui.button("Скачать", icon="download", on_click=lambda: deliver(True)).props("flat")
                     ui.button("Закрыть", on_click=preview.close).props("flat")
+                if searchable:
+                    with ui.row().classes("w-full items-center gap-2"):
+                        field = ui.input("Поиск по ФИО").props("outlined dense").classes("grow min-w-48")
+                        reset = ui.button("Сбросить", icon="clear", on_click=lambda: field.set_value("")).props(
+                            "flat dense no-caps")
+                        reset.disable()
+                        count = ui.label(f"Квитков {len(keys)} из {len(keys)}").props("role=status")
+                        notice = ui.label().classes("rag-meta")
+                        notice.set_visibility(False)
+                        field.on_value_change(search)
                 frame = ui.element("iframe").classes("w-full bg-white").style("height: 68vh")
                 frame.props.update({"title": name, "sandbox": "allow-same-origin allow-modals", "srcdoc": content})
+                if searchable:
+                    frame.on("load", show_pages)
             preview.on("hide", preview.delete)
             preview.open()
         except Exception as exc:
@@ -200,12 +306,14 @@ async def open_payroll(journal, call, report):
 
     def summarize_hours():
         unpaid = {}
-        incomplete = missing_rate = 0
+        incomplete = missing_rate = missing_exits = conflicts = 0
         for row in hourly.filtered_rows:
             if row.get("unpaid_minutes"):
                 unpaid[row["kind"]] = unpaid.get(row["kind"], 0) + row["unpaid_minutes"]
             incomplete += row.get("incomplete", 0)
             missing_rate += row.get("unpaid_trips") or 0
+            missing_exits += row.get("unpaid_exit", 0)
+            conflicts += row.get("shift_rate_conflict", 0)
         warnings = []
         if unpaid:
             warnings.append("Без тарифа: " + ", ".join(f"{k} {v / 60:g} ч" for k, v in unpaid.items()))
@@ -213,6 +321,11 @@ async def open_payroll(journal, call, report):
             warnings.append(f"Смен без числа рейсов: {incomplete}")
         if missing_rate:
             warnings.append(f"Рейсов без тарифа: {missing_rate}")
+        if missing_exits:
+            warnings.append(f"Выходов без ставки — {missing_exits}. Укажите ставку в разделе «Должности» "
+                            "или назначьте сотруднику личную ставку за смену")
+        if conflicts:
+            warnings.append(f"Смен с разными ставками — {conflicts}. Проверьте тарифы по технике и объектам")
         missing.set_text(" · ".join(warnings + ["включая черновики"]) if warnings else "")
         missing.set_visibility(bool(warnings))
 
@@ -266,7 +379,7 @@ async def open_payroll(journal, call, report):
             names_button.set_visibility(data["can_name"])
             group_dates.set_visibility(any(
                 row["driver_group"] != data["people"][row["employee"]]["driver_group"]
-                for rows in (data["hourly"], data["by_trip"]) for row in rows
+                for rows in (data["hourly"], data["by_trip"], data["exits"]) for row in rows
             ))
             payments.rows = [
                 dict(id=r["id"], name=r["name"], day=r["paid_on"], kind=CASH_KINDS[r["kind"]],
@@ -301,7 +414,8 @@ async def open_payroll(journal, call, report):
                 dict(id=r["id"], work=data["time_types"][r["code"]]["label"],
                      driver_group_name=tariff_group_label(r),
                      target="Сотрудник" if r["target"] == "pay" else "Заказчик с НДС",
-                     unit=shift_time.UNITS[r["unit"]], price=rub(r["kopecks"]), since=r["since"],
+                     unit="За смену" if r["unit"] == "shift" else shift_time.UNITS[r["unit"]],
+                     price=rub(r["kopecks"]), since=r["since"],
                      equipment=r["equipment"], workplace=r["workplace"])
                 for r in data["time_rates"]])
             for rate in rate_rows:
@@ -330,6 +444,11 @@ async def open_payroll(journal, call, report):
                                     source=rate_source(r) if r["price"] else "Нет тарифа за рейс",
                                     incomplete=not r["trips"] and r.get("formula") != "shift",
                                     unpaid_trips=r["trips"] if not r["price"] else 0))
+            exit_rates = {}
+            for r in data["exits"]:
+                details.append(exit_detail(r))
+                if r["status"] == "approved":
+                    exit_rates.setdefault(r["employee"], set()).add(r["price"])
             hourly.rows = sorted(details, key=lambda row: (row["day"], row["name"], row["bill"]))
             hourly.update()
             summarize_hours()
@@ -351,8 +470,10 @@ async def open_payroll(journal, call, report):
                     repairs=f"{(p['repair_minutes'] + p['pending_repair']) / 60:g}",
                     other_time="; ".join(f"{v['label']}: {(v['minutes'] + v['pending'])/60:g} ч"
                                          for k, v in p["other_time"].items() if k != "repair"),
-                    method=PAY_METHODS[p["method"]],
-                    rate=rub(p["rate"]),
+                    method=method_label(p),
+                    rate=rate_label(p, exit_rates.get(k)),
+                    exits=p["exits"] if p["per_shift"] else "—",
+                    pending_exits=p["pending_exits"] if p["per_shift"] else "—",
                     **employment_columns(p),
                     trips=p["trips"],
                     pending_trips=p["pending_trips"],
@@ -360,7 +481,9 @@ async def open_payroll(journal, call, report):
                     credit=rub(p["credit"]),
                     debit=rub(p["debit"]),
                     voluntary=rub(p["voluntary"]),
-                    estimate="Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
+                    estimate="Разные ставки за смену" if p.get("shift_rate_conflict") else
+                    "Нет ставки за выход" if p["unpriced_exits"] else
+                    "Не указаны рейсы" if p["missing_trips"] else "Нет тарифа за рейс" if p["unpriced_trips"]
                     else "Нет тарифа" if p["unpriced"] else rub(p["due"]),
                     debt=rub(p["debt"]) if p["debt"] else "—",
                     paid=rub(p["paid"]) if p["paid"] else "—",
@@ -392,10 +515,10 @@ async def open_payroll(journal, call, report):
                 )
                 for r in data["items"]
             ]
-            filter_day()
             ledger.update()
             for b in actions:
                 b.enable()
+            filter_day()
         except Exception as exc:
             report(exc)
 
@@ -432,7 +555,7 @@ async def open_payroll(journal, call, report):
             ui.label(person["name"]).classes("font-medium")
             ui.label(f"Выдано: {rub(person['paid'])} ₽ · Возвращено: {rub(person['returned'])} ₽")
             ui.label(f"{settlement_status(person)}: {rub(limit)} ₽").classes("font-medium")
-            if person["pending"] or person["pending_trips"] or any(t["pending"] for t in person["other_time"].values()):
+            if has_pending(person):
                 ui.label("Неподтверждённые смены не вошли в расчёт").classes("text-warning")
             today = date.today().isoformat()
             issued_on = ui.input("Дата возврата" if refund else "Дата выдачи", value=today).props(
@@ -499,10 +622,14 @@ async def open_payroll(journal, call, report):
             preview = ui.label().classes("font-medium")
             basis = ui.input("Основание / документ (необязательно)").props("maxlength=300").classes("w-full")
             repeat = ui.checkbox("Это отдельная повторная выдача")
+            loaded_date = today
 
             def preview_month():
                 repeat.set_value(False)
                 repeat.set_visibility(False)
+                if loaded_date != issued_on.value:
+                    preview.set_text("Уточняем день выплаты…" if issued_on.value else "Укажите дату выдачи")
+                    return
                 try:
                     target = advance_period(issued_on.value, day.value)
                     preview.set_text(f"Вычесть из зарплаты за {short_month(target)} · выплата {short_date(payday(target, day.value))}")
@@ -511,18 +638,40 @@ async def open_payroll(journal, call, report):
 
             def choose_person():
                 value = options.get(employee.value, (None, None))[1]
-                day.set_value(value)
-                day.set_enabled(bool(employee.value and not value))
+                ready = loaded_date == issued_on.value
+                day.set_value(value if ready else None)
+                day.set_enabled(bool(ready and employee.value and not value))
                 preview_month()
 
+            async def update_schedule():
+                nonlocal options, loaded_date
+                target = issued_on.value
+                loaded_date = ""
+                choose_person()
+                if not target:
+                    return
+                try:
+                    refreshed = await call(service.advance_options, scope, issued_on=target)
+                except Exception as exc:
+                    if not modal.is_deleted and issued_on.value == target:
+                        preview.set_text("Не удалось уточнить день выплаты. Проверьте дату.")
+                        report(exc)
+                    return
+                if not modal.is_deleted and issued_on.value == target:
+                    options, loaded_date = refreshed, target
+                    choose_person()
+
             employee.on_value_change(choose_person)
-            for field in (issued_on, amount, channel, day, basis):
+            issued_on.on_value_change(update_schedule)
+            for field in (amount, channel, day, basis):
                 field.on_value_change(preview_month)
             choose_person()
 
             async def apply():
                 if not employee.value:
                     raise ValueError("Выберите сотрудника")
+                if not loaded_date or loaded_date != issued_on.value:
+                    raise ValueError("Проверьте дату выдачи и день выплаты")
                 try:
                     target = await call(service.record_advance, scope, employee.value, issued_on.value, amount.value,
                                         day=day.value, channel=channel.value, receipt_key=receipt_key, basis=basis.value,
@@ -570,7 +719,7 @@ async def open_payroll(journal, call, report):
         modal.open()
 
     def can_edit_price():
-        return bool(data and hourly.selected and not hourly.selected[0]["id"].endswith(":trip"))
+        return bool(data and hourly.selected and not hourly.selected[0]["id"].endswith((":trip", ":exit")))
 
     def price_editor():
         if not can_edit_price():
@@ -582,7 +731,7 @@ async def open_payroll(journal, call, report):
             ui.label(f"{row['label']} · {short_date(row['day'])} · смена {row['shift_number']}").classes("text-lg")
             ui.label(f"{row['name']} · {row['minutes']/60:g} ч")
             if row["component"] == "repair":
-                ui.label(f"Группа на дату смены · {driver_group_label(row)}")
+                ui.label(f"Должность на дату смены · {driver_group_label(row)}")
                 ui.label(f"Источник ставки · {rate_source(row)}").classes("rag-meta")
             ui.label(row["equipment"])
             mode = ui.toggle({"manual": "Вручную", "auto": "По тарифу"}, value="manual")
@@ -680,21 +829,31 @@ async def open_payroll(journal, call, report):
                 if current_group and current_group not in group_options:
                     group_options[current_group] = initial["driver_group_name"]
                 with ui.column().classes("w-full gap-1") as repair_options:
-                    driver_group = ui.select({"": ALL_GROUPS, **group_options}, label="Группа водителей",
+                    driver_group = ui.select({"": ALL_GROUPS, **group_options}, label="Должность",
                                              value=current_group, with_input=True).classes("w-full")
-                    ui.label("Для другой группы добавьте новый тариф." if previous else
-                             "Ремонт оплачивается по группе на дату смены. Если для неё нет тарифа, "
-                             "применяется ставка для всех групп.").classes("rag-meta")
+                    ui.label("Для другой должности добавьте новый тариф." if previous else
+                             "Ремонт оплачивается по должности на дату смены. Если для неё нет тарифа, "
+                             "применяется ставка для всех должностей.").classes("rag-meta")
                 repair_options.bind_visibility_from(kind, "value", value="repair")
-                basis = ui.toggle({"hour": "За час", "minute": "За минуту"},
+                hourly_units = {"hour": "За час", "minute": "За минуту"}
+                work_units = dict(hourly_units, shift="За смену")
+                basis = ui.toggle(work_units,
                                   value="hour" if editing_trip else initial.get("unit", "hour")).props("no-caps")
+                ui.label(SHIFT_HINT).classes("rag-meta text-sm").bind_visibility_from(basis, "value", value="shift")
+
+                def set_units():
+                    units = work_units if kind.value == "work" and target.value == "pay" else hourly_units
+                    if units != basis.options:
+                        basis.set_options(units, value=basis.value if basis.value in units else "hour")
 
                 def targets():
                     item = kinds.get(kind.value, {})
                     choices = {k: v for k, v in (("pay", "Сотрудник"), ("bill", "Заказчик, с НДС")) if item.get(k)}
                     selected = target.value or initial.get("target")
                     target.set_options(choices, value=selected if selected in choices else next(iter(choices), None))
+                    set_units()
 
+                target.on_value_change(set_units)
                 kind.on_value_change(targets)
                 targets()
             time_options.bind_visibility_from(mode, "value", value="time")
@@ -719,8 +878,12 @@ async def open_payroll(journal, call, report):
                 choice = formula.value if mode.value == "trip" else "trip"
                 for field in (quota, bonus):
                     field.set_visibility(choice in ("quota", "minimum"))
-                price.set_label({"shift": "За смену, ₽", "trip": "Ставка, ₽ за единицу"}.get(choice, "За полную норму, ₽"))
+                if mode.value == "time" and basis.value == "shift":
+                    price.set_label("Ставка за смену, ₽")
+                else:
+                    price.set_label({"shift": "За смену, ₽", "trip": "Ставка, ₽ за единицу"}.get(choice, "За полную норму, ₽"))
 
+            basis.on_value_change(describe_formula)
             formula.on_value_change(describe_formula)
             mode.on_value_change(describe_formula)
             describe_formula()
@@ -853,12 +1016,13 @@ async def open_payroll(journal, call, report):
             if payment:
                 method = ui.radio(PAY_METHODS, value="tariff").props("inline").classes("w-full")
                 amount = ui.input().props("inputmode=decimal").classes("w-full")
-                labels = {"salary": "Оклад, ₽", "hour": "Ставка за час, ₽", "trip": "Ставка за рейс, ₽"}
+                labels = {"salary": "Оклад, ₽", "hour": "Ставка за час, ₽", "trip": "Ставка за рейс, ₽",
+                          "shift": "Ставка за смену, ₽"}
                 note = ui.label().classes("text-sm")
                 with ui.column().classes("w-full gap-1") as employment:
                     ui.label("Трудоустройство").classes("font-medium")
                     ui.label("Если данных пока нет, оставьте поля пустыми.").classes("rag-meta")
-                    fields = SalaryEmploymentFields(options, when)
+                    fields = SalaryEmploymentFields(options, when, service, call, report, scope)
 
                 def show_rate():
                     setting = settings.get(employee.value, {})
@@ -868,10 +1032,12 @@ async def open_payroll(journal, call, report):
                     amount.set_visibility(method.value in labels)
                     employment.set_visibility(method.value == "salary" and bool(employee.value))
                     note.set_text({
-                        "tariff": "Действуют тарифы работ по дате, технике и объекту.",
+                        "tariff": "Для оплаты за смену по технике или объекту откройте «Тарифы → Новый тариф → Работа». "
+                                  "Для оплаты за выход укажите ставку в разделе «Должности».",
                         "salary": "Расчёт по утверждённой норме месяца.",
                         "hour": "Личная ставка за работу. Дополнительное время оплачивается отдельно.",
                         "trip": "Вместо оплаты часов работы. Дополнительное время оплачивается отдельно.",
+                        "shift": SHIFT_HINT,
                     }[method.value])
 
                 def show_method():
@@ -980,7 +1146,7 @@ async def open_payroll(journal, call, report):
                 actions.append(settings)
                 with settings, ui.menu().props("auto-close").classes("rag-journal-menu"):
                     action("Оклад и тарифы", "payments", lambda: entry_editor(True))
-                    action("Группы водителей", "groups", driver_groups)
+                    action("Должности", "work_outline", driver_groups)
                     names_button = action("ФИО для квитков", "badge", name_editor)
                     names_button.set_visibility(False)
         with ui.row().classes("rag-page-tools w-full items-center gap-2"):
@@ -1051,7 +1217,7 @@ async def open_payroll(journal, call, report):
             with ui.tab_panel(rates_tab):
                 with ui.row().classes("rag-page-tools"):
                     action("Новый тариф", "add_card", lambda: rate_editor(), primary=True)
-                    action("Группы водителей", "groups", driver_groups)
+                    action("Должности", "work_outline", driver_groups)
                     action("Виды времени", "schedule", time_type_editor)
                 rate_columns = columns((("equipment", "Техника"), ("workplace", "Объект"), ("work", "Вид работы"),
                                         DRIVER_GROUP, ("price", "Ставка, ₽"), ("unit", "Расчёт"), ("target", "Для кого"),
@@ -1073,12 +1239,13 @@ async def open_payroll(journal, call, report):
                     sort_order = ui.select(PRINT_ORDERS, label="Порядок печати", value="name").props(
                         "outlined dense").classes("w-64 max-w-full")
                     action("Табель", "calendar_month", timesheet)
-                    action("Комплект на утверждение", "print", lambda: document(mode="bundle"), primary=True)
-                    action("Ведомость", "table_view", lambda: document())
-                    action("Все квитки", "receipt", lambda: document(mode="slips"))
-                print_scope = ui.label("Ведомость, комплект и все квитки печатаются за выбранный день выплаты "
-                                       "без фильтров таблицы.").classes("text-sm")
-                group_dates = ui.label("В списке указана группа на конец месяца. Ставка ремонта зависит от группы "
+                    print_buttons = (
+                        action("Комплект на утверждение", "print", lambda: document(mode="bundle"), primary=True),
+                        action("Ведомость", "table_view", lambda: document()),
+                        action("Все квитки", "receipt", lambda: document(mode="slips")),
+                    )
+                print_scope = ui.label().classes("text-sm")
+                group_dates = ui.label("В списке указана должность на конец месяца. Ставки ремонта и выходов зависят от должности "
                                        "на дату смены. Смотрите «Часы и рейсы».").classes("rag-meta")
                 changed = ui.column().classes("w-full gap-1")
                 balance_summary = ui.label().classes("font-medium")
@@ -1096,6 +1263,8 @@ async def open_payroll(journal, call, report):
                                 ("payday", "Дата выплаты"),
                                 ("method", "Оплата"),
                                 ("rate", "Ставка, ₽"),
+                                ("exits", "Выходы подтверждены"),
+                                ("pending_exits", "Выходы без подтверждения"),
                                 ("employer", "Работодатель"),
                                 ("hired_on", "Дата приёма"),
                                 ("dismissed_on", "Дата увольнения"),

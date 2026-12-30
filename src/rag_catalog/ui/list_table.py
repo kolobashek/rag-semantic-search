@@ -116,7 +116,10 @@ class ListTable(ui.table):
                         f"flat dense no-caps id=rag-filters-{self.id}").classes("rag-list-open"):
                     self._filter_fields = ui.menu().props("auto-close").classes("rag-journal-panel")
                 if group_by:
-                    self._group_switch = ui.switch("По группам", on_change=lambda e: self.group_by(
+                    group_label = "По должностям" if any(
+                        c["name"] == group_by and c.get("label") == "Должность" for c in self.columns
+                    ) else "По группам"
+                    self._group_switch = ui.switch(group_label, on_change=lambda e: self.group_by(
                         group_by if e.value else None)).props("dense").classes("text-sm")
                 self._chips = ui.row().classes("rag-conditions items-center gap-1")
                 with ui.row().classes("rag-sort-slot items-center gap-1"):

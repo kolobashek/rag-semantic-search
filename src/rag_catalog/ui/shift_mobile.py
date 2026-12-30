@@ -46,7 +46,7 @@ _MOBILE_ITEM = """
   <q-checkbox v-model="props.selected" :aria-label="'Выбрать смену №' + props.row.id" />
   <div class="shift-info">
     <div v-if="props.row.driver_group_count" class="rag-driver-head">
-      {{ props.row.driver_group_name || 'Без группы' }} · {{ props.row.driver_group_count }}
+      {{ props.row.driver_group_name || 'Без должности' }} · {{ props.row.driver_group_count }}
     </div>
     <div class="shift-person">
       <span>{{ props.row.employee_name || 'Исполнитель не указан' }}</span>

@@ -21,7 +21,7 @@ from .shift_operations import (
     trips_in_lines,
 )
 
-PAY_METHODS = {"tariff": "По тарифам", "salary": "Оклад", "hour": "За час", "trip": "За рейс"}
+PAY_METHODS = {"tariff": "По тарифам", "salary": "Оклад", "hour": "За час", "trip": "За рейс", "shift": "За смену"}
 PAY_DAYS = {15: "15-го", 25: "25-го"}
 ADVANCE_TYPES = {"advance": "Наличными", "card_advance": "На карту"}
 CASH_KINDS = {"payment": "Выдача", "supplement": "Доплата", "refund": "Возврат от сотрудника"}
@@ -112,6 +112,11 @@ def migrate(conn):
     if "method" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_salaries)")}:
         conn.execute("""ALTER TABLE shift_salaries ADD COLUMN method TEXT NOT NULL DEFAULT 'salary'
                         CHECK(method IN ('salary','hour','trip','tariff'))""")
+    # Keep the original CHECK and the entire history. A fixed personal shift price
+    # is a tariff with a dedicated unit, distinct from "use the general tariffs".
+    if "per_shift" not in {r["name"] for r in conn.execute("PRAGMA table_info(shift_salaries)")}:
+        conn.execute("""ALTER TABLE shift_salaries ADD COLUMN per_shift INTEGER NOT NULL DEFAULT 0
+                        CHECK(per_shift=0 OR (per_shift=1 AND method='tariff' AND cents>0))""")
 
 
 def period(value):
@@ -153,11 +158,18 @@ def payday(month, day):
     return (first.replace(day=28) + timedelta(days=4)).replace(day=day).isoformat()
 
 
-def payment_days(conn, org):
+def payment_days(conn, org, *, on=None, roster=None):
+    on = on or date.today().isoformat()
+    roster = roster or driver_groups.Roster(conn, [org], on)
     categories = {}
     for key, category in conn.execute("SELECT employee,category FROM shift_staff_categories WHERE organization_id=?", (org,)):
         categories.setdefault(key, set()).add(category)
     days = {key: suggested_day(cats) for key, cats in categories.items()}
+    for scope, employee in roster.history:
+        if scope == org:
+            group, _ = roster.at(org, employee, on)
+            if day := roster.terms(group, on)["pay_day"]:
+                days[employee] = day
     days.update(conn.execute("SELECT employee,day FROM shift_pay_days WHERE org=?", (org,)))
     return days
 
@@ -179,13 +191,76 @@ def save_day(conn, user, org, employee, day, previous):
 
 
 def _method(setting):
+    if setting and setting["per_shift"]:
+        return "shift"
     # Older records used a zero salary to return to the general tariffs.
     return setting["method"] if setting and setting["cents"] else "tariff"
 
 
 def _setting(conn, org, employee, month):
-    return conn.execute("""SELECT id,method,cents FROM shift_salaries WHERE org=? AND employee=? AND since<=?
+    return conn.execute("""SELECT id,method,cents,per_shift FROM shift_salaries WHERE org=? AND employee=? AND since<=?
                            ORDER BY since DESC,id DESC LIMIT 1""", (org, employee, month)).fetchone()
+
+
+def _rates_for_work(conn, org, day, equipment, workplace, group):
+    legacy = {(v["work_key"], v["unit"]): v for v in applicable_rates(conn, org, day, equipment, workplace)
+              if automatic_hourly(v) or v["unit"] == "trip"}
+    timed = shift_time.rates(conn, org, "pay", day, equipment, workplace, group)
+    for code, label in HOURLY.items():
+        old = legacy.get((label.casefold(), "hour"))
+        if old and (code not in timed or (not timed[code]["driver_group"] and
+                                         shift_time.priority(old) > shift_time.priority(timed[code]))):
+            timed[code] = old
+    return legacy.get((TRIP_WORK.casefold(), "trip")), timed
+
+
+def pays_per_shift(conn, org, employee, day, equipment="", workplace=""):
+    method = _method(_setting(conn, org, employee, day[:7]))
+    if method != "tariff":
+        return method == "shift"
+    roster = driver_groups.Roster(conn, [org], day)
+    group, _ = roster.at(org, employee, day)
+    if roster.terms(group, day)["per_shift"]:
+        return True
+    _, rates = _rates_for_work(conn, org, day, equipment, workplace, group)
+    return rates.get("work", {}).get("unit") == "shift"
+
+
+def _shift_price(person, terms, work):
+    if person["method"] == "shift":
+        return "personal", person["rate"], person["since"]
+    if person["method"] == "tariff":
+        if terms["per_shift"]:
+            return "group", terms["shift_cents"], terms["since"]
+        if work and work["unit"] == "shift":
+            return "rate", work["kopecks"], work["since"]
+    return None
+
+
+def _collect_exit(exits, ordinary, row, person, price):
+    # Multiple documents are evidence for the same attendance. Only approved
+    # documents can supersede an earlier draft or cause a price conflict.
+    key = row["employee"], row["work_date"], row["shift_number"]
+    previous = exits.get(key)
+    approved = row["status"] == "approved"
+    if not price and not row["exit_only"]:
+        if approved:
+            ordinary.add(key)
+            if previous and previous["status"] == "approved":
+                previous.update(source="conflict", price=None, amount=None, conflict=True)
+        return
+    source, cents, since = price or ("conflict", None, "")
+    if previous and not approved:
+        return
+    if previous and previous["status"] == "approved":
+        if previous["price"] != cents:
+            previous.update(source="conflict", price=None, amount=None, conflict=True)
+        return
+    if approved and key in ordinary:
+        source, cents = "conflict", None
+    exits[key] = dict(shift_id=row["id"], employee=row["employee"], name=person["name"], day=row["work_date"],
+                      shift_number=row["shift_number"], status=row["status"], source=source,
+                      price=cents, amount=cents, since=since, conflict=source == "conflict")
 
 
 def _employment_periods(conn, org, *, first="", last=""):
@@ -370,6 +445,26 @@ class MonthlyPayroll:
         return dict(people={key: names.get(key, {}).get("name") or name for key, name in people.items()},
                     employers=employers, periods=periods, hire_dates=hire_dates)
 
+    def create_employer(self, token, org, name):
+        """Create only a new employer reference in an authorized payroll journal."""
+        actor = self._manager(token, org)
+        name = " ".join(name.split()) if isinstance(name, str) else ""
+        if not name or not name.isprintable() or len(name) > 200:
+            raise ValueError("Укажите название организации до 200 символов")
+        with self.journal._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for existing in conn.execute("""SELECT name,archived FROM shift_references
+                    WHERE organization_id=? AND kind='organization'""", (org,)):
+                if " ".join(existing["name"].split()).casefold() == name.casefold():
+                    if existing["archived"]:
+                        raise ValueError("Организация уже есть в архиве. Восстановите её в справочнике диспетчерской.")
+                    raise ValueError("Организация уже есть в справочнике. Выберите её из списка.")
+            self.journal._write_reference(actor, "organization", name, record_id=None, revision=None,
+                organization_id=org, registration_number="", fleet_number="", equipment_category="",
+                licence_kind="", licence_mark="", transaction=conn)
+            return dict(conn.execute("""SELECT id,name FROM shift_references
+                WHERE organization_id=? AND kind='organization' AND name_key=?""", (org, name.casefold())).fetchone())
+
     def _save_employment(self, conn, actor, org, employee, data):
         if not isinstance(data, dict) or not isinstance(employee, str) or not employee:
             raise ValueError("Укажите сотрудника и период работы")
@@ -396,10 +491,12 @@ class MonthlyPayroll:
                     scopes[org] = day
         return scopes
 
-    def advance_options(self, token, org):
+    def advance_options(self, token, org, *, issued_on=None):
         people = self.employees(token, org)
+        if issued_on is not None:
+            advance_period(issued_on, 15)  # Validate the calendar date before looking up dated terms.
         with self.journal._connection() as conn:
-            days = payment_days(conn, org)
+            days = payment_days(conn, org, on=issued_on)
         return {key: (name, days.get(key)) for key, name in sorted(people.items(), key=lambda p: p[1].casefold())}
 
     def record_advance(self, token, org, employee, issued_on, amount, *, day, channel, receipt_key,
@@ -425,7 +522,7 @@ class MonthlyPayroll:
                     raise ValueError("Выдача уже записана. Обновите журнал.")
                 return month
             name = self._name(conn, org, employee)
-            expected = payment_days(conn, org).get(employee)
+            expected = payment_days(conn, org, on=issued_on).get(employee)
             if expected and day != expected:
                 raise ValueError("День выплаты не совпадает с карточкой. Откройте форму заново.")
             if channel == "card_advance" and conn.execute("""
@@ -551,8 +648,9 @@ class MonthlyPayroll:
                 if _method(current) == method and current["cents"] == cents:
                     return
             conn.execute(
-                "INSERT INTO shift_salaries(org,employee,name,since,cents,actor,method) VALUES(?,?,?,?,?,?,?)",
-                (org, employee, name, month, cents, user["username"], method),
+                "INSERT INTO shift_salaries(org,employee,name,since,cents,actor,method,per_shift) VALUES(?,?,?,?,?,?,?,?)",
+                (org, employee, name, month, cents, user["username"], "tariff" if method == "shift" else method,
+                 int(method == "shift")),
             )
 
     def types(self, conn, org):
@@ -684,6 +782,9 @@ class MonthlyPayroll:
             method = _method(_setting(conn, org, row["employee"], row["work_date"][:7]))
             if method == "salary" and component == "work":
                 raise ValueError("Сотруднику установлен оклад на этот месяц")
+            if component == "work" and pays_per_shift(conn, org, row["employee"], row["work_date"],
+                                                      row["equipment"], row["workplace"]):
+                raise ValueError("Действует оплата за смену. Проверьте личную ставку, должность или тариф")
             if component not in dict(_hour_parts(row, method)):
                 raise ValueError("Для этой строки почасовая ставка недоступна. Обновите расчёт.")
             last = _override(conn, shift_id, component)
@@ -764,6 +865,8 @@ class MonthlyPayroll:
         people = {}
         hourly = []
         by_trip = []
+        exits = {}
+        ordinary = set()
         piecework = []
         rate_cache = {}
 
@@ -784,7 +887,7 @@ class MonthlyPayroll:
                 conn.execute("BEGIN")
             names = self._names(conn, org)
             roster = driver_groups.Roster(conn, [org], month_end)
-            schedule = payment_days(conn, org)
+            schedule = payment_days(conn, org, on=month_end, roster=roster)
             cash = [dict(r) for r in conn.execute("""
                 SELECT id,employee,name,paid_on,pay_day,kind,cents,before_cents,basis,actor,stamp,
                        void_reason,void_actor,void_stamp FROM shift_pay_cash
@@ -815,7 +918,7 @@ class MonthlyPayroll:
                     method=method, rate=r["cents"] or None, since=r["since"], pay_revision=r["id"],
                     salary=r["cents"] if method == "salary" else 0)
             for r in conn.execute(
-                """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,
+                """SELECT id,revision,employee,employee_name,status,work_date,shift_number,waybill_number,exit_only,
                           entry_type,equipment,workplace,work_minutes,repair_minutes,work_lines,trip_count,time_lines,cargo_lines FROM shifts
                 WHERE deleted=0 AND organization_id=? AND work_date BETWEEN ? AND ? AND employee NOT LIKE 'unresolved:%'
                 ORDER BY work_date,shift_number,id""",
@@ -833,35 +936,31 @@ class MonthlyPayroll:
                 lines = json.loads(r["work_lines"])
                 trips = r["trip_count"] or trips_in_lines(lines)
                 p["trips" if approved else "pending_trips"] += trips
+                group_id, _ = roster.at(org, r["employee"], r["work_date"])
+                terms = roster.terms(group_id, r["work_date"])
+                key = (r["work_date"], r["equipment"], r["workplace"], group_id)
+                if key not in rate_cache:
+                    rate_cache[key] = _rates_for_work(conn, org, *key)
+                trip_rate, timed = rate_cache[key]
+                per_shift = _shift_price(p, terms, timed.get("work"))
+                if r["exit_only"] or "work" in payable or trips or lines:
+                    _collect_exit(exits, ordinary, r, p, per_shift)
                 # The personal method replaces ordinary work, not additional time types.
-                if p["method"] == "tariff" and approved:
+                if p["method"] == "tariff" and approved and not per_shift:
                     p["piece"] += sum(line["amount"] for line in lines)
                     piecework.extend(dict(employee=r["employee"], day=r["work_date"], bill=r["waybill_number"],
                                           workplace=r["workplace"], line=line) for line in lines)
-                group_id, _ = roster.at(org, r["employee"], r["work_date"])
-                key = (r["work_date"], r["equipment"], r["workplace"], group_id)
-                if key not in rate_cache:
-                    legacy = {(v["work_key"], v["unit"]): v for v in applicable_rates(conn, org, *key[:3])
-                              if automatic_hourly(v) or v["unit"] == "trip"}
-                    timed = shift_time.rates(conn, org, "pay", *key)
-                    for code, label in HOURLY.items():
-                        old = legacy.get((label.casefold(), "hour"))
-                        if old and (code not in timed or (not timed[code]["driver_group"] and
-                                                        shift_time.priority(old) > shift_time.priority(timed[code]))):
-                            timed[code] = old
-                    rate_cache[key] = legacy.get((TRIP_WORK.casefold(), "trip")), timed
-                trip_rate, timed = rate_cache[key]
-                parts = dict(_hour_parts(r, p["method"]))
+                parts = dict(_hour_parts(r, "shift" if per_shift else p["method"]))
                 overrides = {part: _override(conn, r["id"], part) for part in parts}
                 trip_price = None
-                cargo_by_trip = bool(json.loads(r["cargo_lines"])) and p["method"] == "tariff"
+                cargo_by_trip = not per_shift and bool(json.loads(r["cargo_lines"])) and p["method"] == "tariff"
                 if p["method"] == "trip":
                     trip_price, since = p["rate"], p["since"]
                 elif cargo_by_trip:
                     parts.pop("work", None)
                     trip_price = trip_rate["kopecks"] if trip_rate else None
                     since = trip_rate["since"] if trip_rate else ""
-                elif p["method"] == "tariff" and not lines and (
+                elif not per_shift and p["method"] == "tariff" and not lines and (
                         r["trip_count"] or (trip_rate and trip_rate["formula"] != "trip" and "work" in payable)):
                     # Preserve a manual work price even if a dated trip tariff is added later.
                     rate = trip_rate
@@ -948,13 +1047,28 @@ class MonthlyPayroll:
                 if r["pay_day"]:
                     p["receipt_days"].add(r["pay_day"])
                 p.setdefault("cash_lines", []).append((r["id"], r["paid_on"], r["kind"], r["cents"]))
+        flat_rates, conflicts = set(), set()
+        for entry in exits.values():
+            p = people[entry["employee"]]
+            if entry["source"] in ("rate", "conflict"):
+                flat_rates.add(entry["employee"])
+            if entry["conflict"] and entry["status"] == "approved":
+                conflicts.add(entry["employee"])
+            approved = entry["status"] == "approved"
+            field = "exits" if approved else "pending_exits"
+            p[field] = p.get(field, 0) + 1
+            if approved:
+                if entry["amount"] is None:
+                    p["unpriced_exits"] = p.get("unpriced_exits", 0) + 1
+                else:
+                    p["piece"] += entry["amount"]
         for p in people.values():
-            p["base"] = None if p["unpriced"] or p["missing_trips"] or p["unpriced_trips"] else p["piece"]
+            p["base"] = None if p["unpriced"] or p["missing_trips"] or p["unpriced_trips"] or p.get("unpriced_exits") else p["piece"]
             p["extra_minutes"] = 0
             p["extra_cents"] = 0
             if p["salary"]:
                 p["base"] = None
-                if norm and not p["unpriced"]:
+                if norm and not p["unpriced"] and not p.get("unpriced_exits"):
                     n = sum(days)
                     # Round the total once so a full norm pays exactly the monthly salary.
                     p["base"] = int(
@@ -991,13 +1105,20 @@ class MonthlyPayroll:
             p["due"] = None if balance is None else max(0, balance)
             p["debt"] = None if balance is None else max(0, -balance)
         # Keep the fingerprint of an existing statement unchanged until the first cash movement.
-        snapshot = _print_snapshot(people, items, hourly, by_trip, piecework)
+        exit_rows = list(exits.values())
+        snapshot = _print_snapshot(people, items, hourly, by_trip, piecework + exit_rows)
         # Display labels and group changes with the same pay must not invalidate previously printed slips.
         for employee, person_row in people.items():
             person_row.update(roster.fields(org, employee, month_end))
+            for field in ("exits", "pending_exits", "unpriced_exits"):
+                person_row.setdefault(field, 0)
+            person_row["flat_shift_rate"] = employee in flat_rates
+            person_row["shift_rate_conflict"] = employee in conflicts
+            person_row["per_shift"] = bool(person_row["method"] == "shift" or person_row["exits"] or person_row["pending_exits"] or
+                (person_row["method"] == "tariff" and roster.terms(person_row["driver_group"], month_end)["per_shift"]))
             person_row["driver_title"] = roster.titles.get(person_row["driver_group"], "")
             person_row["employment_periods"] = employment.get(employee, []) if person_row["salary"] else []
-        for row in (*hourly, *by_trip, *items, *cash, *advances):
+        for row in (*hourly, *by_trip, *exit_rows, *items, *cash, *advances):
             row.update(roster.fields(org, row["employee"], row.get("day", month_end)))
         for p in people.values():
             lines = p.get("cash_lines", ())
@@ -1007,7 +1128,7 @@ class MonthlyPayroll:
         return dict(people=people, items=items, advances=advances, cash=cash, piecework=piecework, prints=prints,
                     snapshot=snapshot,
                     days=days, norm_id=norm["id"] if norm else None,
-                    types=types, rates=rates, hourly=hourly, by_trip=by_trip,
+                    types=types, rates=rates, hourly=hourly, by_trip=by_trip, exits=exit_rows,
                     time_types=time_types, time_rates=time_rates)
 
     def prepare_statement(self, token, org, month, day, *, expected, previous):

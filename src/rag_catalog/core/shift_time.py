@@ -12,7 +12,7 @@ DEFAULTS = {
     "repair": ("Ремонт", True, True, False),
     "duty": ("Техдежурство (ОФР)", True, True, True),
 }
-UNITS = {"hour": "час", "minute": "мин"}
+UNITS = {"hour": "час", "minute": "мин", "shift": "смена"}
 
 
 def internal(label):
@@ -129,9 +129,11 @@ def save_rate(conn, org, actor, *, code, target, unit, price, since, equipment="
         raise ValueError("Назначение тарифа не включено для этого вида времени")
     if unit not in UNITS:
         raise ValueError("Выберите час или минуту")
+    if unit == "shift" and (code != "work" or target != "pay"):
+        raise ValueError("Оплата за смену доступна для работы сотрудника")
     if driver_group != "":
         if code != "repair" or target != "pay":
-            raise ValueError("Группа водителей применяется только к оплате ремонта сотруднику")
+            raise ValueError("Тариф по должности доступен только для оплаты ремонта сотруднику")
         driver_groups.check_group(conn, org, driver_group)
     names = shift_equipment.rate_scope(conn, org, equipment, workplace)
     cents = int(100 * number(price, 2, 9999999, "Укажите положительную ставку с точностью до копейки"))
@@ -164,4 +166,6 @@ def rates(conn, org, target, day, equipment, workplace, driver_group=""):
 
 
 def hour_price(rate):
+    if rate["unit"] == "shift":
+        raise ValueError("Ставку за смену нельзя пересчитать в почасовую")
     return rate["kopecks"] * (60 if rate["unit"] == "minute" else 1)

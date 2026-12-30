@@ -28,7 +28,7 @@ def _salaries(conn, org, days):
     # A week may include a change of pay method at the start of the month.
     months = sorted({d[:7] for d in days})
     result = {m: {} for m in months}
-    for r in conn.execute("""SELECT employee,name,since,cents,method FROM shift_salaries
+    for r in conn.execute("""SELECT employee,name,since,cents,method,per_shift FROM shift_salaries
             WHERE org=? AND since<=? ORDER BY since,id""", (org, months[-1])):
         for month in months:
             if r["since"] <= month:

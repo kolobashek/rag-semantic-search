@@ -26,7 +26,7 @@ def test_driver_group_choices_and_summary_use_group_ids_and_respect_access():
     rows = _summary_rows([dict(minutes, driver_group="north", driver_group_name="Погрузчики"),
                           dict(minutes, driver_group="", driver_group_name="")], choices["driver_group"])
     assert [(r["key"], r["driver_group_name"]) for r in rows] == [
-        ("north", "Погрузчики · Север"), ("__none__", "Без группы")]
+        ("north", "Погрузчики · Север"), ("__none__", "Без должности")]
     assert rows[0]["hours"] == 8 and rows[0]["repair"] == .5 and rows[0]["breaks"] == 1
 
 
@@ -54,27 +54,27 @@ def test_filter_from_group_summary_spans_journal_pages(office, pages):
     expect(paginator).to_contain_text("1–10 из 12")
     summary.click()
     dialog = page.get_by_role("dialog")
-    dialog.get_by_text("Группы водителей", exact=True).click()
+    dialog.get_by_text("Должности", exact=True).click()
     buses = dialog.get_by_role("row").filter(has_text="Водители автобусов")
     expect(buses.get_by_role("cell", name="22", exact=True)).to_be_visible()
-    buses.get_by_role("button", name="Показать смены группы Водители автобусов").click()
+    buses.get_by_role("button", name="Показать смены по должности Водители автобусов").click()
     expect(dialog).to_be_hidden()
     expect(paginator).to_contain_text("1–10 из 11")
-    page.get_by_role("button", name="Фильтр: Группа водителей", exact=True).click()
+    page.get_by_role("button", name="Фильтр: Должность", exact=True).click()
     popup = page.locator(".rag-column-filter:visible")
-    unassigned = popup.get_by_role("option", name="Без группы", exact=True)
+    unassigned = popup.get_by_role("option", name="Без должности", exact=True)
     expect(unassigned.locator(".rag-filter-count")).to_have_text("1", timeout=10000)
     unassigned.click()
     expect(paginator).to_contain_text("1–1 из 1")
     page.reload()
     expect(page.locator(".rag-shift-journal tbody tr")).to_contain_text("GRP-0")
-    page.get_by_role("button", name="Снять фильтр: Группа водителей").click()
+    page.get_by_role("button", name="Снять фильтр: Должность").click()
     expect(paginator).to_contain_text("1–10 из 12")
-    page.get_by_role("button", name="Сортировать: Группа водителей", exact=True).click()
-    expect(page.get_by_role("button", name="Убрать сортировку: Группа водителей")).to_be_visible()
+    page.get_by_role("button", name="Сортировать: Должность", exact=True).click()
+    expect(page.get_by_role("button", name="Убрать сортировку: Должность")).to_be_visible()
     heading = page.locator(".rag-shift-journal .rag-driver-head").filter(has_text="Водители автобусов")
     expect(heading).to_contain_text("11")
     page.set_viewport_size({"width": 360, "height": 780})
     expect(page.locator(".rag-shift-card .rag-driver-head").filter(has_text="Водители автобусов")).to_be_visible()
-    page.locator(".rag-journal-tools").get_by_text("По группам", exact=True).click()
+    page.locator(".rag-journal-tools").get_by_text("По должностям", exact=True).click()
     expect(heading).to_have_count(0)

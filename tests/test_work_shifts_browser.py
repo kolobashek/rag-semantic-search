@@ -920,7 +920,7 @@ def test_journal_sort_group_and_approve_many(office, pages, tmp_path):
     page.set_viewport_size({"width": 1562, "height": 900})
     headers = page.locator(".rag-shift-journal .rag-shift-heading")
     expect(headers).to_have_count(18)
-    expect(headers.filter(has_text="Группа водителей")).to_have_count(1)
+    expect(headers.filter(has_text="Должность")).to_have_count(1)
     page.evaluate("document.fonts.ready")
 
     def header_geometry():

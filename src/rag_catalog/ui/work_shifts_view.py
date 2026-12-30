@@ -635,6 +635,7 @@ def render_work_shifts(state: PageState) -> None:
             checked = {r["id"]: r["revision"] for r in table.selected} if preserve_selection else {}
             rows = [dict(row, hours=round(row["work_minutes"] / 60, 2),
                          repair=round(row["repair_minutes"] / 60, 2) or "",
+                         extra_time="Без учёта часов" if row.get("exit_only") else row["extra_time"],
                          breaks=round(row["break_minutes"] / 60, 2),
                          status_label=STATUS_LABELS[row["status"]]) for row in result["rows"]]
             if grouped():
@@ -903,6 +904,10 @@ def render_work_shifts(state: PageState) -> None:
                     other_machine = ui.checkbox("Для заказчика другая техника", value=bool(row.get("assigned_equipment"))).props("dense")
                     picker("assigned_equipment", "Техника для заказчика", "Добавить технику для заказчика").props("stack-label")
                 inputs["shift_number"] = ui.select({1: "1", 2: "2", 3: "3"}, label="Номер смены", value=row.get("shift_number", 1))
+                with ui.column().classes("col-span-full w-full gap-1") as exit_panel:
+                    exit_only = ui.checkbox("Выход без учёта часов", value=bool(row.get("exit_only"))).props("dense")
+                    ui.label("Для оплаты за смену по личной ставке, должности или тарифу. "
+                             "Укажите дату и номер смены.").classes("rag-meta")
                 with ui.row().classes("w-full gap-1 items-center"):
                     periods_button = ui.button("Периоды работы", icon="date_range", on_click=employment).props("flat dense no-caps")
                     review_buttons.append(ui.button("Проверить допуск", icon="person_search",
@@ -962,7 +967,21 @@ def render_work_shifts(state: PageState) -> None:
                 split = ui.label().classes("col-span-full text-sm whitespace-pre-line")
                 for k,label in (("time_from","Начало смены"),("time_to","Окончание смены")):
                     inputs[k] = ui.input(label, value=row.get(k,"")).props("type=time")
-            refresh_rates, work_lines = shift_work_editor(journal, call, org, inputs, row, error, copying=copying)
+            with ui.column().classes("w-full gap-0") as work_panel:
+                refresh_rates, work_lines = shift_work_editor(journal, call, org, inputs, row, error, copying=copying)
+
+            def update_exit():
+                fields = [field for pair in clock.values() for field in pair]
+                fields.extend(inputs[key] for key in ("breaks", "time_from", "time_to"))
+                if exit_only.value and (any(field.value for field in fields) or work_lines()):
+                    exit_only.set_value(False)
+                    ui.notify("Сначала уберите введённое время и строки работ. Данные сохранены в форме.", type="warning")
+                    return
+                for field in fields:
+                    field.set_enabled(not exit_only.value)
+                work_panel.set_visibility(not exit_only.value)
+
+            exit_only.on_value_change(update_exit)
             copy_warning = ui.label().classes("text-warning text-sm break-words").props("role=status") if copying else None
             roster_ready = saving = False
             outside_period = ui.label("Дата смены вне периода журнала. После сохранения смена не будет видна.").classes(
@@ -1052,7 +1071,9 @@ def render_work_shifts(state: PageState) -> None:
                             values["trip_count"] = len(values["cargo"])
                         values["workplace_parts"] = read_sites() if values["entry_type"] == "vehicle" else []
                     times = read_time()
-                    values.update(hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
+                    values.update(exit_only=bool(exit_only.value and values["entry_type"] == "attendance"
+                                                 and org.value in managed_orgs),
+                                  hours=times.pop("work") / 60, repair_hours=times.pop("repair") / 60,
                                   extra_minutes={k: v for k, v in times.items() if v})
                     saved = await call(journal.save, dict(values, organization_id=org.value, work_lines=work_lines()),
                                        shift_id=None if new else row["id"], revision=None if new else row["revision"],
@@ -1114,6 +1135,10 @@ def render_work_shifts(state: PageState) -> None:
             def set_entry_type():
                 vehicle = inputs["entry_type"].value == "vehicle"
                 manager = org.value in managed_orgs
+                exit_panel.set_visibility(manager and not vehicle)
+                if vehicle or not manager:
+                    exit_only.set_value(False)
+                update_exit()
                 other_person.set_text("Для заказчика другой водитель" if vehicle else "Назначен другой сотрудник")
                 other_person.set_visibility(manager)
                 other_machine.set_visibility(manager)
@@ -1384,9 +1409,10 @@ def render_work_shifts(state: PageState) -> None:
                 ui.label(f"Смены вместе с путевыми листами можно восстановить в течение {RETENTION_DAYS} дней.")
             with ui.column().classes("w-full gap-2 overflow-y-auto").style("max-height: 40vh"):
                 for row in rows:
+                    worked = "Выход без учёта часов" if row.get("exit_only") else f"{row['hours']} ч"
                     ui.label(f"№{row['id']} · {row['work_date']} · {row['employee_name']} · {row['equipment']} · "
                              f"путевой лист {row['waybill_number'] or '—'} · "
-                             f"{row['workplace']} · {row['hours']} ч").classes("break-words")
+                             f"{row['workplace']} · {worked}").classes("break-words")
                     if "full_work_minutes" in row and row["full_work_minutes"] != row["work_minutes"]:
                         ui.label(f'Вся смена: {row["full_work_minutes"] / 60:g} ч по всем объектам').classes("font-medium")
                     if row.get("assigned_employee_name") and row["entry_type"] == "vehicle":
@@ -1571,8 +1597,11 @@ def render_work_shifts(state: PageState) -> None:
                                 ui.label(label).classes("rag-meta")
                                 ui.label(workplace_label(row) if key == "workplace" else str(row[key])).classes("break-words w-full")
                 ui.separator()
-                ui.label(" · ".join(f"{label} {row[key] // 60}:{row[key] % 60:02}" for label, key in
-                                    (("Работа", "work_minutes"), ("Ремонт", "repair_minutes"), ("Перерывы", "break_minutes"))))
+                if row.get("exit_only"):
+                    ui.label("Выход без учёта часов").classes("font-medium")
+                else:
+                    ui.label(" · ".join(f"{label} {row[key] // 60}:{row[key] % 60:02}" for label, key in
+                                        (("Работа", "work_minutes"), ("Ремонт", "repair_minutes"), ("Перерывы", "break_minutes"))))
                 for line in json.loads(row["work_lines"]):
                     ui.label(f"{line['work']} · {line['quantity']} {line['unit']}")
                 for line in json.loads(row["cargo_lines"]):
@@ -1715,12 +1744,12 @@ def render_work_shifts(state: PageState) -> None:
                     "text-lg font-semibold mr-auto")
                 ui.button(icon="close", on_click=report.close).props('flat round dense aria-label="Закрыть сводку"')
             if admin:
-                report_mode = ui.toggle({"sites": "Объекты и сотрудники", "drivers": "Группы водителей"},
+                report_mode = ui.toggle({"sites": "Объекты и сотрудники", "drivers": "Должности"},
                                         value="sites").props("no-caps dense")
             groups = _summary_table([("workplace", "Объект"), ("employee_name", "Сотрудник")])
             if admin:
                 groups.bind_visibility_from(report_mode, "value", value="sites")
-                driver_totals = _summary_table([("driver_group_name", "Группа водителей")])
+                driver_totals = _summary_table([("driver_group_name", "Должность")])
                 driver_totals.bind_visibility_from(report_mode, "value", value="drivers")
 
                 async def show_group(event):
@@ -1731,9 +1760,9 @@ def render_work_shifts(state: PageState) -> None:
                 driver_totals.add_slot("body-cell-driver_group_name", """
                     <q-td :props="props">
                       <q-btn flat dense no-caps color="primary" data-rag-local :label="props.value"
-                             :aria-label="'Показать смены группы ' + props.value"
+                             :aria-label="'Показать смены по должности ' + props.value"
                              @click.stop="$parent.$emit('showgroup', props.row.key)">
-                        <q-tooltip>Показать смены этой группы</q-tooltip>
+                        <q-tooltip>Показать смены по этой должности</q-tooltip>
                       </q-btn>
                     </q-td>""")
                 driver_totals.on("showgroup", show_group)
@@ -1757,7 +1786,7 @@ def render_work_shifts(state: PageState) -> None:
                 with ui.row().classes("rag-journal-metrics items-center ml-auto gap-2"):
                     summary = ui.label("Загрузка журнала...").classes("text-sm").props('role=status')
                     report_button = ui.button("Сводка", icon="bar_chart", on_click=report.open).props("flat no-caps")
-                    report_button.tooltip("Часы по объектам, сотрудникам и группам водителей" if admin
+                    report_button.tooltip("Часы по объектам, сотрудникам и должностям" if admin
                                           else "Часы по объектам и сотрудникам").disable()
             with ui.row().classes("rag-journal-notice w-full gap-2 items-center") as pending_bar:
                 date_notice = ui.label().props("role=status")
@@ -1767,8 +1796,8 @@ def render_work_shifts(state: PageState) -> None:
                 quick = ui.button("Фильтры", icon="tune", on_click=quick_filters).props("flat no-caps")
                 quick.disable()
                 if admin:
-                    group_switch = ui.switch("По группам", on_change=group_journal).props(
-                        "dense size=sm").classes("text-sm").tooltip("Группировать по группе водителя на дату смены")
+                    group_switch = ui.switch("По должностям", on_change=group_journal).props(
+                        "dense size=sm").classes("text-sm").tooltip("Группировать по должности на дату смены")
                 conditions = ui.row().classes("rag-conditions items-center gap-1")
                 sort_toggle = ui.button("Сортировка", icon="sort", on_click=toggle_order).props(
                     'flat no-caps aria-expanded="false"').classes("rag-mobile-order")
@@ -1782,7 +1811,7 @@ def render_work_shifts(state: PageState) -> None:
             ("extra_time", "Другие виды, ч:мин", 150), ("trips", "Рейсы", 99), ("tonnes", "Груз, т", 102),
             ("unloaded_tonnes", "Выгрузка, т", 130), ("breaks", "Перерывы", 128), ("conflict", "Пересечения", 143))]
         if admin:
-            columns.insert(3, dict(name="driver_group", field="driver_group_name", label="Группа водителей",
+            columns.insert(3, dict(name="driver_group", field="driver_group_name", label="Должность",
                                    align="left", width=158))
         column_labels = {c["name"]: c["label"] for c in columns}
         if isinstance(saved.get("sort_by"), list):
@@ -1832,9 +1861,9 @@ def render_work_shifts(state: PageState) -> None:
             table.add_slot("body-cell-driver_group", """
                 <q-td :props="props">
                   <span v-if="props.row.driver_group_count" class="rag-driver-head">
-                    {{ props.value || 'Без группы' }} · {{ props.row.driver_group_count }}
+                    {{ props.value || 'Без должности' }} · {{ props.row.driver_group_count }}
                   </span>
-                  <span v-else :class="{'rag-meta': !props.value}">{{ props.value || 'Без группы' }}</span>
+                  <span v-else :class="{'rag-meta': !props.value}">{{ props.value || 'Без должности' }}</span>
                 </q-td>
             """)
         table.add_slot("body-cell-work_date", """
@@ -1844,6 +1873,11 @@ def render_work_shifts(state: PageState) -> None:
                       @click.stop="$parent.$emit('openshift', props.row.id)">{{ props.value.split('-').reverse().join('.') }}
                 <q-tooltip>Открыть карточку смены</q-tooltip>
               </button>
+            </q-td>""")
+        table.add_slot("body-cell-hours", """
+            <q-td :props="props">
+              <span v-if="props.row.exit_only" class="font-medium">Выход</span>
+              <template v-else>{{ props.value }}</template>
             </q-td>""")
         table.add_slot("body-cell-waybill_number", """
             <q-td :props="props">

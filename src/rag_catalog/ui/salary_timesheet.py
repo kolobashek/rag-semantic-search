@@ -10,7 +10,7 @@ from nicegui.element import Element
 from rag_catalog.core.salary_timesheet import SalaryTimesheet
 from rag_catalog.core.shift_payroll import period
 
-from .salary_employment import edit_salary_employment
+from .salary_employment import add_salary_employer, edit_salary_employment
 from .shift_pay_reports import short_date
 
 
@@ -48,6 +48,7 @@ async def show_salary_timesheet(journal, call, report, scope, when):
         span.set_text(f'{short_date(sheet["days"][0])} – {short_date(sheet["days"][-1])}')
         employer.set_options(sheet["employers"], value=selected)
         employer.set_visibility(bool(sheet["employers"] and sheet["needs_choice"]))
+        add_employer.set_visibility(sheet["needs_choice"])
 
     def display():
         nonlocal version, dirty
@@ -60,12 +61,12 @@ async def show_salary_timesheet(journal, call, report, scope, when):
     def loading(value):
         nonlocal busy
         busy = value
-        for control in (toggle, month, day, prev, following, employer, reload_sheet, close):
+        for control in (toggle, month, day, prev, following, employer, add_employer, reload_sheet, close):
             control.set_enabled(not value)
         grid._props["loading"] = value
         grid.update()
 
-    async def navigate(*, new_day=None, new_mode=None, choice=..., employee=None, leave=False):
+    async def navigate(*, new_day=None, new_mode=None, choice=..., employee=None, leave=False, create=False):
         nonlocal anchor, mode, selected, sheet
         if busy:
             return
@@ -79,6 +80,11 @@ async def show_salary_timesheet(journal, call, report, scope, when):
             if employee:
                 if not await edit_salary_employment(journal, call, report, scope, employee, str(anchor)[:7]):
                     return
+            if create:
+                new = await add_salary_employer(service.payroll, call, report, scope)
+                if not new:
+                    return
+                choice = new["id"]
             target = new_day or anchor
             view = new_mode or mode
             fallback = selected if choice is ... else choice
@@ -150,6 +156,8 @@ async def show_salary_timesheet(journal, call, report, scope, when):
         with ui.row().classes("w-full items-center gap-2 shrink-0"):
             ui.label("Табель окладников").classes("rag-page-title grow")
             close = ui.button("Закрыть", icon="close", on_click=lambda: navigate(leave=True)).props("flat no-caps")
+        ui.label("Здесь только сотрудники на окладе. Все способы оплаты видны в «Предварительном расчёте». "
+                 "Выходы по сменам смотрите в диспетчерской → Документы → Табель.").classes("rag-meta shrink-0")
         with ui.row().classes("w-full items-center gap-2 shrink-0"):
             toggle = ui.toggle({"month": "Месяц", "week": "Неделя"}, value=mode).props("dense no-caps")
             with ui.row().classes("items-center flex-nowrap gap-1"):
@@ -162,6 +170,8 @@ async def show_salary_timesheet(journal, call, report, scope, when):
             span = ui.label().classes("rag-meta")
             employer = ui.select({}, label="Организация явки").props("dense clearable").classes("w-52")
             employer.tooltip("Для сотрудников без оформления или с несколькими работодателями. Трудоустройство не меняется.")
+            add_employer = ui.button(icon="add_business", on_click=lambda: navigate(create=True)).props(
+                'flat dense aria-label="Добавить организацию"').tooltip("Добавить организацию")
             reload_sheet = ui.button(icon="refresh", on_click=lambda: navigate()).props("flat dense round").tooltip(
                 "Обновить табель")
         grid = SalaryGrid()

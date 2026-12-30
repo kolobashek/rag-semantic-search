@@ -40,30 +40,37 @@ def test_payroll_owner_creates_and_assigns_group(office, pages, owner):
     page.get_by_role("option", name=ORG, exact=True).click()
     payroll_view.get_by_label("Расчётный месяц", exact=True).fill("2025-03")
     payroll_view.get_by_role("tab", name="Тарифы", exact=True).click()
-    payroll_view.get_by_role("button", name="Группы водителей", exact=True).click()
+    payroll_view.get_by_role("button", name="Должности", exact=True).click()
     manager = page.get_by_role("dialog").first
-    manager.get_by_role("tab", name="Справочник", exact=True).click()
-    manager.get_by_role("button", name="Добавить группу", exact=True).click()
+    expect(manager.get_by_role("tab", name="Справочник", exact=True)).to_have_attribute("aria-selected", "true")
+    manager.get_by_role("button", name="Добавить должность", exact=True).click()
     modal = page.get_by_role("dialog").last
     group = "Водители автобусов"
-    modal.get_by_label("Название группы", exact=True).fill(group)
+    modal.get_by_label("Должность", exact=True).fill(group)
+    title = modal.get_by_label("Должность в квитке", exact=True)
+    expect(title).to_be_hidden()
+    modal.get_by_role("checkbox", name="Другое название в квитке", exact=True).click()
+    expect(title).to_have_value(group)
+    title.fill("Водитель автобуса")
     modal.get_by_role("button", name="Сохранить", exact=True).click()
     expect(manager.get_by_role("row").filter(has_text=group)).to_have_count(1)
+    expect(manager.get_by_role("row").filter(has_text=group)).to_contain_text("Водитель автобуса")
 
     manager.get_by_role("tab", name="Назначения", exact=True).click()
     since = "2025-03-07"
     manager.get_by_label("Действует с", exact=True).fill(since)
     for name in drivers:
         person = manager.get_by_role("row").filter(has_text=name)
-        expect(person).to_contain_text("Без группы")
+        expect(person).to_contain_text("Без должности")
         person.get_by_role("checkbox").click()
-    manager.get_by_role("button", name="Назначить группу", exact=True).click()
-    modal.get_by_label("Группа водителей", exact=True).click()
+    manager.get_by_role("button", name="Назначить должность", exact=True).click()
+    modal.get_by_label("Должность", exact=True).click()
     page.get_by_role("option", name=group, exact=True).click()
     modal.get_by_role("button", name="Подтвердить", exact=True).click()
     for name in drivers:
         expect(manager.get_by_role("row").filter(has_text=name)).to_contain_text(group)
     assigned = next(g for g in journal.driver_groups(owner, "north") if g["name"] == group)
+    assert assigned["title"] == "Водитель автобуса"
     for day, expected in (("2025-03-06", ""), (since, assigned["id"])):
         roster = journal.driver_group_roster(owner, "north", day)
         actual = {r["employee"]: r["driver_group"] for r in roster if r["employee"] in drivers.values()}
@@ -92,8 +99,9 @@ def test_suggestions_require_confirmation_and_exclude_discrepancies(office, page
     view.get_by_label("Организация журнала", exact=True).click()
     page.get_by_role("option", name=ORG, exact=True).click()
     view.get_by_role("tab", name="Тарифы", exact=True).click()
-    view.get_by_role("button", name="Группы водителей", exact=True).click()
+    view.get_by_role("button", name="Должности", exact=True).click()
     manager = page.get_by_role("dialog").first
+    manager.get_by_role("tab", name="Назначения", exact=True).click()
     expect(manager.get_by_role("row").filter(has_text="Петров Тест")).to_contain_text("Проверить")
     manager.get_by_role("button", name="Выбрать предложения").click()
     manager.get_by_role("button", name="Применить предложения").click()

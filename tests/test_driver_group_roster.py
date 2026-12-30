@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import pytest
 from test_shift_roles import accounts as accounts
 
-from rag_catalog.core.shift_payroll import MonthlyPayroll
+from rag_catalog.core.shift_payroll import MonthlyPayroll, payment_days, save_day
 from rag_catalog.core.work_shifts import WorkShiftJournal
 
 ORG = "default"
@@ -108,12 +108,35 @@ def test_groups_respect_journal_and_payroll_permissions(desk):
     assert group not in {g["id"] for g in journal.driver_groups(payroll, "other")}
 
 
+def test_office_job_for_login_and_offline_staff_does_not_change_access(desk):
+    journal, tokens = desk
+    dispatch = tokens["dispatch"]
+    journal.auth.set_payroll_owner("dispatch")
+    clerk = journal.save_employee(dispatch, offline=True, create=True, display_name="Сотрудник офиса")
+    terms = dict(since=DAY, pay_day=25, per_shift=False, shift_cents=None)
+    position = journal.save_driver_group(dispatch, ORG, "Бухгалтер", terms=terms)
+    assert not _roster(journal, dispatch)["cloud"]["driver_group"]
+    assert journal.set_driver_groups(dispatch, ORG, DAY, [("cloud", position, ""), (clerk, position, "")]) == 2
+    assert not _roster(journal, dispatch, "2026-02-28")["cloud"]["driver_group"]
+    assert _roster(journal, dispatch)["cloud"]["driver_group"] == position
+    journal.save_driver_group(dispatch, ORG, "Старший бухгалтер", group_id=position, revision=1)
+    job = next(item for item in journal.driver_groups(dispatch, ORG) if item["id"] == position)
+    assert job["title"] == job["name"] == "Старший бухгалтер"
+    with journal._connection() as conn:
+        assert payment_days(conn, ORG, on=DAY)["cloud"] == 25
+        save_day(conn, journal.auth.get_user_by_session(dispatch), ORG, "cloud", 15, 0)
+        days = payment_days(conn, ORG, on=DAY)
+        assert (days["cloud"], days[clerk]) == (15, 25)
+    with pytest.raises(PermissionError):
+        journal.driver_groups(tokens["cloud"], ORG)
+
+
 def test_archive_blocks_active_and_future_members_and_keeps_history(desk):
     journal, tokens = desk
     actor = tokens["dispatch"]
     name = "Водители автобусов"
     group = journal.save_driver_group(actor, ORG, name)
-    for invalid in (" водители   АВТОБУСОВ  ", " Без группы ", "Машинисты грейдеров"):
+    for invalid in (" водители   АВТОБУСОВ  ", " Без группы ", " Без должности ", "Все должности", "Водитель автогрейдера"):
         with pytest.raises(ValueError):
             journal.save_driver_group(actor, ORG, invalid)
     yesterday, today, tomorrow = [(date.today() + timedelta(days=n)).isoformat() for n in (-1, 0, 1)]

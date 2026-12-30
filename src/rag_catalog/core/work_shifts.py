@@ -29,7 +29,7 @@ REFERENCE_LABELS = {"organization": "Организации", "equipment": "Те
 _WORK_HOURS_SQL = {"full": ">=", "partial": "<", "over": ">", "exact": "="}
 _TIME_RANGES = {"hours", "repair", "extra_time", "breaks"}
 _RANGE_FIELDS = _TIME_RANGES | {"trips", "tonnes", "unloaded_tonnes"}
-AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", "crew_rental_id", *TEXT_FIELDS,
+AUDIT_FIELDS = ("employee", "employee_name", "work_date", "shift_number", "exit_only", "crew_rental_id", *TEXT_FIELDS,
                 "work_minutes", "workplace_parts", "repair_minutes", "time_lines", "trip_count", "break_minutes", "status", "deleted", *ops.NEW_FIELDS)
 
 _SORT_SQL = {
@@ -447,6 +447,8 @@ class WorkShiftJournal:
                 ON shift_crew_rentals(equipment_id,company_id,employee) WHERE closed_at=''""")
             if "crew_rental_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
                 conn.execute("ALTER TABLE shifts ADD COLUMN crew_rental_id INTEGER REFERENCES shift_crew_rentals(id)")
+            if "exit_only" not in {r["name"] for r in conn.execute("PRAGMA table_info(shifts)")}:
+                conn.execute("ALTER TABLE shifts ADD COLUMN exit_only INTEGER NOT NULL DEFAULT 0 CHECK(exit_only IN (0,1))")
             shift_crew.migrate(conn)
             shift_equipment.migrate(conn)
             ops.migrate(conn)
@@ -982,7 +984,19 @@ class WorkShiftJournal:
                 conn.execute("INSERT OR IGNORE INTO shift_references(organization_id,kind,name,name_key) VALUES(?,?,?,?)",
                              (values["organization_id"], kind, values[kind], values[kind].casefold()))
 
+    @staticmethod
+    def _check_exit(conn, values):
+        if (values["entry_type"] != "attendance" or shift_time.lines(values) or values["break_minutes"]
+                or values["time_from"] or values["time_to"] or json.loads(values["work_lines"])
+                or values["trip_count"]):
+            raise ValueError("Для выхода без часов укажите явку без техники, времени, работ и рейсов")
+        if not shift_payroll.pays_per_shift(conn, values["organization_id"], values["employee"], values["work_date"],
+                                            values["equipment"], values["workplace"]):
+            raise ValueError("На эту дату сотруднику не назначена оплата за выход. Проверьте должность и способ оплаты")
+
     def _edit(self, conn, user, old, values):
+        if values.get("exit_only"):
+            self._check_exit(conn, values)
         shift_payroll.reset_changed_prices(conn, old, values, user["username"])
         if old["status"] != "draft":
             values["status"] = "submitted"
@@ -1100,7 +1114,13 @@ class WorkShiftJournal:
                         raise ValueError(f'Копия пересекается со сменой №{min(matches)}: {probe["conflict"]}. '
                                          'Проверьте дату, номер смены и время.')
                 values["time_lines"] = shift_time.prepare(conn, values, old, data.get("extra_minutes"))
-                if values["entry_type"] == "attendance" and not shift_time.lines(values):
+                exit_only = data.get("exit_only", bool(old.get("exit_only")))
+                if type(exit_only) is not bool:
+                    raise ValueError("Проверьте признак выхода без часов")
+                if not manager and (exit_only or old.get("exit_only")):
+                    raise PermissionError("Выходы без учёта часов оформляет диспетчер")
+                values["exit_only"] = int(exit_only)
+                if values["entry_type"] == "attendance" and not exit_only and not shift_time.lines(values):
                     raise ValueError("Укажите фактически отработанные часы")
                 values["work_lines"] = ops.price_lines(conn, values, old, data.get("work_lines", json.loads(old.get("work_lines","[]"))))
                 count = data.get("trip_count", old.get("trip_count", 0))
@@ -1127,6 +1147,8 @@ class WorkShiftJournal:
                     self._save_references(conn, values, old)
                 if shift_id is not None:
                     return self._edit(conn, user, old, values)
+                if exit_only:
+                    self._check_exit(conn, values)
                 shift_id = self._insert_shift(conn, values)
                 if source_event_id:
                     conn.execute("INSERT INTO shift_create_requests(source_event_id, actor, shift_id) VALUES(?,?,?)",
@@ -1291,7 +1313,9 @@ class WorkShiftJournal:
                     if status == "approved":
                         self._validate_assignment(conn, user, row, strict=False, approving=True)
                     has_cargo = row["trip_count"] > 0 and bool(json.loads(row["cargo_lines"]))
-                    if status in {"submitted", "approved"} and not shift_time.lines(row) and not has_cargo:
+                    if status in {"submitted", "approved"} and row["exit_only"]:
+                        self._check_exit(conn, row)
+                    elif status in {"submitted", "approved"} and not shift_time.lines(row) and not has_cargo:
                         raise ValueError("Перед отправкой на проверку укажите отработанные часы")
                     if len(reason) > 2000 or (row["status"] == "approved" and not reason):
                         raise ValueError("Укажите причину исправления (до 2000 символов)")
@@ -1550,20 +1574,28 @@ class WorkShiftJournal:
         if (not user or user.get("status") != "active" or user.get("must_change_password")
                 or not (_manager(user, org) or can_use_payroll(user, org))
                 or org not in {r["id"] for r in self._directory(user)}):
-            raise PermissionError("Нет доступа к группам водителей этой организации")
+            raise PermissionError("Нет доступа к должностям этой организации")
         return user
 
-    def driver_groups(self, token, org):
-        self._driver_group_access(token, org)
-        with self._connection() as conn:
-            return sorted(dg.groups(conn, org).values(), key=lambda r: (r["archived"], r["name"].casefold()))
-
-    def save_driver_group(self, token, org, name, *, group_id=None, revision=None, archived=False, title=None):
+    def driver_groups(self, token, org, *, terms_on=None):
         user = self._driver_group_access(token, org)
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            directory = dg.groups(conn, org)
+            if terms_on is not None and can_use_payroll(user, org):
+                history = dg.terms_history(conn, [org], _day(terms_on))
+                for key, row in directory.items():
+                    row["terms"] = dg.terms_at(history, key, terms_on)
+            return sorted(directory.values(), key=lambda r: (r["archived"], r["name"].casefold()))
+
+    def save_driver_group(self, token, org, name, *, group_id=None, revision=None, archived=False, title=None, terms=None):
+        user = self._driver_group_access(token, org)
+        if terms is not None and not can_use_payroll(user, org):
+            raise PermissionError("Условия оплаты по должности доступны ответственному за зарплату")
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             return dg.save_group(conn, org, user["username"], name, group_id=group_id,
-                                 revision=revision, archived=archived, title=title)
+                                 revision=revision, archived=archived, title=title, terms=terms)
 
     def driver_group_roster(self, token, org, since):
         """Suggest from existing qualifications. Only an explicit confirmation changes a job."""
@@ -1604,7 +1636,7 @@ class WorkShiftJournal:
                     suggestion, source, review = "", "", False
                 if suggestion and (suggestion not in directory or directory[suggestion]["archived"]):
                     suggestion = ""
-                    source, review = "Группа в архиве", True
+                    source, review = "Должность в архиве", True
                 result.append(dict(employee=key, name=name, since=start, driver_group=group_id,
                                    categories=", ".join(ops.CATEGORIES.get(c, c) for c in categories),
                                    suggestion=suggestion, source=source, review=review, origin=origin if not group_id else ""))
@@ -1624,7 +1656,7 @@ class WorkShiftJournal:
             for item in assignments:
                 if (not isinstance(item, (list, tuple)) or len(item) != 3
                         or not all(isinstance(v, str) for v in item) or item[0] in seen):
-                    raise ValueError("Проверьте список сотрудников и групп")
+                    raise ValueError("Проверьте список сотрудников и должностей")
                 employee, group_id, previous = item
                 seen.add(employee)
                 if _manager(user, org):
@@ -1715,7 +1747,7 @@ class WorkShiftJournal:
         def save_details(conn, key):
             if driver_group is not None:
                 if not _manager(user, org):
-                    raise PermissionError("Нет доступа к группам водителей этой организации")
+                    raise PermissionError("Нет доступа к должностям этой организации")
                 dg.assign(conn, org, user["username"], key, driver_group,
                           _day(driver_group_since), driver_group_previous)
             if pay_day is not None:
@@ -1990,7 +2022,7 @@ class WorkShiftJournal:
         if can_manage_shifts(user):
             filters["driver_group"] = driver_group or None
         elif driver_group or any(k in ("driver_group", "-driver_group") for k in sort_by):
-            raise PermissionError("Группы водителей доступны диспетчеру")
+            raise PermissionError("Должности доступны диспетчеру")
         if not isinstance(waybill_query, str) or any(v is not None and not isinstance(v, str) for v in filters.values()):
             raise ValueError("Некорректные параметры фильтров журнала")
         if review not in ("", *REVIEW_LABELS):
@@ -2149,7 +2181,7 @@ class WorkShiftJournal:
         end = first.replace(day=calendar.monthrange(first.year, first.month)[1])
         scope, params = _scope_sql(user, management=True)
         with self._connection() as conn:
-            rows = conn.execute(f"""SELECT employee,employee_name,work_date,shift_number,status,work_minutes,repair_minutes,time_lines
+            rows = conn.execute(f"""SELECT employee,employee_name,work_date,shift_number,status,work_minutes,repair_minutes,time_lines,exit_only
                 FROM shifts WHERE deleted=0 AND work_date BETWEEN ? AND ? AND {scope}
                 AND employee NOT LIKE 'unresolved:%'
                 AND (NOT ? OR entry_type='attendance') ORDER BY work_date,employee_name,id""",
@@ -2157,13 +2189,17 @@ class WorkShiftJournal:
             people = {}
             for r in rows:
                 day = int(r["work_date"][-2:])
-                for item in shift_time.lines(r):
-                    if not item["sheet"]:
-                        continue
-                    person = people.setdefault(r["employee"], dict(name=r["employee_name"], days={}, minutes=0,
-                                                                   approved=0, other={}, shifts={}))
-                    shift = person["shifts"].setdefault(r["shift_number"], dict(days={}, minutes=0, approved=0, other={}))
-                    for part in (person, shift):
+                lines = [item for item in shift_time.lines(r) if item["sheet"]]
+                if not lines and not r["exit_only"]:
+                    continue
+                person = people.setdefault(r["employee"], dict(name=r["employee_name"], days={}, minutes=0,
+                                                               approved=0, other={}, shifts={}))
+                shift = person["shifts"].setdefault(r["shift_number"], dict(days={}, minutes=0, approved=0, other={}))
+                for section in (person, shift):
+                    if r["exit_only"]:
+                        section.setdefault("exits", []).append((day, r["shift_number"], r["status"] == "approved"))
+                    for item in lines:
+                        part = section
                         if item["code"] != "work":
                             part = part["other"].setdefault(item["code"], dict(label=item["label"], days={},
                                                                                minutes=0, approved=0))

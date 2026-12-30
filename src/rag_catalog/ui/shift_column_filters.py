@@ -68,9 +68,9 @@ def journal_choices(result, values, users, admin):
                "conflict": {True: "Есть пересечения", False: "Без пересечений"}}
     if admin:
         choices["employee_name"] = dict(sorted(users.items(), key=lambda p: p[1].casefold().replace("ё", "е")))
-        groups = {NO_GROUP: "Без группы", **result["driver_group_options"]}
+        groups = {NO_GROUP: "Без должности", **result["driver_group_options"]}
         if values["driver_group"]:
-            groups.setdefault(values["driver_group"], "Недоступная группа")
+            groups.setdefault(values["driver_group"], "Недоступная должность")
         choices["driver_group"] = groups
     for key, empty in _EMPTY.items():
         options = dict(result["equipment_options"]) if key == "equipment" else {v: v for v in result[key + "s"]}

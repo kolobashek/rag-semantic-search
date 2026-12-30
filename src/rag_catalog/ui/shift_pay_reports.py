@@ -8,7 +8,7 @@ from rag_catalog.core.shift_operations import UNITS
 from rag_catalog.core.shift_payroll import CASH_KINDS, GROUPS, PAY_METHODS
 
 PRINT_ORDERS = {"name": "По алфавиту", "day": "По дню выплаты, затем ФИО", "method": "По способу оплаты, затем ФИО",
-                "driver_group": "По группе водителя, затем ФИО"}
+                "driver_group": "По должности, затем ФИО"}
 
 
 def trip_label(row):
@@ -59,6 +59,47 @@ def settlement_status(p):
     return "Рассчитан" if p["paid"] or p["returned"] else "Нет остатка"
 
 
+def method_label(person):
+    if person.get("flat_shift_rate"):
+        return "За смену"
+    if person["method"] == "tariff" and person["per_shift"]:
+        return "За выход"
+    return PAY_METHODS[person["method"]]
+
+
+def exit_source(row):
+    source = row.get("source", "group")
+    if row.get("conflict") or source == "conflict":
+        return "Разные ставки за одну смену"
+    if row["price"] is None:
+        return "Нет ставки за выход"
+    label = {"personal": "Личная ставка", "rate": "Тариф", "group": "По должности"}[source]
+    since = row["since"]
+    if not since:
+        return label
+    return f"{label} с {short_month(since) if len(since) == 7 else short_date(since)}"
+
+
+def has_pending(person):
+    return bool(person["pending"] or person["pending_trips"] or person["pending_exits"]
+                or any(t["pending"] for t in person["other_time"].values()))
+
+
+def exit_counts(group):
+    approved = sum(p["exits"] for p in group)
+    pending = sum(p["pending_exits"] for p in group)
+    unpriced = sum(p["unpriced_exits"] for p in group)
+    counts = [f"Выходов подтверждено {approved}"] if approved or pending else []
+    if pending:
+        counts.append(f"Без подтверждения {pending}")
+    if unpriced:
+        if any(p.get("shift_rate_conflict") for p in group):
+            counts.append(f"Выходов без расчёта {unpriced} · Есть разные ставки за одну смену")
+        else:
+            counts.append(f"Без ставки за выход {unpriced}")
+    return " · ".join(counts)
+
+
 def _statement(group):
     fields = {
         "gross": "Начислено", "advance": "Аванс наличными¹", "card_advance": "Аванс на карту",
@@ -70,19 +111,20 @@ def _statement(group):
     if any(p["returned"] for p in group):
         fields["returned"] = "Возврат"
     fields.update(due="К выдаче", debt="Долг")
-    rows = [[" · ".join(filter(None, (p["name"], p.get("driver_title")))), _paydate(p),
+    rows = [[" · ".join(filter(None, (p["name"], p.get("driver_title"), exit_counts([p])))), _paydate(p),
              *(rub(p[key]) for key in fields), ""] for p in group]
     ready = [p for p in group if p["due"] is not None]
     rows.append(["Итого по рассчитанным", len(ready), *(rub(sum(p[k] for p in ready)) for k in fields), ""])
     result = _table(["Сотрудник", "Выплата", *fields.values(), "Подпись"], rows)
+    if counts := exit_counts(group):
+        result += f"<p>{escape(counts)}</p>"
     if len(ready) != len(group):
         result += f"<p>Не вошли в итог: {len(group)-len(ready)}. Проверьте норму, тарифы и рейсы.</p>"
     if any(p["day_conflict"] for p in group):
         result += "<p>Дни выплаты в записях и карточке расходятся. Требуется сверка.</p>"
-    pending = sum(bool(p["pending"] or p["pending_trips"] or any(t["pending"] for t in p["other_time"].values()))
-                  for p in group)
+    pending = sum(map(has_pending, group))
     if pending:
-        result += f"<p>Сотрудников с неподтверждённым временем или рейсами: {pending}. Они не включены в начисления.</p>"
+        result += f"<p>Сотрудников с неподтверждёнными сменами — {pending}. Эти смены не включены в начисления.</p>"
     if "paid" in fields:
         result += "<p>Выдано наличными без авансов. К выдаче указан оставшийся расчёт, включая доплаты.</p>"
     return (result + "<p>¹ Включая ранее записанные авансы без способа выдачи.</p>"
@@ -96,12 +138,17 @@ def _slip(sheet, employee):
     parts = [f'<h3>{escape(p["name"])} · выплата: {_paydate(p)}</h3>']
     if p.get("driver_title"):
         parts.append(f'<p>Должность: {escape(p["driver_title"])}</p>')
-    time = [f'Работа: {p["minutes"]/60:g} ч', f'Рейсы: {p["trips"]}']
+    counts = exit_counts([p])
+    time = [counts] if counts else []
+    if p["minutes"] or not counts:
+        time.append(f'Работа: {p["minutes"]/60:g} ч')
+    if p["trips"] or not counts:
+        time.append(f'Рейсы: {p["trips"]}')
     time.extend(f'{v["label"]}: {v["minutes"]/60:g} ч' for v in p["other_time"].values() if v["minutes"])
     if p["salary"] and sheet["norm_id"]:
         time.extend([f'Норма: {sum(sheet["days"])/60:g} ч', f'Сверх нормы: {p["extra_minutes"]/60:g} ч'])
     parts.append("<p>" + escape(" · ".join(time)) + "</p>")
-    method = PAY_METHODS[p["method"]] + (f' · {rub(p["rate"])} ₽' if p["rate"] else "")
+    method = method_label(p) + (f' · {rub(p["rate"])} ₽' if p["rate"] else "")
     rows = [["Основная оплата", method, rub(p["base"])]]
     for r in sheet["items"]:
         if r["employee"] != employee or r["stopped"] or r["kind"] == "memo":
@@ -123,8 +170,16 @@ def _slip(sheet, employee):
     parts.append(_table(["Расчёт", "Вид", "Сумма, ₽"], rows))
     if p["due"] is None:
         parts.append("<p>Расчёт неполный. Проверьте норму, тарифы и рейсы.</p>")
-    if p["pending"] or p["pending_trips"] or any(t["pending"] for t in p["other_time"].values()):
-        parts.append("<p>Есть неподтверждённые смены. Их время и рейсы не вошли в расчёт.</p>")
+    if has_pending(p):
+        parts.append("<p>Есть неподтверждённые смены. Они не вошли в расчёт.</p>")
+    exits = [r for r in sheet["exits"] if r["employee"] == employee and r["status"] == "approved"]
+    if exits:
+        parts.append("<h3>Оплата за смены</h3>" if p["method"] == "shift" or p.get("flat_shift_rate")
+                     else "<h3>Оплата за выходы</h3>")
+        parts.append(_table(["Дата", "Смена", "Должность", "Источник", "Ставка, ₽", "Сумма, ₽"],
+                            [[short_date(r["day"]), r["shift_number"], r["driver_group_name"] or "—",
+                              exit_source(r), rub(r["price"]), rub(r["amount"])]
+                             for r in sorted(exits, key=lambda x: (x["day"], x["shift_number"]))]))
     detail = []
     for kind in ("hourly", "by_trip", "piecework"):
         for r in sheet[kind]:
@@ -146,15 +201,27 @@ def _slip(sheet, employee):
     return "".join(parts)
 
 
-def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", order="name", preview=False):
+def print_keys(sheet, day, order, employees=None):
     def sort_key(key):
         p = sheet["people"][key]
-        group = {"day": p["pay_day"] or 99, "method": PAY_METHODS[p["method"]], "name": "",
-                 "driver_group": (p.get("driver_group_name") or "Без группы").casefold()}[order]
+        group = {"day": p["pay_day"] or 99, "method": method_label(p), "name": "",
+                 "driver_group": (p.get("driver_group_name") or "Без должности").casefold()}[order]
         return group, p["name"].casefold().replace("ё", "е"), key
 
-    keys = [employee] if employee is not None else sorted(
-        (k for k, p in sheet["people"].items() if day == -1 or (p["pay_day"] or 0) == day), key=sort_key)
+    return sorted((k for k, p in sheet["people"].items()
+                   if (day == -1 or (p["pay_day"] or 0) == day) and (employees is None or k in employees)),
+                  key=sort_key)
+
+
+def find_payslips(sheet, keys, query):
+    words = query.casefold().replace("ё", "е").split()
+    return [i for i, key in enumerate(keys)
+            if all(word in sheet["people"][key]["name"].casefold().replace("ё", "е") for word in words)]
+
+
+def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", order="name", preview=False,
+           employees=None):
+    keys = [employee] if employee is not None else print_keys(sheet, day, order, employees)
     if not keys:
         raise ValueError("Нет сотрудников для печати")
     title = "Расчётный квиток" if employee is not None else {
@@ -165,6 +232,8 @@ def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", o
     pages = []
     if employee is None and mode != "slips":
         scope = {-1: "Все сотрудники", 0: "День выплаты не определён"}.get(day, f"Выплата {day}-го")
+        if employees is not None:
+            scope = (scope + " · " if day != -1 else "") + f"По фильтрам · сотрудников {len(keys)}"
         summary = _statement([sheet["people"][k] for k in keys])
         pages.append(f'<section class="summary"><h2>Сводная ведомость · {scope}</h2><p>{caption}</p>{summary}</section>')
     if employee is not None or mode in ("slips", "bundle"):
@@ -178,7 +247,7 @@ def render(sheet, org_name, month, *, employee=None, day=-1, mode="statement", o
 @page summary {{size: A4 landscape; margin: 10mm}}
 @page slip {{size: A4 portrait; margin: 12mm}}
 .summary {{page:summary}} .slip {{page:slip}}
-section+section {{break-before:page; border-top:1px solid #bacac4; margin-top:3rem}}
+section:not([hidden]) ~ section:not([hidden]) {{break-before:page; border-top:1px solid #bacac4; margin-top:3rem}}
 body {{font: 14px/1.45 Arial,sans-serif; color:#152620; padding: 1rem}}
 button {{padding:8px 18px;font:inherit;background:#126048;color:white;border:0;cursor:pointer}}
 table {{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}}
@@ -192,6 +261,6 @@ tr,.sign {{break-inside:avoid}} h3,h2 {{break-after:avoid}}
     .summary th {{font-size:7.3pt;overflow-wrap:normal}}
     .summary th:first-child {{width:17%}}
     .summary td:not(:first-child) {{white-space:nowrap}}
-    section+section {{margin:0;border:0}} button {{display:none}}
+    section:not([hidden]) ~ section:not([hidden]) {{margin:0;border:0}} button {{display:none}}
 }}
 </style><body>{button}{body}</body></html>"""

@@ -10,13 +10,14 @@ from rag_catalog.core.shift_operations import CATEGORIES, LICENCES, MARKS, UTM_L
 from rag_catalog.core.shift_payroll import PAY_DAYS, MonthlyPayroll, suggested_day
 from rag_catalog.core.work_shifts import REFERENCE_LABELS, STATUS_LABELS, WorkShiftJournal
 
+from .driver_groups import manage_driver_groups, position_directory
 from .list_table import ListTable
 from .shift_comments import comment_button, show_comments
 from .state import _get_auth_db
 
 FIELD_LABELS = dict(employee="Логин", employee_name="Фактически отработал", work_date="Дата", shift_number="Смена",
                     assigned_employee="Назначенный сотрудник", assigned_employee_name="Отражён для заказчика",
-                    assigned_equipment="Техника для заказчика", registration_number="Фактический госномер",
+                    assigned_equipment="Техника для заказчика", exit_only="Выход без учёта часов", registration_number="Фактический госномер",
                     assigned_registration_number="Госномер для заказчика", time_from="Начало", time_to="Окончание",
                     work_lines="Выполненные работы", repair_minutes="Ремонт, мин", time_lines="Виды времени",
                     organization="Организация", equipment="Техника", workplace="Объект", partner="Контрагент",
@@ -99,8 +100,40 @@ def _employer_options(references, scope):
             if r["kind"] == "organization" and r["organization_id"] == scope and not r.get("archived")}
 
 
-def employer_picker(org, references, initial=None):
+def _add_employer_button(journal, call, report, scope, field, on_added):
+    async def add():
+        target = scope()
+        if not target:
+            return
+
+        async def saved(org, name):
+            references = await call(journal.references)
+            if field.is_deleted or scope() != org:
+                return
+            options = _employer_options(references, org)
+            chosen = next((key for key, label in options.items() if label == name), None)
+            if chosen is None:
+                raise ValueError("Организация недоступна. Обновите справочник.")
+            on_added(references, chosen)
+
+        await open_directory_editor(journal, call, {target: target}, "organization", saved, report)
+
+    return ui.button(icon="add", on_click=add).props('flat round dense aria-label="Добавить организацию"').tooltip(
+        "Добавить организацию")
+
+
+def employer_picker(org, references, initial=None, *, journal=None, call=None, report=None):
     employer = ui.select({}, label="Работодатель", clearable=True).classes("w-full")
+
+    def added(updated, selected):
+        nonlocal references
+        references = updated
+        update(selected)
+
+    if journal is not None:
+        button = _add_employer_button(journal, call, report, lambda: org.value, employer, added)
+        button.bind_visibility_from(employer, "visible")
+        button.bind_enabled_from(org, "value", backward=bool)
 
     def update(selected=None):
         options = _employer_options(references, org.value)
@@ -129,7 +162,7 @@ def _staff_rows(people, organizations, show_archive):
         for org in person["organization_ids"]:
             if org not in organizations:
                 continue
-            group = memberships.get(org, {}).get("name") or "Без группы"
+            group = memberships.get(org, {}).get("name") or "Без должности"
             groups.setdefault(group, []).append(org)
         for group, scopes in groups.items():
             dates = []
@@ -151,7 +184,7 @@ async def _driver_group_fields(journal, call, org, row, report):
     previous = row.get("driver_groups", {}).get(org.value, {})
     old_id = previous.get("id", "")
     with ui.row().classes("w-full items-start gap-3"):
-        group = ui.select({}, label="Группа водителя", with_input=True).classes("flex-1 min-w-48")
+        group = ui.select({}, label="Должность", with_input=True).classes("flex-1 min-w-48")
         since = ui.input("Действует с", value=date.today().isoformat()).props("type=date stack-label").classes("w-40")
     hint = ui.label().classes("rag-meta")
 
@@ -159,11 +192,11 @@ async def _driver_group_fields(journal, call, org, row, report):
         changed = (group.value or "") != old_id
         since.set_visibility(changed)
         if changed:
-            hint.set_text("С этой даты изменится подбор тарифа ремонта.")
+            hint.set_text("С этой даты действуют условия оплаты выбранной должности.")
         elif old_id and previous.get("since"):
-            hint.set_text("В группе с " + date.fromisoformat(previous["since"]).strftime("%d.%m.%Y"))
+            hint.set_text("В должности с " + date.fromisoformat(previous["since"]).strftime("%d.%m.%Y"))
         else:
-            hint.set_text("Группа определяет тариф ремонта. Допуски задаются отдельно.")
+            hint.set_text("Должность определяет условия оплаты и тариф ремонта. Допуски задаются отдельно.")
 
     async def load():
         nonlocal previous, old_id
@@ -179,7 +212,7 @@ async def _driver_group_fields(journal, call, org, row, report):
             choices = await call(journal.driver_groups, scope)
             if org.value != scope or group.is_deleted:
                 return
-            options = {"": "Без группы", **{r["id"]: r["name"] for r in choices if not r["archived"]}}
+            options = {"": "Без должности", **{r["id"]: r["name"] for r in choices if not r["archived"]}}
             if old_id and old_id not in options:
                 options[old_id] = previous["name"] + " (архив)"
             group.set_options(options, value=old_id)
@@ -193,14 +226,14 @@ async def _driver_group_fields(journal, call, org, row, report):
         if not group.enabled or selected == old_id:
             return {}
         if not since.value:
-            raise ValueError("Укажите дату изменения группы водителя")
+            raise ValueError("Укажите дату изменения должности")
         return dict(driver_group=selected, driver_group_since=since.value, driver_group_previous=old_id)
 
     group.on_value_change(update)
     org.on_value_change(load)
     update()
     await load()
-    return read
+    return read, group, since
 
 
 def _possible_namesake(first, second):
@@ -262,11 +295,21 @@ async def edit_employment(journal, call, org, report, *, employee=None, employer
             ("employer", "Работодатель"), ("hired_on", "Принят"), ("dismissed_on", "Уволен"))]
         history = ListTable(columns=columns, rows=[], row_key="id", selection="single", pagination=15).classes("w-full").props(
             'flat wrap-cells no-data-label="Нет периодов работы"')
-        if not employers:
-            ui.label("В справочнике нет действующих организаций для путевых листов.")
+        empty = ui.label("В справочнике нет действующих организаций для путевых листов.")
+        empty.set_visibility(not employers)
         ui.separator()
         title = ui.label("Новый период").classes("font-semibold")
-        employer = ui.select(employers, label="Работодатель").classes("w-full")
+
+        def added(references, selected):
+            nonlocal employers
+            employers = _employer_options(references, org)
+            employer.set_options(employers, value=selected)
+            empty.set_visibility(False)
+            save_button.set_enabled(bool(person.value))
+
+        with ui.row().classes("w-full items-center gap-2 flex-nowrap"):
+            employer = ui.select(employers, label="Работодатель").classes("flex-1 min-w-0")
+            _add_employer_button(journal, call, report, lambda: org, employer, added)
         with ui.row().classes("w-full gap-3"):
             start = ui.input("Дата приёма").props("type=date stack-label").classes("grow")
             end = ui.input("Дата увольнения").props("type=date stack-label clearable").classes("grow")
@@ -552,7 +595,10 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
             username.set_enabled(not row)
             name = ui.input("ФИО", value=row.get("display_name", "")).classes("w-full")
             with ui.row().classes("w-full gap-3 items-center"):
-                employer = employer_picker(org, references, employer_id).classes("flex-1 min-w-48")
+                with ui.row().classes("flex-1 min-w-48 items-center gap-2 flex-nowrap"):
+                    # The directory may have stayed open while a previous employee added an employer.
+                    employer = employer_picker(org, await call(journal.references), employer_id, journal=journal,
+                                               call=call, report=report).classes("flex-1 min-w-0")
                 hire_date = ui.input("Дата приёма", value=row.get("hire_date", "")).props("type=date stack-label clearable")
             if row:
                 with ui.column().classes("w-full gap-1"):
@@ -589,26 +635,39 @@ async def open_directory_editor(journal, call, organizations, kind, on_saved, re
                             ui.label(f"{label} · {_period_dates(period)}").classes("w-full break-words text-sm")
 
                 show_periods(row["employment_periods"])
-            read_group = await _driver_group_fields(journal, call, org, row, report)
+            read_group, job, job_start = await _driver_group_fields(journal, call, org, row, report)
             categories = ui.select(CATEGORIES, value=row.get("categories", []), multiple=True,
                                    label="Категории сотрудника").props("use-chips").classes("w-full")
             if card_days:
                 pay_day = ui.select({0: "По категории", **PAY_DAYS}, value=card_days.get(org.value, 0),
                                     label="День выплаты зарплаты").classes("w-full")
 
-                def update_schedule():
+                async def update_schedule():
+                    selection = org.value, job.value, job_start.value
                     day = suggested_day(categories.value or [])
-                    hint = "По категории: " + PAY_DAYS[day] if day else "Не определён, выберите день"
+                    hint = "По категории · " + PAY_DAYS[day] if day else "Не определён, выберите день"
+                    if job.value and org.value in card_days and job_start.value:
+                        try:
+                            groups = await call(journal.driver_groups, org.value, terms_on=job_start.value)
+                            if selection != (org.value, job.value, job_start.value) or pay_day.is_deleted:
+                                return
+                            group_day = next((g.get("terms", {}).get("pay_day") for g in groups if g["id"] == job.value), 0)
+                            if group_day:
+                                hint = "По должности · " + PAY_DAYS[group_day]
+                        except Exception as exc:
+                            report(exc)
                     pay_day.set_options({0: hint, **PAY_DAYS}, value=pay_day.value)
                     pay_day.set_visibility(org.value in card_days)
 
-                def switch_scope():
+                async def switch_scope():
                     pay_day.set_value(card_days.get(org.value, 0))
-                    update_schedule()
+                    await update_schedule()
 
+                job.on_value_change(update_schedule)
+                job_start.on_value_change(update_schedule)
                 categories.on_value_change(update_schedule)
                 org.on_value_change(switch_scope)
-                update_schedule()
+                await update_schedule()
             read_docs,load_docs = licence_fields()
             load_docs(row.get("licences",{}))
             password = ui.input("Временный пароль", password=True, password_toggle_button=True).props(
@@ -777,13 +836,11 @@ async def show_shift_administration(state, journal):
     async def employee_scope(row):
         return await choose_scope(row["group_scopes"], row["display_name"])
 
-    async def edit_groups():
-        from .driver_groups import manage_driver_groups
-
-        scope = await choose_scope(list(organizations), "Группы водителей · Выберите журнал")
+    async def edit_assignments():
+        scope = await choose_scope(list(organizations), "Назначения · Выберите журнал")
         if scope:
             try:
-                await manage_driver_groups(journal, call, scope)
+                await manage_driver_groups(journal, call, scope, assignments=True)
                 await refresh_employees()
             except Exception as exc:
                 report(exc)
@@ -929,6 +986,8 @@ async def show_shift_administration(state, journal):
     async def switch_tab(event):
         if event.value == history_tab.props["name"]:
             await refresh_history()
+        elif event.value == positions_tab.props["name"]:
+            await refresh_positions()
 
     def columns(fields):
         return [dict(name=key, field=key, label=label, align="left", sortable=True) for key, label in fields]
@@ -945,6 +1004,7 @@ async def show_shift_administration(state, journal):
         with ui.tabs().classes("w-full") as tabs:
             references_tab = ui.tab("Техника и организации")
             employees_tab = ui.tab("Сотрудники")
+            positions_tab = ui.tab("Должности")
             history_tab = ui.tab("История всех путевых")
         with ui.tab_panels(tabs, value=references_tab).classes("w-full").style("max-height: 65vh; overflow-y: auto"):
             with ui.tab_panel(references_tab):
@@ -970,10 +1030,10 @@ async def show_shift_administration(state, journal):
                     ui.input("Поиск по ФИО", on_change=lambda e: staff.set_filter(e.value or "")).props(
                         "clearable debounce=150").classes("grow min-w-44")
                     ui.button("Добавить сотрудника", icon="person_add", on_click=lambda: employee_editor())
-                    ui.button("Группы водителей", icon="groups", on_click=edit_groups).props("outline no-caps")
+                    ui.button("Назначения", icon="work_outline", on_click=edit_assignments).props("outline no-caps")
                     ui.button(icon="refresh", on_click=refresh_employees).props("flat").tooltip("Обновить сотрудников")
                     show_archive = ui.checkbox("Показать архив", on_change=refresh_employees)
-                staff = ListTable(columns=columns((("display_name", "ФИО"), ("driver_group_name", "Группа водителя"),
+                staff = ListTable(columns=columns((("display_name", "ФИО"), ("driver_group_name", "Должность"),
                                                    *scope_fields, ("login", "Логин"),
                                                    ("hire_date_label", "Дата приёма"), ("employment_label", "Периоды работы"),
                                                    ("state", "Статус"))),
@@ -987,6 +1047,9 @@ async def show_shift_administration(state, journal):
                     ui.button(icon="edit", on_click=edit_employee).props(
                         "flat aria-label='Изменить сотрудника'").tooltip("Изменить или архивировать сотрудника")
                 staff.on_edit(edit_employee)
+            with ui.tab_panel(positions_tab):
+                refresh_positions = position_directory(journal, call, next(iter(organizations), None),
+                                                       organizations=organizations, on_saved=refresh_employees)
             with ui.tab_panel(history_tab):
                 with ui.row().classes("rag-page-tools"):
                     ui.button("Обновить историю", icon="refresh", on_click=refresh_history).props("flat no-caps")
@@ -1008,6 +1071,12 @@ def _month_sheet_rows(people, split):
     for key, person in sorted(people.items(), key=lambda pair: pair[1]["name"].casefold()):
         parts = sorted(person["shifts"].items()) if split else [(0, person)]
         for number, part in parts:
+            if exits := part.get("exits"):
+                entries = [f'{d:02} · {n}-я {"✓" if approved else "○"}' for d, n, approved in sorted(exits)]
+                rows.append(dict(key=f"{key}:{number}:exit", employee=key, name=person["name"],
+                                 shift=f"{number}-я" if number else "", kind="Выход без часов",
+                                 days=", ".join(entries), minutes=0, approved=0, hours="—", confirmed="—",
+                                 exits=len(exits), confirmed_exits=sum(int(e[2]) for e in exits)))
             for code, item in [("work", part), *part["other"].items()]:
                 if not item["minutes"]:
                     continue
@@ -1089,8 +1158,11 @@ async def show_month_sheet(journal, call, report, *, refresh_payroll_journal=Non
             rows = table.filtered_rows
             minutes = sum(r["minutes"] for r in rows)
             approved = sum(r["approved"] for r in rows)
+            exits = sum(r.get("exits", 0) for r in rows)
+            confirmed = sum(r.get("confirmed_exits", 0) for r in rows)
             summary.set_text(f'Сотрудников {len({r["employee"] for r in rows})} · Всего {minutes//60}:{minutes%60:02}'
-                             f' · Подтверждено {approved//60}:{approved%60:02}')
+                             f' · Подтверждено {approved//60}:{approved%60:02}'
+                             + (f' · Выходы без часов {exits}, подтверждено {confirmed}' if exits else ""))
 
         def render():
             table.rows = _month_sheet_rows(people, split.value)

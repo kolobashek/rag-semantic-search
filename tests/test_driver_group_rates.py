@@ -157,7 +157,7 @@ def test_only_employee_repair_accepts_a_group_and_only_in_its_organization(payro
             _rate(payroll, LOADER, 200, code=code, target=target)
     foreign = journal.save_driver_group(boss, "west", "Автобусы")
     for invalid in ("west:loader", foreign, "unlisted"):
-        with pytest.raises(ValueError, match="группу водителей"):
+        with pytest.raises(ValueError, match="должность"):
             _rate(payroll, invalid, 200)
     with pytest.raises(PermissionError):
         service.save_time_rate(tokens["dispatch"], ORG, code="repair", target="pay", unit="hour",
